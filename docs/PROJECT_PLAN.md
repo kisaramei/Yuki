@@ -1172,15 +1172,19 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：把现有粒子逻辑从 Win32/D2D 中解耦，为后续多屏、积雪和 macOS 留下真正可用的边界。
 
-- [ ] 增加根 CMake、Presets 和核心测试目标。
-- [ ] 建立平台无关 geometry、scene、simulation、config、render 类型。
-- [ ] 把粒子状态、风、鼠标力、重生和生命周期迁入 `yuki_core`。
-- [ ] 引入单调时钟、固定时间步、限幅补帧和确定性 RNG。
-- [ ] 定义 `DesktopSnapshot -> SceneTracker/CarrierSurface -> RenderFrame` 流程。
-- [ ] Windows 旧壳通过适配器接入新核心，视觉基本不变。
-- [ ] 为粒子、力、边界、确定性回放和配置加入单元测试。
-- [ ] 核心公共头文件 CI 检查不得包含 Windows SDK。
+状态：实现、MSVC Debug/Release、核心测试、Windows GUI 和 Release 60 秒 soak 已通过；严格完成状态仍被本机缺少 clang-cl 工具链阻塞。详见 `M2_HANDOFF.md`。
+
+- [x] 增加根 CMake、Presets 和核心测试目标。
+- [x] 建立平台无关 geometry、scene、simulation、config、render 类型。
+- [x] 把粒子状态、风、鼠标力、重生和生命周期迁入 `yuki_core`。
+- [x] 引入单调时钟、固定时间步、限幅补帧和确定性 RNG。
+- [x] 定义 `DesktopSnapshot -> SceneTracker/CarrierSurface -> RenderFrame` 流程。
+- [x] Windows 旧壳通过适配器接入新核心，视觉基本不变。
+- [x] 为粒子、力、边界、确定性回放和配置加入单元测试。
+- [x] 核心公共头文件 CI 检查不得包含 Windows SDK。
 - [ ] 用 clang-cl/LLVM 构建并运行 `yuki_core` 测试，消除 MSVC/Windows 路径与 locale 假设。
+
+阻塞记录（2026-08-12）：PATH、独立 LLVM 目录和 VS LLVM compiler 目录均没有 `clang-cl.exe`，VS ClangCL 组件查询为空；实际 `-T ClangCL` configure 以 `MSB8020` 失败。不得把仅存在的 clang-format/clang-tidy 记作编译通过。其余 M2 验收结果为：MSVC Debug/Release 均在 C++20、`/W4 /WX /permissive- /utf-8` 下 0 警告构建，CTest 各 2/2，通过 120 项核心断言，Release 60 秒 soak 为 `invalid=0` 且资源配平。
 
 退出标准：
 

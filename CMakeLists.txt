@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(Yuki LANGUAGES CXX)
+
+include(CTest)
+
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+
+function(yuki_enable_strict_warnings target)
+  target_compile_options(
+    ${target}
+    PRIVATE
+      "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX;/permissive-;/utf-8>"
+      "$<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Werror>"
+  )
+endfunction()
+
+add_library(
+  yuki_core
+  STATIC
+    core/src/config/SnowConfig.cpp
+    core/src/scene/SceneTracker.cpp
+    core/src/simulation/DeterministicRng.cpp
+    core/src/simulation/FixedStepScheduler.cpp
+    core/src/simulation/SnowSimulation.cpp
+)
+
+target_sources(
+  yuki_core
+  PUBLIC
+    FILE_SET public_headers
+    TYPE HEADERS
+    BASE_DIRS core/include
+    FILES
+      core/include/yuki/config/SnowConfig.h
+      core/include/yuki/geometry/Types.h
+      core/include/yuki/render/RenderFrame.h
+      core/include/yuki/scene/SceneTracker.h
+      core/include/yuki/scene/SceneTypes.h
+      core/include/yuki/simulation/DeterministicRng.h
+      core/include/yuki/simulation/FixedStepScheduler.h
+      core/include/yuki/simulation/SnowSimulation.h
+)
+
+target_compile_features(yuki_core PUBLIC cxx_std_20)
+target_include_directories(
+  yuki_core
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/core/include>"
+)
+yuki_enable_strict_warnings(yuki_core)
+
+if(WIN32)
+  enable_language(RC)
+
+  add_executable(
+    yuki_windows
+    WIN32
+      snow/src/Main.cpp
+      snow/res/snow.rc
+      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/D2DParticleRenderer.cpp
+  )
+
+  target_compile_features(yuki_windows PRIVATE cxx_std_20)
+  target_compile_definitions(yuki_windows PRIVATE NOMINMAX UNICODE _UNICODE _WINDOWS)
+  target_include_directories(
+    yuki_windows
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/snow/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/snow/res"
+      "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+  )
+  target_link_libraries(
+    yuki_windows
+    PRIVATE
+      yuki_core
+      d2d1
+      dwmapi
+      comctl32
+      shell32
+      user32
+      gdi32
+      ole32
+  )
+  yuki_enable_strict_warnings(yuki_windows)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(yuki_core_tests tests/core/CoreTests.cpp)
+  target_compile_features(yuki_core_tests PRIVATE cxx_std_20)
+  target_link_libraries(yuki_core_tests PRIVATE yuki_core)
+  yuki_enable_strict_warnings(yuki_core_tests)
+
+  add_test(NAME yuki_core_tests COMMAND yuki_core_tests)
+  set_tests_properties(yuki_core_tests PROPERTIES LABELS "core")
+
+  add_test(
+    NAME yuki_core_public_headers_are_platform_neutral
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DYUKI_CORE_INCLUDE_DIR:PATH=${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckCoreHeaders.cmake"
+  )
+  set_tests_properties(
+    yuki_core_public_headers_are_platform_neutral
+    PROPERTIES LABELS "core;architecture"
+  )
+endif()

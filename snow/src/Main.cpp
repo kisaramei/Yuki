@@ -2,20 +2,25 @@
 
 #include "framework.h"
 #include "snow.h"
-#include "SnowEngine.h"
 #include "WindowUtils.h"
+#include "D2DParticleRenderer.h"
+#include "LegacySceneAdapter.h"
+#include "yuki/config/SnowConfig.h"
+#include "yuki/scene/SceneTracker.h"
+#include "yuki/simulation/FixedStepScheduler.h"
+#include "yuki/simulation/SnowSimulation.h"
 
 #include <commctrl.h>
-#include <d2d1.h>
 #include <dwmapi.h>
 #include <shellapi.h>
-#include <wrl/client.h>
 
+#include <chrono>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cwchar>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -31,16 +36,19 @@
 #define IDM_TRAY_EXIT    1002           // 菜单：退出
 #define IDT_TIMER_SNOW   1004           // 雪花刷新定时器
 
-using Microsoft::WRL::ComPtr;
+using SteadyClock = std::chrono::steady_clock;
 
-// Direct2D factory 是进程级资源，render target 和引擎位图是设备级资源。
-ComPtr<ID2D1Factory>          g_d2dFactory;
-ComPtr<ID2D1HwndRenderTarget> g_renderTarget;
-std::uint64_t g_renderTargetCreateCount  = 0;
-std::uint64_t g_renderTargetReleaseCount = 0;
-
-// --- 定义全局引擎实例 ---
-SnowEngine g_Engine;
+// M2 core/platform pipeline. The renderer only receives immutable RenderFrame
+// data and owns all Direct2D device resources.
+yuki::SnowConfig                    g_snowConfig;
+yuki::SceneTracker                  g_sceneTracker;
+yuki::SnowSimulation                g_simulation;
+yuki::FixedStepScheduler            g_fixedStepScheduler;
+yuki::windows::LegacySceneAdapter   g_sceneAdapter;
+yuki::windows::D2DParticleRenderer  g_renderer;
+yuki::TrackedScene                   g_trackedScene;
+SteadyClock::time_point              g_previousFrameTime = {};
+bool                                 g_hasPreviousFrameTime = false;
 
 #define MAX_LOADSTRING 100
 
@@ -100,11 +108,11 @@ void    InitializeLogging();
 void    ShutdownLogging();
 bool    LogMessage(const wchar_t *format, ...);
 bool    ParseOptions();
-HRESULT CreateDeviceResources(HWND hWnd);
 void    DiscardDeviceResources();
 void    DiscardAllGraphicsResources();
-HRESULT Render(HWND hWnd);
+HRESULT Render(HWND hWnd, const yuki::RenderFrame &frame);
 void    RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick);
+void    ApplySnowConfig();
 
 // 全局设置状态
 HWND  g_hSettingsDlg            = nullptr;  // 记录设置窗口是不是开着
@@ -361,97 +369,28 @@ bool ParseOptions()
     return valid;
 }
 
-HRESULT CreateDeviceResources(HWND hWnd)
-{
-    if (!g_d2dFactory)
-    {
-        D2D1_FACTORY_OPTIONS options = {};
-#ifdef _DEBUG
-        options.debugLevel = D2D1_DEBUG_LEVEL_INFORMATION;
-#endif
-        const HRESULT factoryResult = D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            __uuidof(ID2D1Factory),
-            &options,
-            reinterpret_cast<void **>(g_d2dFactory.GetAddressOf()));
-        if (FAILED(factoryResult))
-            return factoryResult;
-    }
-
-    if (g_renderTarget)
-        return S_OK;
-
-    RECT clientRect = {};
-    if (!GetClientRect(hWnd, &clientRect))
-    {
-        const DWORD error = GetLastError();
-        return HRESULT_FROM_WIN32(error != ERROR_SUCCESS ? error
-                                                         : ERROR_GEN_FAILURE);
-    }
-
-    const LONG width  = clientRect.right - clientRect.left;
-    const LONG height = clientRect.bottom - clientRect.top;
-    if (width <= 0 || height <= 0)
-        return E_INVALIDARG;
-
-    const D2D1_PIXEL_FORMAT pixelFormat = D2D1::PixelFormat(
-        DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED);
-    const D2D1_RENDER_TARGET_PROPERTIES properties =
-        D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                                     pixelFormat);
-    const D2D1_SIZE_U size = D2D1::SizeU(static_cast<UINT32>(width),
-                                         static_cast<UINT32>(height));
-    const HRESULT targetResult = g_d2dFactory->CreateHwndRenderTarget(
-        properties,
-        D2D1::HwndRenderTargetProperties(hWnd, size),
-        g_renderTarget.GetAddressOf());
-    if (FAILED(targetResult))
-        return targetResult;
-
-    g_renderTarget->SetDpi(96.0f, 96.0f);
-    ++g_renderTargetCreateCount;
-    return S_OK;
-}
-
 void DiscardDeviceResources()
 {
-    // 位图引用 render target 的设备域，必须先释放位图。
-    g_Engine.DiscardDeviceResources();
-    if (g_renderTarget)
-    {
-        g_renderTarget.Reset();
-        ++g_renderTargetReleaseCount;
-    }
+    g_renderer.DiscardDeviceResources();
 }
 
 void DiscardAllGraphicsResources()
 {
-    DiscardDeviceResources();
-    g_d2dFactory.Reset();
+    g_renderer.DiscardAllResources();
 }
 
-HRESULT Render(HWND hWnd)
+HRESULT Render(HWND hWnd, const yuki::RenderFrame &frame)
 {
-    HRESULT result = CreateDeviceResources(hWnd);
-    if (FAILED(result))
-        return result;
+    return g_renderer.Render(hWnd, frame);
+}
 
-    g_renderTarget->BeginDraw();
-    g_renderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    const HRESULT engineResult = g_Engine.Render(g_renderTarget.Get());
-    const HRESULT drawResult   = g_renderTarget->EndDraw();
-
-    if (engineResult == D2DERR_RECREATE_TARGET ||
-        drawResult == D2DERR_RECREATE_TARGET)
-    {
-        LogMessage(L"Direct2D requested target recreation");
-        DiscardDeviceResources();
-        return D2DERR_RECREATE_TARGET;
-    }
-
-    if (FAILED(engineResult))
-        return engineResult;
-    return drawResult;
+void ApplySnowConfig()
+{
+    g_snowConfig.flakeCount = static_cast<std::uint32_t>(g_snowCount);
+    g_snowConfig.fallSpeedScale = g_snowSpeed;
+    g_snowConfig.windStrength = g_snowWind;
+    g_snowConfig.pointerInteractionEnabled = g_bEnableMouseInteraction;
+    g_simulation.setConfig(g_snowConfig);
 }
 
 void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
@@ -483,7 +422,9 @@ void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
     if (tick - g_frameStatistics.intervalStartMs < 10000)
         return;
 
-    const SnowEngineStats engineStats = g_Engine.GetStats();
+    const yuki::SimulationStats simulationStats = g_simulation.stats();
+    const yuki::windows::D2DParticleRendererStats rendererStats =
+        g_renderer.GetStats();
     const double averageWorkMs = g_frameStatistics.frameCount == 0
                                      ? 0.0
                                      : g_frameStatistics.totalWorkMs /
@@ -492,22 +433,27 @@ void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
         L"stats frames=%llu work_avg_ms=%.3f work_max_ms=%.3f "
         L"tick_max_ms=%llu particles=%zu landed=%zu invalid=%zu "
         L"target_create=%llu target_release=%llu target_live=%u "
-        L"bitmap_create=%llu bitmap_release=%llu bitmap_live=%u",
+        L"bitmap_create=%llu bitmap_release=%llu bitmap_live=%u "
+        L"fixed_step_dropped=%llu",
         static_cast<unsigned long long>(g_frameStatistics.frameCount),
         averageWorkMs,
         g_frameStatistics.maximumWorkMs,
         static_cast<unsigned long long>(g_frameStatistics.maximumTickMs),
-        engineStats.particleCount,
-        engineStats.landedCount,
-        engineStats.invalidParticleCount,
-        static_cast<unsigned long long>(g_renderTargetCreateCount),
-        static_cast<unsigned long long>(g_renderTargetReleaseCount),
-        g_renderTarget ? 1u : 0u,
-        static_cast<unsigned long long>(engineStats.bitmapCreateCount),
-        static_cast<unsigned long long>(engineStats.bitmapReleaseCount),
-        engineStats.bitmapActive ? 1u : 0u);
+        simulationStats.particleCount,
+        simulationStats.landedCount,
+        simulationStats.invalidParticleCount,
+        static_cast<unsigned long long>(
+            rendererStats.renderTargetCreateCount),
+        static_cast<unsigned long long>(
+            rendererStats.renderTargetReleaseCount),
+        rendererStats.renderTargetActive ? 1u : 0u,
+        static_cast<unsigned long long>(rendererStats.bitmapCreateCount),
+        static_cast<unsigned long long>(rendererStats.bitmapReleaseCount),
+        rendererStats.bitmapActive ? 1u : 0u,
+        static_cast<unsigned long long>(
+            g_fixedStepScheduler.totalDroppedSteps()));
 
-    if (engineStats.invalidParticleCount != 0)
+    if (simulationStats.invalidParticleCount != 0)
     {
         LogMessage(L"ERROR: invalid particle state detected");
         g_failureSeen = true;
@@ -632,9 +578,8 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         SetDlgItemText(hDlg, IDC_LABEL_WIND, buf);
 
         // 实时预览解注这里：
-        // g_Engine.SetFlakeCount(realCount);
-        // g_Engine.SetGravity(realSpeed);
-        // g_Engine.SetWind(realWind);
+        // To enable live preview, assign these values to g_snowConfig and call
+        // g_simulation.setConfig(g_snowConfig).
 
         return (INT_PTR)TRUE;
     }
@@ -649,9 +594,7 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             g_bEnableMouseInteraction = false;
 
             // 2. 立即应用到引擎 (所见即所得)
-            g_Engine.SetFlakeCount(g_snowCount);
-            g_Engine.SetGravity(g_snowSpeed);
-            g_Engine.SetWind(g_snowWind);
+            ApplySnowConfig();
 
             // 3. 刷新界面控件位置 (让滑块跳回去)
             SendDlgItemMessage(hDlg,
@@ -717,9 +660,7 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             }
 
             // 3. 应用到引擎
-            g_Engine.SetFlakeCount(g_snowCount);
-            g_Engine.SetGravity(g_snowSpeed);
-            g_Engine.SetWind(g_snowWind);
+            ApplySnowConfig();
 
             return (INT_PTR)TRUE;
         }
@@ -837,15 +778,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-    // 【瀑布式开场】预热障碍物数据
-    // 注意：这里 g_Obstacles 已经在 InitInstance 里被填充过一次了
-    // 所以 g_Engine 初始化时能读到正确的数据
-    if (g_appOptions.hasRandomSeed)
-        g_Engine.SetRandomSeed(g_appOptions.randomSeed);
-    g_Engine.Initialize(screenW, screenH);
+    // 【瀑布式开场】预热障碍物数据。M2 仍使用单个 synthetic display，
+    // 并通过 LegacySceneAdapter 保留 MVP 的全局坐标契约。
+    POINT initialPointer = {};
+    const bool initialPointerValid = GetCursorPos(&initialPointer) != FALSE;
+    const SteadyClock::time_point initialTime = SteadyClock::now();
+    const std::int64_t initialTimestampNanoseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            initialTime.time_since_epoch())
+            .count();
+    const yuki::DesktopSnapshot initialSnapshot = g_sceneAdapter.BuildSnapshot(
+        screenW,
+        screenH,
+        g_Obstacles,
+        initialPointer,
+        initialPointerValid,
+        initialTimestampNanoseconds);
+    g_sceneTracker.reset();
+    g_trackedScene = g_sceneTracker.reconcile(initialSnapshot);
+    ApplySnowConfig();
+    const std::uint32_t seed =
+        g_appOptions.hasRandomSeed
+            ? g_appOptions.randomSeed
+            : static_cast<std::uint32_t>(std::random_device{}());
+    g_simulation.reset(seed, g_trackedScene, g_snowConfig);
+    g_fixedStepScheduler.reset();
+    g_previousFrameTime = initialTime;
+    g_hasPreviousFrameTime = true;
+    const yuki::SimulationStats initialStats = g_simulation.stats();
     LogMessage(L"engine_initialized seed=%u particles=%zu screen=%dx%d",
-               g_Engine.GetRandomSeed(),
-               g_Engine.GetStats().particleCount,
+               initialStats.seed,
+               initialStats.particleCount,
                screenW,
                screenH);
 
@@ -886,11 +849,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     }
 
     DiscardAllGraphicsResources();
-    const SnowEngineStats finalStats = g_Engine.GetStats();
+    const yuki::SimulationStats finalStats = g_simulation.stats();
+    const yuki::windows::D2DParticleRendererStats finalRendererStats =
+        g_renderer.GetStats();
     const bool resourcesBalanced =
-        g_renderTargetCreateCount == g_renderTargetReleaseCount &&
-        finalStats.bitmapCreateCount == finalStats.bitmapReleaseCount &&
-        !finalStats.bitmapActive;
+        finalRendererStats.renderTargetCreateCount ==
+            finalRendererStats.renderTargetReleaseCount &&
+        finalRendererStats.bitmapCreateCount ==
+            finalRendererStats.bitmapReleaseCount &&
+        !finalRendererStats.renderTargetActive &&
+        !finalRendererStats.bitmapActive;
 
     if (g_appOptions.IsM1Soak())
     {
@@ -905,10 +873,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         L"resources_balanced=%u",
         g_exitCode,
         g_failureSeen ? 1u : 0u,
-        static_cast<unsigned long long>(g_renderTargetCreateCount),
-        static_cast<unsigned long long>(g_renderTargetReleaseCount),
-        static_cast<unsigned long long>(finalStats.bitmapCreateCount),
-        static_cast<unsigned long long>(finalStats.bitmapReleaseCount),
+        static_cast<unsigned long long>(
+            finalRendererStats.renderTargetCreateCount),
+        static_cast<unsigned long long>(
+            finalRendererStats.renderTargetReleaseCount),
+        static_cast<unsigned long long>(finalRendererStats.bitmapCreateCount),
+        static_cast<unsigned long long>(finalRendererStats.bitmapReleaseCount),
         resourcesBalanced ? 1u : 0u);
 
     if (g_appOptions.IsM1Soak())
@@ -1060,6 +1030,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             LARGE_INTEGER workStart = {};
             QueryPerformanceCounter(&workStart);
+            const SteadyClock::time_point frameTime = SteadyClock::now();
 
             const ULONGLONG tick = GetTickCount64();
             if (tick - lastObstacleUpdate > 500)
@@ -1090,8 +1061,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 constexpr int cycleCounts[] = {0, 1000, 5000};
                 const int requestedCount =
                     cycleCounts[g_cycleIndex % ARRAYSIZE(cycleCounts)];
-                g_Engine.SetFlakeCount(requestedCount);
-                const SnowEngineStats cycleStats = g_Engine.GetStats();
+                g_snowCount = requestedCount;
+                ApplySnowConfig();
+                const yuki::SimulationStats cycleStats = g_simulation.stats();
                 const bool cycleValid =
                     cycleStats.particleCount ==
                         static_cast<std::size_t>(requestedCount) &&
@@ -1137,13 +1109,37 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 }
             }
 
-            g_Engine.Update(sw,
-                            sh,
-                            g_Obstacles,
-                            mousePosition,
-                            g_bEnableMouseInteraction);
+            const std::int64_t timestampNanoseconds =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    frameTime.time_since_epoch())
+                    .count();
+            const yuki::DesktopSnapshot snapshot =
+                g_sceneAdapter.BuildSnapshot(sw,
+                                             sh,
+                                             g_Obstacles,
+                                             mousePosition,
+                                             hasCursorPosition,
+                                             timestampNanoseconds);
+            g_trackedScene = g_sceneTracker.reconcile(snapshot);
 
-            const HRESULT renderResult = Render(hWnd);
+            std::chrono::nanoseconds frameElapsed = {};
+            if (g_hasPreviousFrameTime)
+            {
+                frameElapsed =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        frameTime - g_previousFrameTime);
+            }
+            g_previousFrameTime = frameTime;
+            g_hasPreviousFrameTime = true;
+
+            const yuki::FixedStepPlan fixedStepPlan =
+                g_fixedStepScheduler.consume(frameElapsed);
+            for (std::uint32_t step = 0; step < fixedStepPlan.steps; ++step)
+                g_simulation.step(g_trackedScene);
+
+            const yuki::RenderFrame renderFrame = g_simulation.buildRenderFrame(
+                yuki::windows::LegacySceneAdapter::syntheticDisplayId());
+            const HRESULT renderResult = Render(hWnd, renderFrame);
             if (FAILED(renderResult))
             {
                 ++consecutiveRenderFailures;
@@ -1166,8 +1162,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 consecutiveRenderFailures = 0;
                 if (g_resourceResetPending)
                 {
-                    const SnowEngineStats recoveryStats = g_Engine.GetStats();
-                    if (g_renderTarget && recoveryStats.bitmapActive)
+                    const yuki::windows::D2DParticleRendererStats
+                        recoveryStats = g_renderer.GetStats();
+                    if (recoveryStats.renderTargetActive &&
+                        recoveryStats.bitmapActive)
                     {
                         g_resourceResetPending = false;
                         LogMessage(
@@ -1175,7 +1173,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                             L"target_create=%llu bitmap_create=%llu",
                             static_cast<unsigned long long>(elapsedMs),
                             static_cast<unsigned long long>(
-                                g_renderTargetCreateCount),
+                                recoveryStats.renderTargetCreateCount),
                             static_cast<unsigned long long>(
                                 recoveryStats.bitmapCreateCount));
                     }
@@ -1197,13 +1195,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
             if (g_appOptions.IsM1Soak() && elapsedMs >= soakDeadlineMs)
             {
-                const SnowEngineStats finalCycleStats = g_Engine.GetStats();
+                const yuki::SimulationStats finalCycleStats =
+                    g_simulation.stats();
+                const yuki::windows::D2DParticleRendererStats rendererStats =
+                    g_renderer.GetStats();
                 const bool finalCountMatches =
                     finalCycleStats.particleCount ==
                     static_cast<std::size_t>(g_expectedSoakParticleCount);
                 const bool finalRenderHealthy =
                     SUCCEEDED(renderResult) && consecutiveRenderFailures == 0 &&
-                    g_renderTarget && finalCycleStats.bitmapActive &&
+                    rendererStats.renderTargetActive &&
+                    rendererStats.bitmapActive &&
                     !g_resourceResetPending;
                 const std::size_t expectedCycles =
                     soakDeadlineMs >= 5000
