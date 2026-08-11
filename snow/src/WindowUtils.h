@@ -5,17 +5,18 @@
 
 #pragma comment(lib, "dwmapi.lib")
 
-// --- ĞŞ¸Ä 1£ºÉı¼¶½á¹¹Ìå£¬¼ÓÈë±ê¼Ç ---
+// --- ä¿®æ”¹ 1ï¼šå‡çº§ç»“æ„ä½“ï¼ŒåŠ å…¥æ ‡è®° ---
 struct Obstacle
 {
     RECT rect;
-    bool canAccumulate;  // true=Õı³£»ıÑ©, false=ÎÒÊÇÇ½µ«²»»ıÑ©(Èç×î´ó»¯´°¿Ú)
+    bool canAccumulate;  // true=æ­£å¸¸ç§¯é›ª, false=æˆ‘æ˜¯å¢™ä½†ä¸ç§¯é›ª(å¦‚æœ€å¤§åŒ–çª—å£)
 };
 
 struct SearchContext
 {
     std::vector<Obstacle> *pResult;
     std::vector<RECT>      blockers;
+    HWND                   ignoredWindow;
 };
 
 class WindowUtils
@@ -26,23 +27,27 @@ class WindowUtils
         std::vector<Obstacle> obstacles;
         std::vector<RECT>     blockers;
 
-        // 1. »ñÈ¡ÈÎÎñÀ¸
+        // 1. è·å–ä»»åŠ¡æ 
         HWND hTaskBar = FindWindow(L"Shell_TrayWnd", NULL);
         if (hTaskBar && IsWindowVisible(hTaskBar))
         {
-            RECT rc;
-            GetWindowRect(hTaskBar, &rc);
-            // ÈÎÎñÀ¸¼ÈÊÇÕÏ°­Îï(¿É»ıÑ©)£¬Ò²ÊÇÕÚµ²Îï
-            obstacles.push_back({rc, true});
-            blockers.push_back(rc);
+            RECT rc = {};
+            if (GetWindowRect(hTaskBar, &rc) && rc.right > rc.left &&
+                rc.bottom > rc.top)
+            {
+                // ä»»åŠ¡æ æ—¢æ˜¯éšœç¢ç‰©(å¯ç§¯é›ª)ï¼Œä¹Ÿæ˜¯é®æŒ¡ç‰©
+                obstacles.push_back({rc, true});
+                blockers.push_back(rc);
+            }
         }
 
-        // 2. ±éÀú´°¿Ú
+        // 2. éå†çª—å£
         SearchContext ctx;
-        ctx.pResult  = &obstacles;
-        ctx.blockers = blockers;
+        ctx.pResult       = &obstacles;
+        ctx.blockers      = blockers;
+        ctx.ignoredWindow = myHwnd;
 
-        EnumWindows(EnumWindowsProc, (LPARAM)&ctx);
+        EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&ctx));
 
         return obstacles;
     }
@@ -50,8 +55,8 @@ class WindowUtils
   private:
     static bool IsFullyCovered(const RECT &target, const RECT &blocker)
     {
-        // Èİ²îĞŞÕı
-        const long TOLERANCE = 20;
+        // å®¹å·®ä¿®æ­£
+        constexpr long TOLERANCE = 20;
         return target.left >= (blocker.left - TOLERANCE) &&
                target.right <= (blocker.right + TOLERANCE) &&
                target.top >= (blocker.top - TOLERANCE) &&
@@ -60,15 +65,18 @@ class WindowUtils
 
     static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
     {
-        auto *pCtx = (SearchContext *)lParam;
+        auto *pCtx = reinterpret_cast<SearchContext *>(lParam);
 
+        if (hwnd == pCtx->ignoredWindow)
+            return TRUE;
         if (!IsWindowVisible(hwnd))
             return TRUE;
         if (IsIconic(hwnd))
             return TRUE;
 
-        WCHAR className[256];
-        GetClassName(hwnd, className, 256);
+        WCHAR className[256] = {};
+        if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) == 0)
+            return TRUE;
         if (wcscmp(className, L"SnowWindowClass") == 0)
             return TRUE;
         if (wcscmp(className, L"Progman") == 0)
@@ -76,33 +84,35 @@ class WindowUtils
         if (wcscmp(className, L"WorkerW") == 0)
             return TRUE;
 
-        RECT    rcFrame;
+        RECT    rcFrame = {};
         HRESULT hr = DwmGetWindowAttribute(
             hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rcFrame, sizeof(rcFrame));
-        if (FAILED(hr))
-            GetWindowRect(hwnd, &rcFrame);
+        if (FAILED(hr) && !GetWindowRect(hwnd, &rcFrame))
+            return TRUE;
+        if (rcFrame.right <= rcFrame.left || rcFrame.bottom <= rcFrame.top)
+            return TRUE;
 
-        // [Step 1] ÕÚµ²¼ì²é
+        // [Step 1] é®æŒ¡æ£€æŸ¥
         for (const auto &blocker : pCtx->blockers)
         {
             if (IsFullyCovered(rcFrame, blocker))
-                return TRUE;  // ±»ÍêÈ«µ²×¡£¬ÌŞ³ı
+                return TRUE;  // è¢«å®Œå…¨æŒ¡ä½ï¼Œå‰”é™¤
         }
 
-        // [Step 2] ×¢²áÎªÕÚµ²Îï (ÎÒÊÇÇ½£¡)
+        // [Step 2] æ³¨å†Œä¸ºé®æŒ¡ç‰© (æˆ‘æ˜¯å¢™ï¼)
         pCtx->blockers.push_back(rcFrame);
 
-        // [Step 3] »ıÑ©ÊôĞÔÅĞ¶¨
-        bool isSlippery = (rcFrame.top < 10);  // Ìù¶¥´°¿Ú(×î´ó»¯)ÊÇ¹â»¬µÄ
+        // [Step 3] ç§¯é›ªå±æ€§åˆ¤å®š
+        bool isSlippery = (rcFrame.top < 10);  // è´´é¡¶çª—å£(æœ€å¤§åŒ–)æ˜¯å…‰æ»‘çš„
 
         if (isSlippery)
         {
-            // ËäÈ»ÊÇÇ½£¬µ«²»ÄÜ»ıÑ©
+            // è™½ç„¶æ˜¯å¢™ï¼Œä½†ä¸èƒ½ç§¯é›ª
             pCtx->pResult->push_back({rcFrame, false});
         }
         else
         {
-            // Õı³£´°¿Ú£¬¿ÉÒÔ»ıÑ©
+            // æ­£å¸¸çª—å£ï¼Œå¯ä»¥ç§¯é›ª
             pCtx->pResult->push_back({rcFrame, true});
         }
 

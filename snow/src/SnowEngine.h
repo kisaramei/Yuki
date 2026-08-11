@@ -1,67 +1,88 @@
 #pragma once
-#include <vector>
-#include <d2d1.h>
+
 #include "WindowUtils.h"
 
-// 1. 雪花依然是简单的 struct (数据)
+#include <d2d1.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <random>
+#include <vector>
+
 struct Snowflake
 {
-    float x;
-    float y;
-    float speed;
-    float size;
-    float angle;    // 后面做摇摆用
-    bool  landed;   // 是否着陆
-    float life;     // 堆积后的寿命 (1.0 -> 0.0)
-    float maxSize;  // 记住它原本的大小，用于融化时缩放
+    float x       = 0.0f;
+    float y       = 0.0f;
+    float speed   = 0.0f;
+    float size    = 0.0f;
+    float angle   = 0.0f;
+    bool  landed  = false;
+    float life    = 1.0f;
+    float maxSize = 0.0f;
 };
 
-// 2. 引擎类 (逻辑)
+struct SnowEngineStats
+{
+    std::size_t  particleCount        = 0;
+    std::size_t  landedCount          = 0;
+    std::size_t  invalidParticleCount = 0;
+    std::uint64_t bitmapCreateCount   = 0;
+    std::uint64_t bitmapReleaseCount  = 0;
+    bool          bitmapActive        = false;
+};
+
 class SnowEngine
 {
   public:
     SnowEngine();
     ~SnowEngine();
 
-    // 初始化：传入屏幕大小
     void Initialize(int screenWidth, int screenHeight);
 
-    // 更新：传入屏幕大小（应对分辨率改变）
     void Update(int                          screenWidth,
                 int                          screenHeight,
                 const std::vector<Obstacle> &obstacles,
-                POINT                        mousePos);
+                POINT                        mousePos,
+                bool                         enableMouseInteraction);
 
-    // 渲染：传入 Direct2D 的 RenderTarget 和画笔
-    void Render(ID2D1HwndRenderTarget    *pRenderTarget,
-                ID2D1RadialGradientBrush *pBrush);
+    HRESULT Render(ID2D1HwndRenderTarget *renderTarget);
+    void    DiscardDeviceResources();
 
-    // 资源清理：当设备丢失或重置时，需要清理缓存的位图
-    void DiscardDeviceResources();
-
-    // --- 新增参数控制 ---
     void SetFlakeCount(int count);
     void SetGravity(float gravity);
     void SetWind(float wind);
+    void SetRandomSeed(std::uint32_t seed);
+
+    std::uint32_t GetRandomSeed() const;
+    SnowEngineStats GetStats() const;
 
   private:
-    std::vector<Snowflake> m_snowflakes;  // 这里管理所有雪花
+    static constexpr int kDefaultFlakeCount = 1000;
+    static constexpr int kMaximumFlakeCount = 5000;
 
-    float m_speedFactor = 1.0f;  // 默认 1.0
-    float m_windForce   = 0.0f;  // 默认 0.0
+    std::vector<Snowflake> m_snowflakes;
 
-    // 缓存的雪花位图
-    ID2D1Bitmap *m_pSnowBitmap = nullptr;
+    float m_speedFactor = 1.0f;
+    float m_windForce   = 0.0f;
+    int   m_screenWidth  = 1;
+    int   m_screenHeight = 1;
 
-    // 均匀分布采样
+    POINT m_lastMouse          = {};
+    bool  m_hasLastMouseSample = false;
+
+    std::uint32_t m_randomSeed;
+    std::mt19937  m_randomEngine;
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_snowBitmap;
+    std::uint64_t m_bitmapCreateCount  = 0;
+    std::uint64_t m_bitmapReleaseCount = 0;
+
     float RandomFloat(float min, float max);
-
-    // 正态分布采样
-    float RandomNormal(float mean, float stddev);
-
-    // 重置单颗雪花的函数(复用逻辑)
-    void ResetSnowflake(Snowflake &s, int screenWidth, int screenHeight);
-
-    // 内部函数：创建母版图片
-    void CreateSnowBitmap(ID2D1HwndRenderTarget *pRenderTarget);
+    float RandomNormal(float mean, float standardDeviation);
+    void  ResetSnowflake(Snowflake &snowflake,
+                         int        screenWidth,
+                         int        screenHeight);
+    HRESULT CreateSnowBitmap(ID2D1HwndRenderTarget *renderTarget);
 };

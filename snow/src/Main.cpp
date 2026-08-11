@@ -5,11 +5,19 @@
 #include "SnowEngine.h"
 #include "WindowUtils.h"
 
-#include <vector>
+#include <commctrl.h>
 #include <d2d1.h>
 #include <dwmapi.h>
-#include <shellapi.h>  // --- 露露叶新增：托盘图标必须的头文件 ---
-#include <commctrl.h>  // 滑块控件需要这个
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cwchar>
+#include <limits>
+#include <string>
+#include <vector>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -21,14 +29,15 @@
 #define WM_TRAYICON      (WM_USER + 1)  // 自定义消息 ID
 #define ID_TRAY_ICON     1001           // 图标 ID
 #define IDM_TRAY_EXIT    1002           // 菜单：退出
-#define IDM_TRAY_SETTING 1003           // 菜单：设置
 #define IDT_TIMER_SNOW   1004           // 雪花刷新定时器
 
-// --- Direct2D 全局变量 ---
-ID2D1Factory                *pD2DFactory    = nullptr;
-ID2D1HwndRenderTarget       *pRenderTarget  = nullptr;
-ID2D1RadialGradientBrush    *pRadialBrush   = nullptr;
-ID2D1GradientStopCollection *pGradientStops = nullptr;
+using Microsoft::WRL::ComPtr;
+
+// Direct2D factory 是进程级资源，render target 和引擎位图是设备级资源。
+ComPtr<ID2D1Factory>          g_d2dFactory;
+ComPtr<ID2D1HwndRenderTarget> g_renderTarget;
+std::uint64_t g_renderTargetCreateCount  = 0;
+std::uint64_t g_renderTargetReleaseCount = 0;
 
 // --- 定义全局引擎实例 ---
 SnowEngine g_Engine;
@@ -42,11 +51,60 @@ WCHAR                 szWindowClass[MAX_LOADSTRING];
 std::vector<Obstacle> g_Obstacles;
 NOTIFYICONDATA g_nid = {};  // --- 露露叶新增：托盘图标数据结构 ---
 
+struct AppOptions
+{
+    bool          hasRandomSeed = false;
+    std::uint32_t randomSeed    = 0;
+    std::uint32_t soakSeconds   = 0;
+
+    bool IsM1Soak() const { return soakSeconds > 0; }
+};
+
+struct FrameStatistics
+{
+    LARGE_INTEGER frequency       = {};
+    std::uint64_t frameCount      = 0;
+    double        totalWorkMs     = 0.0;
+    double        maximumWorkMs   = 0.0;
+    ULONGLONG     intervalStartMs = 0;
+    ULONGLONG     previousTickMs  = 0;
+    ULONGLONG     maximumTickMs   = 0;
+};
+
+AppOptions     g_appOptions;
+FrameStatistics g_frameStatistics;
+HANDLE         g_logFile       = INVALID_HANDLE_VALUE;
+std::uint64_t  g_logBytes      = 0;
+std::wstring   g_logPath;
+int            g_exitCode      = 0;
+bool           g_failureSeen   = false;
+bool           g_soakCompleted = false;
+bool           g_logWriteFailed = false;
+bool           g_resourceResetPending = false;
+ULONGLONG      g_runStartMs    = 0;
+ULONGLONG      g_nextCycleMs   = 5000;
+ULONGLONG      g_nextResetMs   = 30000;
+std::size_t    g_cycleIndex    = 0;
+std::size_t    g_forcedResourceResetCount = 0;
+int            g_expectedSoakParticleCount = 1000;
+std::uint64_t  g_totalFrameCount = 0;
+ULONGLONG      g_largestTickGapMs = 0;
+
 // 前向声明:
 ATOM             MyRegisterClass(HINSTANCE hInstance);
 BOOL             InitInstance(HINSTANCE, int);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 INT_PTR CALLBACK About(HWND, UINT, WPARAM, LPARAM);
+
+void    InitializeLogging();
+void    ShutdownLogging();
+bool    LogMessage(const wchar_t *format, ...);
+bool    ParseOptions();
+HRESULT CreateDeviceResources(HWND hWnd);
+void    DiscardDeviceResources();
+void    DiscardAllGraphicsResources();
+HRESULT Render(HWND hWnd);
+void    RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick);
 
 // 全局设置状态
 HWND  g_hSettingsDlg            = nullptr;  // 记录设置窗口是不是开着
@@ -54,7 +112,418 @@ int   g_snowCount               = 1000;     // 记住当前的雪量
 float g_snowSpeed               = 1.0f;     // 记住当前的速度
 float g_snowWind                = 0.0f;     // 记住当前的风力
 bool  g_bEnableMouseInteraction = false;    // 交互功能开关，默认关闭
-POINT g_ptLastMouse = {0, 0};  // 记录上一帧的鼠标位置，用于计算移动
+
+namespace
+{
+constexpr std::uint64_t kMaximumLogBytes = 1024 * 1024;
+
+void RecordLogWriteFailure(DWORD error, DWORD expectedBytes, DWORD actualBytes)
+{
+    g_logWriteFailed = true;
+    if (g_appOptions.IsM1Soak())
+    {
+        g_failureSeen = true;
+        if (g_exitCode == 0)
+            g_exitCode = 6;
+    }
+
+    wchar_t failure[256] = {};
+    _snwprintf_s(failure,
+                 ARRAYSIZE(failure),
+                 _TRUNCATE,
+                 L"ERROR: log WriteFile failed error=%lu expected=%lu actual=%lu\r\n",
+                 error,
+                 expectedBytes,
+                 actualBytes);
+    OutputDebugStringW(failure);
+}
+
+bool TryParseUnsigned(const wchar_t *text, std::uint32_t *value)
+{
+    if (!text || !*text || !value || *text == L'-')
+        return false;
+
+    errno = 0;
+    wchar_t                 *end    = nullptr;
+    const unsigned long long parsed = std::wcstoull(text, &end, 10);
+    if (errno == ERANGE || !end || *end != L'\0' ||
+        parsed > std::numeric_limits<std::uint32_t>::max())
+        return false;
+
+    *value = static_cast<std::uint32_t>(parsed);
+    return true;
+}
+
+const wchar_t *ReadOptionValue(int          argumentCount,
+                               wchar_t    **arguments,
+                               int         &index,
+                               const wchar_t *name)
+{
+    const std::size_t nameLength = std::wcslen(name);
+    if (std::wcsncmp(arguments[index], name, nameLength) != 0)
+        return nullptr;
+
+    if (arguments[index][nameLength] == L'=')
+        return arguments[index] + nameLength + 1;
+
+    if (arguments[index][nameLength] == L'\0' && index + 1 < argumentCount)
+        return arguments[++index];
+
+    return nullptr;
+}
+}  // namespace
+
+void InitializeLogging()
+{
+    wchar_t localAppData[32768] = {};
+    DWORD length = GetEnvironmentVariableW(
+        L"LOCALAPPDATA", localAppData, ARRAYSIZE(localAppData));
+
+    std::wstring directory;
+    if (length > 0 && length < ARRAYSIZE(localAppData))
+    {
+        directory.assign(localAppData, length);
+        directory += L"\\Yuki";
+    }
+    else
+    {
+        wchar_t temporaryPath[MAX_PATH] = {};
+        length = GetTempPathW(ARRAYSIZE(temporaryPath), temporaryPath);
+        if (length == 0 || length >= ARRAYSIZE(temporaryPath))
+            return;
+        directory.assign(temporaryPath, length);
+        directory += L"Yuki";
+    }
+
+    if (!CreateDirectoryW(directory.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS)
+        return;
+
+    g_logPath = directory + L"\\yuki-m1.log";
+    g_logFile = CreateFileW(g_logPath.c_str(),
+                            GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr,
+                            OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+    if (g_logFile == INVALID_HANDLE_VALUE)
+        return;
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(g_logFile, &size))
+        size.QuadPart = 0;
+
+    if (size.QuadPart >= static_cast<LONGLONG>(kMaximumLogBytes))
+    {
+        const LARGE_INTEGER beginning = {};
+        SetFilePointerEx(g_logFile, beginning, nullptr, FILE_BEGIN);
+        SetEndOfFile(g_logFile);
+        g_logBytes = 0;
+    }
+    else
+    {
+        const LARGE_INTEGER end = {};
+        SetFilePointerEx(g_logFile, end, nullptr, FILE_END);
+        g_logBytes = static_cast<std::uint64_t>(size.QuadPart);
+    }
+}
+
+void ShutdownLogging()
+{
+    if (g_logFile != INVALID_HANDLE_VALUE)
+    {
+        FlushFileBuffers(g_logFile);
+        CloseHandle(g_logFile);
+        g_logFile = INVALID_HANDLE_VALUE;
+    }
+}
+
+bool LogMessage(const wchar_t *format, ...)
+{
+    wchar_t message[1024] = {};
+    va_list arguments;
+    va_start(arguments, format);
+    _vsnwprintf_s(message, ARRAYSIZE(message), _TRUNCATE, format, arguments);
+    va_end(arguments);
+
+    SYSTEMTIME localTime = {};
+    GetLocalTime(&localTime);
+
+    wchar_t line[1280] = {};
+    _snwprintf_s(line,
+                 ARRAYSIZE(line),
+                 _TRUNCATE,
+                 L"%04u-%02u-%02u %02u:%02u:%02u.%03u %ls\r\n",
+                 localTime.wYear,
+                 localTime.wMonth,
+                 localTime.wDay,
+                 localTime.wHour,
+                 localTime.wMinute,
+                 localTime.wSecond,
+                 localTime.wMilliseconds,
+                 message);
+    if (g_logFile == INVALID_HANDLE_VALUE)
+    {
+        if (g_appOptions.IsM1Soak())
+        {
+            RecordLogWriteFailure(ERROR_INVALID_HANDLE, 0, 0);
+            return false;
+        }
+        OutputDebugStringW(line);
+        return true;
+    }
+
+    char utf8Line[4096] = {};
+    const int byteCount = WideCharToMultiByte(CP_UTF8,
+                                               0,
+                                               line,
+                                               -1,
+                                               utf8Line,
+                                               ARRAYSIZE(utf8Line),
+                                               nullptr,
+                                               nullptr);
+    if (byteCount <= 1)
+    {
+        RecordLogWriteFailure(ERROR_NO_UNICODE_TRANSLATION, 0, 0);
+        return false;
+    }
+
+    const DWORD bytesToWrite = static_cast<DWORD>(byteCount - 1);
+    if (g_logBytes + bytesToWrite > kMaximumLogBytes)
+    {
+        const LARGE_INTEGER beginning = {};
+        SetFilePointerEx(g_logFile, beginning, nullptr, FILE_BEGIN);
+        SetEndOfFile(g_logFile);
+        g_logBytes = 0;
+    }
+
+    DWORD bytesWritten = 0;
+    const BOOL writeSucceeded = WriteFile(g_logFile,
+                                          utf8Line,
+                                          bytesToWrite,
+                                          &bytesWritten,
+                                          nullptr);
+    if (!writeSucceeded || bytesWritten != bytesToWrite)
+    {
+        const DWORD error = writeSucceeded ? ERROR_WRITE_FAULT : GetLastError();
+        RecordLogWriteFailure(error, bytesToWrite, bytesWritten);
+        return false;
+    }
+
+    g_logBytes += bytesWritten;
+    OutputDebugStringW(line);
+    return true;
+}
+
+bool ParseOptions()
+{
+    int      argumentCount = 0;
+    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+    if (!arguments)
+        return false;
+
+    bool valid = true;
+    for (int i = 1; i < argumentCount; ++i)
+    {
+        const wchar_t *value =
+            ReadOptionValue(argumentCount, arguments, i, L"--seed");
+        if (value)
+        {
+            if (TryParseUnsigned(value, &g_appOptions.randomSeed))
+                g_appOptions.hasRandomSeed = true;
+            else
+                valid = false;
+            continue;
+        }
+
+        value = ReadOptionValue(
+            argumentCount, arguments, i, L"--m1-soak-seconds");
+        if (value)
+        {
+            std::uint32_t seconds = 0;
+            if (!TryParseUnsigned(value, &seconds) || seconds == 0)
+                valid = false;
+            else
+                g_appOptions.soakSeconds = seconds;
+            continue;
+        }
+
+        valid = false;
+    }
+
+    LocalFree(arguments);
+    if (g_appOptions.IsM1Soak() && !g_appOptions.hasRandomSeed)
+    {
+        g_appOptions.hasRandomSeed = true;
+        g_appOptions.randomSeed    = 0x594B4931u;
+    }
+    return valid;
+}
+
+HRESULT CreateDeviceResources(HWND hWnd)
+{
+    if (!g_d2dFactory)
+    {
+        D2D1_FACTORY_OPTIONS options = {};
+#ifdef _DEBUG
+        options.debugLevel = D2D1_DEBUG_LEVEL_INFORMATION;
+#endif
+        const HRESULT factoryResult = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory),
+            &options,
+            reinterpret_cast<void **>(g_d2dFactory.GetAddressOf()));
+        if (FAILED(factoryResult))
+            return factoryResult;
+    }
+
+    if (g_renderTarget)
+        return S_OK;
+
+    RECT clientRect = {};
+    if (!GetClientRect(hWnd, &clientRect))
+    {
+        const DWORD error = GetLastError();
+        return HRESULT_FROM_WIN32(error != ERROR_SUCCESS ? error
+                                                         : ERROR_GEN_FAILURE);
+    }
+
+    const LONG width  = clientRect.right - clientRect.left;
+    const LONG height = clientRect.bottom - clientRect.top;
+    if (width <= 0 || height <= 0)
+        return E_INVALIDARG;
+
+    const D2D1_PIXEL_FORMAT pixelFormat = D2D1::PixelFormat(
+        DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    const D2D1_RENDER_TARGET_PROPERTIES properties =
+        D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                     pixelFormat);
+    const D2D1_SIZE_U size = D2D1::SizeU(static_cast<UINT32>(width),
+                                         static_cast<UINT32>(height));
+    const HRESULT targetResult = g_d2dFactory->CreateHwndRenderTarget(
+        properties,
+        D2D1::HwndRenderTargetProperties(hWnd, size),
+        g_renderTarget.GetAddressOf());
+    if (FAILED(targetResult))
+        return targetResult;
+
+    g_renderTarget->SetDpi(96.0f, 96.0f);
+    ++g_renderTargetCreateCount;
+    return S_OK;
+}
+
+void DiscardDeviceResources()
+{
+    // 位图引用 render target 的设备域，必须先释放位图。
+    g_Engine.DiscardDeviceResources();
+    if (g_renderTarget)
+    {
+        g_renderTarget.Reset();
+        ++g_renderTargetReleaseCount;
+    }
+}
+
+void DiscardAllGraphicsResources()
+{
+    DiscardDeviceResources();
+    g_d2dFactory.Reset();
+}
+
+HRESULT Render(HWND hWnd)
+{
+    HRESULT result = CreateDeviceResources(hWnd);
+    if (FAILED(result))
+        return result;
+
+    g_renderTarget->BeginDraw();
+    g_renderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    const HRESULT engineResult = g_Engine.Render(g_renderTarget.Get());
+    const HRESULT drawResult   = g_renderTarget->EndDraw();
+
+    if (engineResult == D2DERR_RECREATE_TARGET ||
+        drawResult == D2DERR_RECREATE_TARGET)
+    {
+        LogMessage(L"Direct2D requested target recreation");
+        DiscardDeviceResources();
+        return D2DERR_RECREATE_TARGET;
+    }
+
+    if (FAILED(engineResult))
+        return engineResult;
+    return drawResult;
+}
+
+void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
+{
+    ++g_frameStatistics.frameCount;
+    ++g_totalFrameCount;
+    g_frameStatistics.totalWorkMs += workMilliseconds;
+    if (workMilliseconds > g_frameStatistics.maximumWorkMs)
+        g_frameStatistics.maximumWorkMs = workMilliseconds;
+
+    if (g_frameStatistics.previousTickMs != 0)
+    {
+        const ULONGLONG interval = tick - g_frameStatistics.previousTickMs;
+        if (interval > g_frameStatistics.maximumTickMs)
+            g_frameStatistics.maximumTickMs = interval;
+        if (interval > g_largestTickGapMs)
+            g_largestTickGapMs = interval;
+        if (g_appOptions.IsM1Soak() && interval > 2000)
+        {
+            LogMessage(L"ERROR: timer gap exceeded 2000 ms actual=%llu",
+                       static_cast<unsigned long long>(interval));
+            g_failureSeen = true;
+        }
+    }
+    g_frameStatistics.previousTickMs = tick;
+
+    if (g_frameStatistics.intervalStartMs == 0)
+        g_frameStatistics.intervalStartMs = tick;
+    if (tick - g_frameStatistics.intervalStartMs < 10000)
+        return;
+
+    const SnowEngineStats engineStats = g_Engine.GetStats();
+    const double averageWorkMs = g_frameStatistics.frameCount == 0
+                                     ? 0.0
+                                     : g_frameStatistics.totalWorkMs /
+                                           g_frameStatistics.frameCount;
+    LogMessage(
+        L"stats frames=%llu work_avg_ms=%.3f work_max_ms=%.3f "
+        L"tick_max_ms=%llu particles=%zu landed=%zu invalid=%zu "
+        L"target_create=%llu target_release=%llu target_live=%u "
+        L"bitmap_create=%llu bitmap_release=%llu bitmap_live=%u",
+        static_cast<unsigned long long>(g_frameStatistics.frameCount),
+        averageWorkMs,
+        g_frameStatistics.maximumWorkMs,
+        static_cast<unsigned long long>(g_frameStatistics.maximumTickMs),
+        engineStats.particleCount,
+        engineStats.landedCount,
+        engineStats.invalidParticleCount,
+        static_cast<unsigned long long>(g_renderTargetCreateCount),
+        static_cast<unsigned long long>(g_renderTargetReleaseCount),
+        g_renderTarget ? 1u : 0u,
+        static_cast<unsigned long long>(engineStats.bitmapCreateCount),
+        static_cast<unsigned long long>(engineStats.bitmapReleaseCount),
+        engineStats.bitmapActive ? 1u : 0u);
+
+    if (engineStats.invalidParticleCount != 0)
+    {
+        LogMessage(L"ERROR: invalid particle state detected");
+        g_failureSeen = true;
+        if (g_appOptions.IsM1Soak())
+        {
+            g_exitCode = 2;
+            DestroyWindow(hWnd);
+        }
+    }
+
+    g_frameStatistics.frameCount      = 0;
+    g_frameStatistics.totalWorkMs     = 0.0;
+    g_frameStatistics.maximumWorkMs   = 0.0;
+    g_frameStatistics.maximumTickMs   = 0;
+    g_frameStatistics.intervalStartMs = tick;
+}
 
 // ---------------------------------------------------------
 //  设置窗口的处理函数 (非模态版)
@@ -66,23 +535,24 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
     {
     case WM_INITDIALOG: {
         // === 1. 窗口居中逻辑 (再也不用忍受左上角了) ===
-        RECT rcOwner, rcDlg;
-        // 获取屏幕大小
-        GetWindowRect(GetDesktopWindow(), &rcOwner);
-        // 获取对话框本身大小
-        GetWindowRect(hDlg, &rcDlg);
-
-        int dlgW    = rcDlg.right - rcDlg.left;
-        int dlgH    = rcDlg.bottom - rcDlg.top;
-        int screenW = rcOwner.right - rcOwner.left;
-        int screenH = rcOwner.bottom - rcOwner.top;
-
-        // 计算居中坐标
-        int x = (screenW - dlgW) / 2;
-        int y = (screenH - dlgH) / 2;
-
-        // 移动窗口
-        SetWindowPos(hDlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE);
+        RECT rcOwner = {};
+        RECT rcDlg   = {};
+        if (GetWindowRect(GetDesktopWindow(), &rcOwner) &&
+            GetWindowRect(hDlg, &rcDlg))
+        {
+            const int dlgW    = rcDlg.right - rcDlg.left;
+            const int dlgH    = rcDlg.bottom - rcDlg.top;
+            const int screenW = rcOwner.right - rcOwner.left;
+            const int screenH = rcOwner.bottom - rcOwner.top;
+            const int x       = (screenW - dlgW) / 2;
+            const int y       = (screenH - dlgH) / 2;
+            SetWindowPos(hDlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE);
+        }
+        else
+        {
+            LogMessage(L"WARNING: settings window centering failed error=%lu",
+                       GetLastError());
+        }
 
         // === 2. 初始化滑块范围 (更合理的范围) ===
 
@@ -138,12 +608,12 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_HSCROLL:  // 拖动滑块时
     {
         // 获取控件的“刻度值”
-        int countPos =
-            SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0);
-        int speedPos =
-            SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0);
-        int windPos =
-            SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0);
+        int countPos = static_cast<int>(
+            SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0));
+        int speedPos = static_cast<int>(
+            SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0));
+        int windPos = static_cast<int>(
+            SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0));
 
         // === 数学转换 (刻度 -> 实际值) ===
         int   realCount = countPos * 100;          // 1格 = 100片
@@ -219,12 +689,12 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         else if (LOWORD(wParam) == IDOK)
         {
             // === 点击确定：计算并应用 ===
-            int countPos =
-                SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0);
-            int speedPos =
-                SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0);
-            int windPos =
-                SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0);
+            int countPos = static_cast<int>(
+                SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0));
+            int speedPos = static_cast<int>(
+                SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0));
+            int windPos = static_cast<int>(
+                SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0));
 
             // 1. 转换回实际参数
             int   realCount = countPos * 100;
@@ -261,6 +731,11 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
     }
+
+    case WM_NCDESTROY:
+        if (g_hSettingsDlg == hDlg)
+            g_hSettingsDlg = nullptr;
+        break;
     }
     return (INT_PTR)FALSE;
 }
@@ -289,84 +764,12 @@ void InitNotifyIcon(HWND hWnd)
 
 void DeleteNotifyIcon() { Shell_NotifyIcon(NIM_DELETE, &g_nid); }
 
-// 渲染函数
-void Render(HWND hWnd)
+void CleanupWindowResources(HWND hWnd)
 {
-    if (!pRenderTarget)
-    {
-        RECT rc;
-        GetClientRect(hWnd, &rc);
-        D2D1_SIZE_U size = D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top);
-
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                                     &pD2DFactory)))
-            return;
-
-        D2D1_PIXEL_FORMAT pixelFormat = D2D1::PixelFormat(
-            DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED);
-
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT, pixelFormat);
-
-        if (FAILED(pD2DFactory->CreateHwndRenderTarget(
-                props,
-                D2D1::HwndRenderTargetProperties(hWnd, size),
-                &pRenderTarget)))
-            return;
-
-        // 强制 DPI 为 96 (1:1 物理像素)
-        pRenderTarget->SetDpi(96.0f, 96.0f);
-
-        // 既然能走到这里，说明 RenderTarget 肯定创建成功了。
-        // 通知引擎：旧的 RenderTarget 没了，请把关联的位图资源扔掉，下次重画。
-        g_Engine.DiscardDeviceResources();
-
-        if (!pRadialBrush)
-        {
-            D2D1_GRADIENT_STOP stops[] = {
-                {0.0f, D2D1::ColorF(D2D1::ColorF::White, 1.0f)},
-                {1.0f, D2D1::ColorF(D2D1::ColorF::White, 0.0f)}};
-
-            if (FAILED(pRenderTarget->CreateGradientStopCollection(
-                    stops,
-                    2,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                    &pGradientStops)))
-                return;
-
-            if (FAILED(pRenderTarget->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(
-                        D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 0, 0),
-                    pGradientStops,
-                    &pRadialBrush)))
-                return;
-        }
-    }
-
-    pRenderTarget->BeginDraw();
-    pRenderTarget->Clear(D2D1::ColorF(0, 0, 0, 0));
-    g_Engine.Render(pRenderTarget, pRadialBrush);
-
-    HRESULT hr = pRenderTarget->EndDraw();
-
-    // --- 露露叶新增：设备丢失处理 ---
-    if (hr == D2DERR_RECREATE_TARGET)
-    {
-        // 显卡掉了，释放所有资源，下次重来
-        if (pRenderTarget)
-        {
-            pRenderTarget->Release();
-            pRenderTarget = nullptr;
-        }
-        if (pRadialBrush)
-        {
-            pRadialBrush->Release();
-            pRadialBrush = nullptr;
-        }
-        // 通知引擎也扔掉它的图片
-        g_Engine.DiscardDeviceResources();
-    }
+    KillTimer(hWnd, IDT_TIMER_SNOW);
+    if (g_hSettingsDlg && IsWindow(g_hSettingsDlg))
+        DestroyWindow(g_hSettingsDlg);
+    DeleteNotifyIcon();
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
@@ -380,20 +783,54 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
 
-    INITCOMMONCONTROLSEX icex;
+    InitializeLogging();
+    if (!ParseOptions())
+    {
+        LogMessage(L"ERROR: invalid command line; supported options are "
+                   L"--seed <uint32> and --m1-soak-seconds <seconds>");
+        ShutdownLogging();
+        return 1;
+    }
+    if (g_appOptions.IsM1Soak() && g_logFile == INVALID_HANDLE_VALUE)
+    {
+        LogMessage(L"ERROR: M1 soak requires a writable local log file");
+        ShutdownLogging();
+        return 5;
+    }
+
+#ifdef _DEBUG
+    constexpr const wchar_t *configuration = L"Debug";
+#else
+    constexpr const wchar_t *configuration = L"Release";
+#endif
+    LogMessage(L"session_start configuration=%ls soak_seconds=%u log=%ls",
+               configuration,
+               g_appOptions.soakSeconds,
+               g_logPath.empty() ? L"debug-output-only" : g_logPath.c_str());
+
+    INITCOMMONCONTROLSEX icex = {};
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
     icex.dwICC  = ICC_WIN95_CLASSES;  // 启用滑块等控件
-    InitCommonControlsEx(&icex);
+    if (!InitCommonControlsEx(&icex))
+        LogMessage(L"WARNING: InitCommonControlsEx failed error=%lu", GetLastError());
 
     LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
     // 强制使用硬编码的类名，确保和 WindowUtils 匹配
     wcscpy_s(szWindowClass, MAX_LOADSTRING, L"SnowWindowClass");
 
-    MyRegisterClass(hInstance);
+    if (!MyRegisterClass(hInstance))
+    {
+        LogMessage(L"ERROR: RegisterClassExW failed error=%lu", GetLastError());
+        ShutdownLogging();
+        return 1;
+    }
 
     if (!InitInstance(hInstance, nCmdShow))
     {
-        return FALSE;
+        LogMessage(L"ERROR: window initialization failed error=%lu", GetLastError());
+        DiscardAllGraphicsResources();
+        ShutdownLogging();
+        return 1;
     }
 
     // 主循环前的数据初始化
@@ -403,15 +840,29 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     // 【瀑布式开场】预热障碍物数据
     // 注意：这里 g_Obstacles 已经在 InitInstance 里被填充过一次了
     // 所以 g_Engine 初始化时能读到正确的数据
+    if (g_appOptions.hasRandomSeed)
+        g_Engine.SetRandomSeed(g_appOptions.randomSeed);
     g_Engine.Initialize(screenW, screenH);
+    LogMessage(L"engine_initialized seed=%u particles=%zu screen=%dx%d",
+               g_Engine.GetRandomSeed(),
+               g_Engine.GetStats().particleCount,
+               screenW,
+               screenH);
 
-    HACCEL hAccelTable = LoadAccelerators(hInstance, MAKEINTRESOURCE(IDC_SNOW));
-    MSG    msg;
+    if (!QueryPerformanceFrequency(&g_frameStatistics.frequency) ||
+        g_frameStatistics.frequency.QuadPart <= 0)
+    {
+        LogMessage(L"ERROR: QueryPerformanceFrequency failed error=%lu",
+                   GetLastError());
+        g_exitCode = 1;
+        DestroyWindow(g_nid.hWnd);
+    }
+    g_runStartMs = GetTickCount64();
 
-    // --- 露露叶修改：回归最纯朴的消息循环 ---
-    // 不再需要 PeekMessage 和那些复杂的 else 逻辑了
-    // 所有的驱动力都来自 WM_TIMER 消息
-    while (GetMessage(&msg, nullptr, 0, 0))
+    MSG  msg = {};
+    BOOL getMessageResult = FALSE;
+
+    while ((getMessageResult = GetMessage(&msg, nullptr, 0, 0)) > 0)
     {
         // 如果消息是发给非模态对话框的，就让对话框自己处理
         // 否则才分发给主窗口
@@ -422,22 +873,91 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         }
     }
 
-    // 资源清理
-    if (pRadialBrush)
-        pRadialBrush->Release();
-    if (pGradientStops)
-        pGradientStops->Release();
-    if (pRenderTarget)
-        pRenderTarget->Release();
-    if (pD2DFactory)
-        pD2DFactory->Release();
+    if (getMessageResult == -1)
+    {
+        const DWORD error = GetLastError();
+        LogMessage(L"ERROR: GetMessageW failed error=%lu", error);
+        g_exitCode = 4;
 
-    return (int)msg.wParam;
+        // GetMessage 失败不会产生 WM_DESTROY；显式销毁主窗口以复用正常的
+        // timer、设置窗口和托盘清理路径。销毁本身失败时仍执行同一清理。
+        if (!IsWindow(g_nid.hWnd) || !DestroyWindow(g_nid.hWnd))
+            CleanupWindowResources(g_nid.hWnd);
+    }
+
+    DiscardAllGraphicsResources();
+    const SnowEngineStats finalStats = g_Engine.GetStats();
+    const bool resourcesBalanced =
+        g_renderTargetCreateCount == g_renderTargetReleaseCount &&
+        finalStats.bitmapCreateCount == finalStats.bitmapReleaseCount &&
+        !finalStats.bitmapActive;
+
+    if (g_appOptions.IsM1Soak())
+    {
+        if ((!g_soakCompleted || g_failureSeen) && g_exitCode == 0)
+            g_exitCode = 2;
+        if (!resourcesBalanced && g_exitCode == 0)
+            g_exitCode = 3;
+    }
+    LogMessage(
+        L"session_end result=%d failure_seen=%u target_create=%llu "
+        L"target_release=%llu bitmap_create=%llu bitmap_release=%llu "
+        L"resources_balanced=%u",
+        g_exitCode,
+        g_failureSeen ? 1u : 0u,
+        static_cast<unsigned long long>(g_renderTargetCreateCount),
+        static_cast<unsigned long long>(g_renderTargetReleaseCount),
+        static_cast<unsigned long long>(finalStats.bitmapCreateCount),
+        static_cast<unsigned long long>(finalStats.bitmapReleaseCount),
+        resourcesBalanced ? 1u : 0u);
+
+    if (g_appOptions.IsM1Soak())
+    {
+        const bool resultLogged =
+            LogMessage(L"M1_SOAK_RESULT status=%ls exit_code=%d completed=%u "
+                       L"invalid=%zu resources_balanced=%u frames=%llu "
+                       L"max_gap_ms=%llu cycles=%zu resets=%zu "
+                       L"log_write_failed=%u",
+                       g_exitCode == 0 ? L"PASS" : L"FAIL",
+                       g_exitCode,
+                       g_soakCompleted ? 1u : 0u,
+                       finalStats.invalidParticleCount,
+                       resourcesBalanced ? 1u : 0u,
+                       static_cast<unsigned long long>(g_totalFrameCount),
+                       static_cast<unsigned long long>(g_largestTickGapMs),
+                       g_cycleIndex,
+                       g_forcedResourceResetCount,
+                       g_logWriteFailed ? 1u : 0u);
+        if (!resultLogged)
+        {
+            wchar_t fallback[512] = {};
+            _snwprintf_s(
+                fallback,
+                ARRAYSIZE(fallback),
+                _TRUNCATE,
+                L"M1_SOAK_RESULT status=FAIL exit_code=%d completed=%u "
+                L"invalid=%zu resources_balanced=%u frames=%llu "
+                L"max_gap_ms=%llu cycles=%zu resets=%zu "
+                L"log_write_failed=1\r\n",
+                g_exitCode,
+                g_soakCompleted ? 1u : 0u,
+                finalStats.invalidParticleCount,
+                resourcesBalanced ? 1u : 0u,
+                static_cast<unsigned long long>(g_totalFrameCount),
+                static_cast<unsigned long long>(g_largestTickGapMs),
+                g_cycleIndex,
+                g_forcedResourceResetCount);
+            OutputDebugStringW(fallback);
+        }
+    }
+
+    ShutdownLogging();
+    return g_exitCode != 0 ? g_exitCode : static_cast<int>(msg.wParam);
 }
 
 ATOM MyRegisterClass(HINSTANCE hInstance)
 {
-    WNDCLASSEXW wcex;
+    WNDCLASSEXW wcex = {};
     wcex.cbSize        = sizeof(WNDCLASSEX);
     wcex.style         = CS_HREDRAW | CS_VREDRAW;
     wcex.lpfnWndProc   = WndProc;
@@ -456,12 +976,18 @@ ATOM MyRegisterClass(HINSTANCE hInstance)
 
 BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 {
+    UNREFERENCED_PARAMETER(nCmdShow);
     hInst = hInstance;
 
     int screenX = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int screenY = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (screenW <= 0 || screenH <= 0)
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
 
     HWND hWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT |
                                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -480,9 +1006,14 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
     if (!hWnd)
         return FALSE;
 
-    SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
+    if (!SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA))
+        LogMessage(L"WARNING: SetLayeredWindowAttributes failed error=%lu",
+                   GetLastError());
     MARGINS margins = {-1};
-    DwmExtendFrameIntoClientArea(hWnd, &margins);
+    const HRESULT frameResult = DwmExtendFrameIntoClientArea(hWnd, &margins);
+    if (FAILED(frameResult))
+        LogMessage(L"WARNING: DwmExtendFrameIntoClientArea failed hr=0x%08X",
+                   static_cast<unsigned int>(frameResult));
 
     UpdateWindow(hWnd);
 
@@ -498,17 +1029,24 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     static ULONGLONG lastObstacleUpdate = 0;
+    static POINT     lastCursorPosition = {};
+    static bool      hasCursorPosition = false;
+    static ULONGLONG lastCursorErrorLog = 0;
+    static ULONGLONG lastRenderErrorLog = 0;
+    static unsigned  consecutiveRenderFailures = 0;
 
     switch (message)
     {
     case WM_CREATE:
-        // 1. 开启雪花定时器 (如果你之前是在 WinMain
-        // 里开的，这里可以不写，但建议统一放在这)
-        SetTimer(hWnd, IDT_TIMER_SNOW, 33, NULL);
+        if (!SetTimer(hWnd, IDT_TIMER_SNOW, 33, nullptr))
+        {
+            LogMessage(L"ERROR: SetTimer failed error=%lu", GetLastError());
+            return -1;
+        }
 
-        // 2. 这里的核心任务：假装用户点击了“设置”，让窗口弹出来
-        // PostMessage 是异步的，等窗口完全显示出来后，设置界面就会弹出来
-        PostMessage(hWnd, WM_COMMAND, IDM_TRAY_SETTING, 0);
+        // 正常启动保持原有首次弹出设置窗口的行为；自动 soak 不打扰桌面。
+        if (!g_appOptions.IsM1Soak())
+            PostMessage(hWnd, WM_COMMAND, IDM_TRAY_SETTING, 0);
         break;
 
     case WM_KEYDOWN:
@@ -520,27 +1058,195 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_TIMER:
         if (wParam == IDT_TIMER_SNOW)
         {
-            // 1. 定时更新障碍物 (每 500ms)
-            ULONGLONG tick = GetTickCount64();
+            LARGE_INTEGER workStart = {};
+            QueryPerformanceCounter(&workStart);
+
+            const ULONGLONG tick = GetTickCount64();
             if (tick - lastObstacleUpdate > 500)
             {
                 g_Obstacles        = WindowUtils::GetObstacles(hWnd);
                 lastObstacleUpdate = tick;
             }
 
-            // 2. 获取屏幕尺寸
-            int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            int sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            const int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if (sw <= 0 || sh <= 0)
+            {
+                LogMessage(L"ERROR: invalid virtual screen size %dx%d", sw, sh);
+                g_failureSeen = true;
+                if (g_appOptions.IsM1Soak())
+                {
+                    g_exitCode = 2;
+                    DestroyWindow(hWnd);
+                }
+                break;
+            }
 
-            // 3. 获取鼠标位置
-            POINT ptMouse;
-            GetCursorPos(&ptMouse);  // 获取全局鼠标坐标
+            const ULONGLONG elapsedMs = tick - g_runStartMs;
+            const ULONGLONG soakDeadlineMs =
+                static_cast<ULONGLONG>(g_appOptions.soakSeconds) * 1000ULL;
+            if (g_appOptions.IsM1Soak() && elapsedMs >= g_nextCycleMs)
+            {
+                constexpr int cycleCounts[] = {0, 1000, 5000};
+                const int requestedCount =
+                    cycleCounts[g_cycleIndex % ARRAYSIZE(cycleCounts)];
+                g_Engine.SetFlakeCount(requestedCount);
+                const SnowEngineStats cycleStats = g_Engine.GetStats();
+                const bool cycleValid =
+                    cycleStats.particleCount ==
+                        static_cast<std::size_t>(requestedCount) &&
+                    cycleStats.invalidParticleCount == 0;
+                LogMessage(L"m1_cycle requested=%d actual=%zu invalid=%zu status=%ls",
+                           requestedCount,
+                           cycleStats.particleCount,
+                           cycleStats.invalidParticleCount,
+                           cycleValid ? L"PASS" : L"FAIL");
+                if (!cycleValid)
+                    g_failureSeen = true;
+                g_expectedSoakParticleCount = requestedCount;
+                ++g_cycleIndex;
+                g_nextCycleMs += 10000;
+            }
 
-            // 3. 调用更新
-            g_Engine.Update(sw, sh, g_Obstacles, ptMouse);
+            if (g_appOptions.IsM1Soak() && elapsedMs >= g_nextResetMs &&
+                elapsedMs < soakDeadlineMs)
+            {
+                DiscardDeviceResources();
+                g_resourceResetPending = true;
+                ++g_forcedResourceResetCount;
+                LogMessage(L"m1_forced_device_resource_reset elapsed_ms=%llu",
+                           static_cast<unsigned long long>(elapsedMs));
+                g_nextResetMs += 60000;
+            }
 
-            // 4. 渲染
-            Render(hWnd);
+            POINT mousePosition = lastCursorPosition;
+            if (GetCursorPos(&mousePosition))
+            {
+                lastCursorPosition = mousePosition;
+                hasCursorPosition  = true;
+            }
+            else
+            {
+                if (!hasCursorPosition)
+                    mousePosition = {};
+                if (tick - lastCursorErrorLog >= 5000)
+                {
+                    LogMessage(L"WARNING: GetCursorPos failed error=%lu",
+                               GetLastError());
+                    lastCursorErrorLog = tick;
+                }
+            }
+
+            g_Engine.Update(sw,
+                            sh,
+                            g_Obstacles,
+                            mousePosition,
+                            g_bEnableMouseInteraction);
+
+            const HRESULT renderResult = Render(hWnd);
+            if (FAILED(renderResult))
+            {
+                ++consecutiveRenderFailures;
+                if (consecutiveRenderFailures == 1 ||
+                    tick - lastRenderErrorLog >= 5000)
+                {
+                    LogMessage(L"WARNING: render failed hr=0x%08X consecutive=%u",
+                               static_cast<unsigned int>(renderResult),
+                               consecutiveRenderFailures);
+                    lastRenderErrorLog = tick;
+                }
+                if (consecutiveRenderFailures >= 30)
+                {
+                    LogMessage(L"ERROR: render did not recover within 30 frames");
+                    g_failureSeen = true;
+                }
+            }
+            else
+            {
+                consecutiveRenderFailures = 0;
+                if (g_resourceResetPending)
+                {
+                    const SnowEngineStats recoveryStats = g_Engine.GetStats();
+                    if (g_renderTarget && recoveryStats.bitmapActive)
+                    {
+                        g_resourceResetPending = false;
+                        LogMessage(
+                            L"m1_device_resource_recovered elapsed_ms=%llu "
+                            L"target_create=%llu bitmap_create=%llu",
+                            static_cast<unsigned long long>(elapsedMs),
+                            static_cast<unsigned long long>(
+                                g_renderTargetCreateCount),
+                            static_cast<unsigned long long>(
+                                recoveryStats.bitmapCreateCount));
+                    }
+                }
+            }
+
+            LARGE_INTEGER workEnd = {};
+            QueryPerformanceCounter(&workEnd);
+            const double workMilliseconds =
+                g_frameStatistics.frequency.QuadPart > 0
+                    ? static_cast<double>(workEnd.QuadPart - workStart.QuadPart) *
+                          1000.0 /
+                          static_cast<double>(g_frameStatistics.frequency.QuadPart)
+                    : 0.0;
+            RecordFrame(hWnd, workMilliseconds, tick);
+
+            if (!IsWindow(hWnd))
+                break;
+
+            if (g_appOptions.IsM1Soak() && elapsedMs >= soakDeadlineMs)
+            {
+                const SnowEngineStats finalCycleStats = g_Engine.GetStats();
+                const bool finalCountMatches =
+                    finalCycleStats.particleCount ==
+                    static_cast<std::size_t>(g_expectedSoakParticleCount);
+                const bool finalRenderHealthy =
+                    SUCCEEDED(renderResult) && consecutiveRenderFailures == 0 &&
+                    g_renderTarget && finalCycleStats.bitmapActive &&
+                    !g_resourceResetPending;
+                const std::size_t expectedCycles =
+                    soakDeadlineMs >= 5000
+                        ? static_cast<std::size_t>(
+                              1 + (soakDeadlineMs - 5000) / 10000)
+                        : 0;
+                const std::size_t expectedResets =
+                    soakDeadlineMs > 30000
+                        ? static_cast<std::size_t>(
+                              1 + (soakDeadlineMs - 1 - 30000) / 60000)
+                        : 0;
+                const std::uint64_t minimumFrames =
+                    static_cast<std::uint64_t>(g_appOptions.soakSeconds) * 10;
+                const bool coverageComplete =
+                    g_cycleIndex >= expectedCycles &&
+                    g_forcedResourceResetCount >= expectedResets &&
+                    g_totalFrameCount >= minimumFrames &&
+                    g_largestTickGapMs <= 2000;
+                if (finalCycleStats.invalidParticleCount != 0 ||
+                    !finalCountMatches || !finalRenderHealthy ||
+                    !coverageComplete)
+                    g_failureSeen = true;
+                g_soakCompleted = true;
+                g_exitCode = g_failureSeen ? 2 : 0;
+                LogMessage(L"m1_soak_complete elapsed_ms=%llu invalid=%zu "
+                           L"expected=%d actual=%zu render_healthy=%u "
+                           L"frames=%llu cycles=%zu/%zu resets=%zu/%zu "
+                           L"max_gap_ms=%llu coverage=%u status=%ls",
+                           static_cast<unsigned long long>(elapsedMs),
+                           finalCycleStats.invalidParticleCount,
+                           g_expectedSoakParticleCount,
+                           finalCycleStats.particleCount,
+                           finalRenderHealthy ? 1u : 0u,
+                           static_cast<unsigned long long>(g_totalFrameCount),
+                           g_cycleIndex,
+                           expectedCycles,
+                           g_forcedResourceResetCount,
+                           expectedResets,
+                           static_cast<unsigned long long>(g_largestTickGapMs),
+                           coverageComplete ? 1u : 0u,
+                           g_failureSeen ? L"FAIL" : L"PASS");
+                DestroyWindow(hWnd);
+            }
         }
         break;
 
@@ -550,8 +1256,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (lParam == WM_RBUTTONUP)
         {
             // 获取鼠标位置
-            POINT pt;
-            GetCursorPos(&pt);
+            POINT pt = {};
+            if (!GetCursorPos(&pt))
+                LogMessage(L"WARNING: tray GetCursorPos failed error=%lu",
+                           GetLastError());
 
             // 创建弹出菜单 (Popup Menu)
             HMENU hMenu = CreatePopupMenu();
@@ -615,15 +1323,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC         hdc = BeginPaint(hWnd, &ps);
+        BeginPaint(hWnd, &ps);
         EndPaint(hWnd, &ps);
     }
     break;
 
     case WM_DESTROY:
-        KillTimer(hWnd, IDT_TIMER_SNOW);  // 关掉定时器
-        // 记得在窗口销毁时删除图标，不然它会变成僵尸图标留在任务栏
-        DeleteNotifyIcon();
+        CleanupWindowResources(hWnd);
         PostQuitMessage(0);
         break;
 
