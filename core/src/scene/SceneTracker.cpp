@@ -1,5 +1,6 @@
 #include "yuki/scene/SceneTracker.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -14,16 +15,27 @@ TrackedScene SceneTracker::reconcile(const DesktopSnapshot &snapshot)
     scene.displays             = snapshot.displays;
     scene.carriers             = snapshot.carriers;
 
-    if (!snapshot.pointer.valid || !isFinite(snapshot.pointer.position))
+    const bool pointerDisplayExists =
+        std::any_of(snapshot.displays.begin(),
+                    snapshot.displays.end(),
+                    [&snapshot](const DisplaySnapshot &display) {
+                        return display.id == snapshot.pointer.displayId;
+                    });
+    if (!snapshot.pointer.valid || !isFinite(snapshot.pointer.position) ||
+        !pointerDisplayExists)
     {
         reset();
         return scene;
     }
 
-    scene.pointer.valid    = true;
-    scene.pointer.position = snapshot.pointer.position;
+    scene.pointer.valid     = true;
+    scene.pointer.displayId = snapshot.pointer.displayId;
+    scene.pointer.position  = snapshot.pointer.position;
 
-    if (hasPointerHistory_)
+    const bool sameDisplay =
+        hasPointerHistory_ &&
+        snapshot.pointer.displayId == previousPointerDisplayId_;
+    if (sameDisplay)
     {
         scene.pointer.moving =
             snapshot.pointer.position.x != previousPointer_.x ||
@@ -58,21 +70,52 @@ TrackedScene SceneTracker::reconcile(const DesktopSnapshot &snapshot)
                     static_cast<float>(velocityY)};
             }
         }
+
+        if (scene.pointer.moving)
+        {
+            pendingPointerMovement_ = scene.pointer;
+            hasPendingPointerMovement_ = true;
+        }
+        else if (hasPendingPointerMovement_)
+        {
+            // Preserve the complete movement input until a fixed step has
+            // actually observed it. A later stationary render frame must not
+            // erase movement sampled during a zero-step frame.
+            scene.pointer = pendingPointerMovement_;
+        }
+    }
+    else
+    {
+        // The first sample, including the first sample on a new display, only
+        // establishes a local-coordinate baseline. Never derive velocity
+        // across two display-local coordinate spaces.
+        hasPendingPointerMovement_ = false;
+        pendingPointerMovement_ = {};
     }
 
     // History advances for every valid sample, including stationary samples
     // and samples observed while pointer interaction is disabled elsewhere.
     hasPointerHistory_ = true;
+    previousPointerDisplayId_ = snapshot.pointer.displayId;
     previousPointer_ = snapshot.pointer.position;
     previousPointerTimestampNanoseconds_ = snapshot.timestampNanoseconds;
     return scene;
 }
 
+void SceneTracker::consumePointerMovement() noexcept
+{
+    hasPendingPointerMovement_ = false;
+    pendingPointerMovement_ = {};
+}
+
 void SceneTracker::reset() noexcept
 {
     hasPointerHistory_ = false;
+    previousPointerDisplayId_ = {};
     previousPointer_ = {};
     previousPointerTimestampNanoseconds_ = 0;
+    hasPendingPointerMovement_ = false;
+    pendingPointerMovement_ = {};
 }
 
 }  // namespace yuki

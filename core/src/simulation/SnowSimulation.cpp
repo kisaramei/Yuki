@@ -214,7 +214,9 @@ void SnowSimulation::applyAirborneStep(Particle &particle,
     particle.previousPosition = particle.position;
 
     if (config_.pointerInteractionEnabled && scene.pointer.valid &&
-        scene.pointer.moving && isFinite(scene.pointer.position))
+        scene.pointer.moving &&
+        scene.pointer.displayId == particle.displayId &&
+        isFinite(scene.pointer.position))
     {
         const Vec2 delta = particle.position - scene.pointer.position;
         const float distanceSquared = delta.x * delta.x + delta.y * delta.y;

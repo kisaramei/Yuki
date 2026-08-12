@@ -86,6 +86,33 @@ class TestContext
     return true;
 }
 
+[[nodiscard]] bool frameMetadataEqual(const yuki::RenderFrame &lhs,
+                                      const yuki::RenderFrame &rhs)
+{
+    return lhs.displayId == rhs.displayId &&
+           lhs.logicalSize == rhs.logicalSize &&
+           lhs.simulationTick == rhs.simulationTick &&
+           lhs.particles.size() == rhs.particles.size();
+}
+
+[[nodiscard]] bool particlePayloadsEqual(const yuki::RenderFrame &lhs,
+                                         const yuki::RenderFrame &rhs)
+{
+    if (lhs.particles.size() != rhs.particles.size())
+        return false;
+
+    for (std::size_t index = 0; index < lhs.particles.size(); ++index)
+    {
+        const auto &left  = lhs.particles[index];
+        const auto &right = rhs.particles[index];
+        if (!(left.center == right.center) || left.radius != right.radius ||
+            left.opacity != right.opacity ||
+            left.visualVariant != right.visualVariant)
+            return false;
+    }
+    return true;
+}
+
 void testGeometryAndConfig(TestContext &test)
 {
     const yuki::Range range{1.0f, 3.0f};
@@ -198,14 +225,19 @@ void testPointerHistory(TestContext &test)
 {
     yuki::SceneTracker tracker;
     yuki::DesktopSnapshot snapshot;
+    snapshot.displays.push_back({{1}, {800.0f, 600.0f}});
+    snapshot.displays.push_back({{2}, {1024.0f, 768.0f}});
     snapshot.revision             = 1;
     snapshot.timestampNanoseconds = 1'000'000'000;
     snapshot.pointer.valid        = true;
+    snapshot.pointer.displayId    = {1};
     snapshot.pointer.position     = {10.0f, 20.0f};
 
     auto scene = tracker.reconcile(snapshot);
     test.check(scene.pointer.valid && !scene.pointer.moving,
                "first pointer sample establishes a baseline only");
+    test.check(scene.pointer.displayId == yuki::DisplayId{1},
+               "pointer display identity is propagated into tracked state");
 
     snapshot.revision             = 2;
     snapshot.timestampNanoseconds = 2'000'000'000;
@@ -216,6 +248,7 @@ void testPointerHistory(TestContext &test)
     test.check(near(scene.pointer.velocityPerSecond.x, 10.0f) &&
                    near(scene.pointer.velocityPerSecond.y, 0.0f),
                "pointer velocity uses monotonic sample time");
+    tracker.consumePointerMovement();
 
     snapshot.revision             = 3;
     snapshot.timestampNanoseconds = 3'000'000'000;
@@ -223,14 +256,185 @@ void testPointerHistory(TestContext &test)
     test.check(!scene.pointer.moving,
                "stationary sample advances pointer history");
 
+    snapshot.revision             = 4;
+    snapshot.timestampNanoseconds = 4'000'000'000;
+    snapshot.pointer.displayId    = {2};
+    snapshot.pointer.position     = {-200.0f, 50.0f};
+    scene = tracker.reconcile(snapshot);
+    test.check(scene.pointer.valid &&
+                   scene.pointer.displayId == yuki::DisplayId{2} &&
+                   !scene.pointer.moving &&
+                   scene.pointer.velocityPerSecond == yuki::Vec2{},
+               "first sample after a display switch only rebuilds baseline");
+
     snapshot.pointer.valid = false;
     tracker.reconcile(snapshot);
     snapshot.pointer.valid        = true;
-    snapshot.timestampNanoseconds = 4'000'000'000;
+    snapshot.timestampNanoseconds = 5'000'000'000;
     snapshot.pointer.position     = {100.0f, 100.0f};
     scene = tracker.reconcile(snapshot);
-    test.check(!scene.pointer.moving,
+    test.check(scene.pointer.valid &&
+                   scene.pointer.displayId == yuki::DisplayId{2} &&
+                   !scene.pointer.moving &&
+                   scene.pointer.velocityPerSecond == yuki::Vec2{},
                "first valid sample after loss rebuilds the baseline");
+
+    // A movement sampled during a render frame with no fixed step remains
+    // visible to the next step, even when the next raw sample is stationary.
+    yuki::SceneTracker latchTracker;
+    yuki::FixedStepScheduler latchScheduler;
+    yuki::DesktopSnapshot latchSnapshot;
+    latchSnapshot.displays.push_back({{1}, {800.0f, 600.0f}});
+    latchSnapshot.displays.push_back({{2}, {1024.0f, 768.0f}});
+
+    yuki::SnowConfig latchConfig;
+    latchConfig.flakeCount = 1;
+    latchConfig.pointerInteractionEnabled = true;
+    yuki::SnowSimulation latchedMovement;
+    yuki::SnowSimulation noMovement;
+    latchedMovement.reset(808U, makeScene(), latchConfig);
+    auto noMovementConfig = latchConfig;
+    noMovementConfig.pointerInteractionEnabled = false;
+    noMovement.reset(808U, makeScene(), noMovementConfig);
+    const yuki::Vec2 latchParticle =
+        latchedMovement.buildRenderFrame({1}).particles[0].center;
+
+    latchSnapshot.pointer.valid        = true;
+    latchSnapshot.pointer.displayId    = {1};
+    latchSnapshot.pointer.position     = {latchParticle.x - 30.0f,
+                                          latchParticle.y};
+    latchSnapshot.timestampNanoseconds = 10'000'000'000;
+    latchTracker.reconcile(latchSnapshot);
+
+    latchSnapshot.pointer.position = {latchParticle.x - 20.0f,
+                                      latchParticle.y};
+    latchSnapshot.timestampNanoseconds += 8'333'333;
+    scene = latchTracker.reconcile(latchSnapshot);
+    const auto zeroStepPlan =
+        latchScheduler.consume(std::chrono::nanoseconds{8'333'333});
+    test.check(zeroStepPlan.steps == 0 && scene.pointer.moving,
+               "movement can arrive during a zero-step render frame");
+
+    latchSnapshot.timestampNanoseconds += 8'333'334;
+    scene = latchTracker.reconcile(latchSnapshot);
+    const auto consumingPlan =
+        latchScheduler.consume(std::chrono::nanoseconds{8'333'334});
+    test.check(consumingPlan.steps == 1 && scene.pointer.moving &&
+                   scene.pointer.position == latchSnapshot.pointer.position,
+               "pending movement survives until a fixed step can observe it");
+    latchedMovement.step(scene);
+    noMovement.step(makeScene());
+    const float consumedMovementDelta =
+        latchedMovement.buildRenderFrame({1}).particles[0].center.x -
+        noMovement.buildRenderFrame({1}).particles[0].center.x;
+    test.check(consumedMovementDelta > 0.0f,
+               "the first available fixed step consumes latched repulsion");
+    latchTracker.consumePointerMovement();
+
+    latchSnapshot.timestampNanoseconds += 16'666'667;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(!scene.pointer.moving,
+               "consumed movement does not remain active indefinitely");
+    latchedMovement.step(scene);
+    noMovement.step(makeScene());
+    const float stationaryDelta =
+        latchedMovement.buildRenderFrame({1}).particles[0].center.x -
+        noMovement.buildRenderFrame({1}).particles[0].center.x;
+    test.check(near(stationaryDelta, consumedMovementDelta),
+               "stationary step does not replay consumed pointer movement");
+
+    latchSnapshot.pointer.position = {30.0f, 10.0f};
+    latchSnapshot.timestampNanoseconds += 1;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(scene.pointer.moving,
+               "a later movement can establish a new pending input");
+
+    latchSnapshot.pointer.displayId = {2};
+    latchSnapshot.pointer.position = {500.0f, 500.0f};
+    latchSnapshot.timestampNanoseconds += 16'666'667;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(scene.pointer.valid && !scene.pointer.moving &&
+                   scene.pointer.displayId == yuki::DisplayId{2} &&
+                   scene.pointer.velocityPerSecond == yuki::Vec2{},
+               "display switch clears pending movement and rebuilds baseline");
+
+    latchSnapshot.pointer.valid = false;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(!scene.pointer.valid && !scene.pointer.moving &&
+                   scene.pointer.displayId == yuki::DisplayId{} &&
+                   scene.pointer.position == yuki::Vec2{},
+               "invalid pointer clears pending display and coordinates");
+
+    latchSnapshot.pointer.valid = true;
+    latchSnapshot.pointer.position = {600.0f, 600.0f};
+    latchSnapshot.timestampNanoseconds += 16'666'667;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(!scene.pointer.moving &&
+                   scene.pointer.displayId == yuki::DisplayId{2},
+               "valid input after loss starts a new display baseline");
+
+    latchSnapshot.pointer.displayId = {99};
+    latchSnapshot.pointer.position = {1.0f, 1.0f};
+    latchSnapshot.timestampNanoseconds += 16'666'667;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(!scene.pointer.valid && !scene.pointer.moving &&
+                   scene.pointer.displayId == yuki::DisplayId{} &&
+                   scene.pointer.position == yuki::Vec2{},
+               "pointer on an unknown display is invalid and clears history");
+
+    latchSnapshot.pointer.displayId = {1};
+    latchSnapshot.pointer.position = {10.0f, 10.0f};
+    latchSnapshot.timestampNanoseconds += 16'666'667;
+    scene = latchTracker.reconcile(latchSnapshot);
+    test.check(scene.pointer.valid && !scene.pointer.moving,
+               "known display after unknown input starts a new baseline");
+}
+
+void testIneligiblePointerMovementIsNotReplayed(TestContext &test)
+{
+    auto runCase = [&test](bool interactionEnabled,
+                           std::uint32_t initialCount,
+                           std::string_view description) {
+        yuki::SceneTracker tracker;
+        yuki::DesktopSnapshot snapshot;
+        snapshot.displays.push_back({{1}, {800.0f, 600.0f}});
+        snapshot.pointer.valid = true;
+        snapshot.pointer.displayId = {1};
+        snapshot.pointer.position = {10.0f, 10.0f};
+        snapshot.timestampNanoseconds = 1'000'000'000;
+        tracker.reconcile(snapshot);
+
+        snapshot.pointer.position = {20.0f, 10.0f};
+        snapshot.timestampNanoseconds += 8'333'333;
+        yuki::TrackedScene scene = tracker.reconcile(snapshot);
+        test.check(scene.pointer.moving, description);
+
+        yuki::SnowConfig config;
+        config.flakeCount = initialCount;
+        config.pointerInteractionEnabled = interactionEnabled;
+        if (!config.pointerInteractionEnabled || config.flakeCount == 0)
+            tracker.consumePointerMovement();
+
+        snapshot.timestampNanoseconds += 8'333'334;
+        scene = tracker.reconcile(snapshot);
+        test.check(!scene.pointer.moving,
+                   "ineligible zero-step movement is discarded");
+
+        config.flakeCount = 1;
+        config.pointerInteractionEnabled = true;
+        yuki::SnowSimulation observed;
+        yuki::SnowSimulation reference;
+        observed.reset(909U, makeScene(), config);
+        reference.reset(909U, makeScene(), config);
+        observed.step(scene);
+        reference.step(makeScene());
+        test.check(framesEqual(observed.buildRenderFrame({1}),
+                               reference.buildRenderFrame({1})),
+                   "discarded movement is not replayed after eligibility returns");
+    };
+
+    runCase(false, 1, "disabled interaction still advances pointer history");
+    runCase(true, 0, "zero particles still advance pointer history");
 }
 
 void testCountsValidityAndHeadlessFrames(TestContext &test)
@@ -333,6 +537,7 @@ void testForces(TestContext &test)
     const auto initial = pointerOn.buildRenderFrame({1}).particles[0].center;
     movingPointerScene.pointer.valid    = true;
     movingPointerScene.pointer.moving   = true;
+    movingPointerScene.pointer.displayId = {1};
     movingPointerScene.pointer.position = {initial.x - 20.0f, initial.y};
     pointerOff.step(movingPointerScene);
     pointerOn.step(movingPointerScene);
@@ -351,6 +556,24 @@ void testForces(TestContext &test)
         pointerOff.buildRenderFrame({1}).particles[0].center.x;
     test.check(fourStepPointerDelta > oneStepPointerDelta,
                "one moving pointer sample remains active across four substeps");
+
+    yuki::SnowSimulation noPointerReference;
+    yuki::SnowSimulation otherDisplayPointer;
+    noPointerReference.reset(303U, scene, pointerConfig);
+    otherDisplayPointer.reset(303U, scene, pointerConfig);
+    yuki::TrackedScene otherDisplayScene = scene;
+    const auto otherInitial =
+        otherDisplayPointer.buildRenderFrame({1}).particles[0].center;
+    otherDisplayScene.pointer.valid     = true;
+    otherDisplayScene.pointer.moving    = true;
+    otherDisplayScene.pointer.displayId = {2};
+    otherDisplayScene.pointer.position  = {otherInitial.x - 20.0f,
+                                           otherInitial.y};
+    noPointerReference.step(scene);
+    otherDisplayPointer.step(otherDisplayScene);
+    test.check(framesEqual(noPointerReference.buildRenderFrame({1}),
+                           otherDisplayPointer.buildRenderFrame({1})),
+               "pointer on another display cannot affect local particles");
 }
 
 void testCollisionLifecycleAndRespawn(TestContext &test)
@@ -461,6 +684,7 @@ void testReplay(TestContext &test)
     auto scene = makeScene();
     scene.pointer.valid             = true;
     scene.pointer.moving            = true;
+    scene.pointer.displayId         = {1};
     scene.pointer.position          = {400.0f, 200.0f};
     scene.pointer.velocityPerSecond = {30.0f, 0.0f};
 
@@ -472,22 +696,40 @@ void testReplay(TestContext &test)
 
     yuki::SnowSimulation first;
     yuki::SnowSimulation second;
+    yuki::SnowSimulation different;
     first.reset(20260812U, scene, config);
     second.reset(20260812U, scene, config);
+    different.reset(20260813U, scene, config);
+
+    const yuki::RenderFrame initialFirst = first.buildRenderFrame({1});
+    const yuki::RenderFrame initialSecond = second.buildRenderFrame({1});
+    const yuki::RenderFrame initialDifferent =
+        different.buildRenderFrame({1});
+    test.check(framesEqual(initialFirst, initialSecond),
+               "same seed initialization is field-for-field identical");
+    test.check(frameMetadataEqual(initialFirst, initialDifferent) &&
+                   !particlePayloadsEqual(initialFirst, initialDifferent),
+               "different seed changes initial particles at the same tick");
+
     for (int step = 0; step < 240; ++step)
     {
         first.step(scene);
         second.step(scene);
+        different.step(scene);
     }
     test.check(framesEqual(first.buildRenderFrame({1}),
                            second.buildRenderFrame({1})),
                "same seed and same input reproduce an identical RenderFrame");
 
-    yuki::SnowSimulation different;
-    different.reset(20260813U, scene, config);
-    test.check(!framesEqual(first.buildRenderFrame({1}),
-                            different.buildRenderFrame({1})),
-               "different seed changes deterministic replay");
+    const yuki::RenderFrame firstFrame = first.buildRenderFrame({1});
+    const yuki::RenderFrame secondFrame = second.buildRenderFrame({1});
+    const yuki::RenderFrame differentFrame = different.buildRenderFrame({1});
+    test.check(framesEqual(firstFrame, secondFrame),
+               "same seed replay remains identical at equal simulation tick");
+    test.check(frameMetadataEqual(firstFrame, differentFrame),
+               "different seed comparison uses identical inputs and tick");
+    test.check(!particlePayloadsEqual(firstFrame, differentFrame),
+               "different seed changes particle state at the same tick");
 }
 }  // namespace
 
@@ -498,6 +740,7 @@ int main()
     testDeterministicRng(test);
     testFixedStepScheduler(test);
     testPointerHistory(test);
+    testIneligiblePointerMovementIsNotReplayed(test);
     testCountsValidityAndHeadlessFrames(test);
     testForces(test);
     testCollisionLifecycleAndRespawn(test);

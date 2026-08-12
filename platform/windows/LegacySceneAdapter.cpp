@@ -39,9 +39,10 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
              obstacle.canAccumulate});
     }
 
-    snapshot.pointer.valid = pointerValid;
     if (pointerValid)
     {
+        snapshot.pointer.valid = true;
+        snapshot.pointer.displayId = syntheticDisplayId();
         // Pointer coordinates remain desktop-global for legacy parity.
         snapshot.pointer.position = {
             static_cast<SceneUnit>(pointerPosition.x),

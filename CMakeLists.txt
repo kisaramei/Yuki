@@ -8,12 +8,34 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 function(yuki_enable_strict_warnings target)
-  target_compile_options(
-    ${target}
-    PRIVATE
-      "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX;/permissive-;/utf-8>"
-      "$<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Werror>"
+  if(
+    CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"
+    OR
+      (
+        CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+        AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
+      )
   )
+    target_compile_options(
+      ${target}
+      PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:/W4>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/WX>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/permissive->"
+        "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
+    )
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
+    target_compile_options(
+      ${target}
+      PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-Wall>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-Wextra>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-Wconversion>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-Wshadow>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-Werror>"
+    )
+  endif()
 endfunction()
 
 add_library(

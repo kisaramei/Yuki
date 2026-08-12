@@ -1172,7 +1172,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：把现有粒子逻辑从 Win32/D2D 中解耦，为后续多屏、积雪和 macOS 留下真正可用的边界。
 
-状态：实现、MSVC Debug/Release、核心测试、Windows GUI 和 Release 60 秒 soak 已通过；严格完成状态仍被本机缺少 clang-cl 工具链阻塞。详见 `M2_HANDOFF.md`。
+状态：已于 2026-08-12 正式封板；MSVC Debug/Release、ClangCL Debug 核心资格、核心测试、Windows GUI 和 Release 60 秒 soak 均已通过。详见 `M2_HANDOFF.md`。
 
 - [x] 增加根 CMake、Presets 和核心测试目标。
 - [x] 建立平台无关 geometry、scene、simulation、config、render 类型。
@@ -1182,9 +1182,9 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 - [x] Windows 旧壳通过适配器接入新核心，视觉基本不变。
 - [x] 为粒子、力、边界、确定性回放和配置加入单元测试。
 - [x] 核心公共头文件 CI 检查不得包含 Windows SDK。
-- [ ] 用 clang-cl/LLVM 构建并运行 `yuki_core` 测试，消除 MSVC/Windows 路径与 locale 假设。
+- [x] 用 clang-cl/LLVM 构建并运行 `yuki_core` 测试，消除 MSVC/Windows 路径与 locale 假设。
 
-阻塞记录（2026-08-12）：PATH、独立 LLVM 目录和 VS LLVM compiler 目录均没有 `clang-cl.exe`，VS ClangCL 组件查询为空；实际 `-T ClangCL` configure 以 `MSB8020` 失败。不得把仅存在的 clang-format/clang-tidy 记作编译通过。其余 M2 验收结果为：MSVC Debug/Release 均在 C++20、`/W4 /WX /permissive- /utf-8` 下 0 警告构建，CTest 各 2/2，通过 120 项核心断言，Release 60 秒 soak 为 `invalid=0` 且资源配平。
+封板记录（2026-08-12）：ClangCL 22.1.3 与 VS Toolset 已安装；普通 PowerShell 未加入 PATH，但 `windows-clangcl-debug` preset 可复现使用。MSVC 使用 C++20、`/W4 /WX /permissive- /utf-8`；clang-cl 使用 C++20、`/W4 /WX /utf-8` 且生成工程为 `ConformanceMode=true`（22.1.3 默认 non-permissive，命令行不重复打印 `/permissive-`）；GNU/Apple Clang/GCC 保留 `-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror`。MSVC Debug/Release 和 ClangCL Debug 均 0 警告构建，CTest 各 2/2，通过 144 项核心断言；固定 seed golden/replay 在 MSVC 与 ClangCL 下均通过。Windows Release GUI 仍可构建，既有 60 秒 soak 为 `invalid=0` 且资源配平。
 
 退出标准：
 

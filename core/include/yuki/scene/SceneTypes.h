@@ -47,8 +47,9 @@ using WindowFragmentSnapshot = CarrierSurface;
 
 struct PointerSample
 {
-    bool valid = false;
-    Vec2 position;
+    bool      valid = false;
+    DisplayId displayId;
+    Vec2      position;
 };
 
 struct DesktopSnapshot
@@ -66,10 +67,11 @@ struct DesktopSnapshot
 
 struct PointerState
 {
-    bool valid  = false;
-    bool moving = false;
-    Vec2 position;
-    Vec2 velocityPerSecond;
+    bool      valid  = false;
+    bool      moving = false;
+    DisplayId displayId;
+    Vec2      position;
+    Vec2      velocityPerSecond;
 };
 
 struct TrackedScene

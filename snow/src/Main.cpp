@@ -391,6 +391,13 @@ void ApplySnowConfig()
     g_snowConfig.windStrength = g_snowWind;
     g_snowConfig.pointerInteractionEnabled = g_bEnableMouseInteraction;
     g_simulation.setConfig(g_snowConfig);
+    if (!g_snowConfig.pointerInteractionEnabled ||
+        g_snowConfig.flakeCount == 0)
+    {
+        // Movement sampled while input has no consumer must not be replayed
+        // after interaction or particles are enabled again.
+        g_sceneTracker.consumePointerMovement();
+    }
 }
 
 void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
@@ -999,8 +1006,6 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     static ULONGLONG lastObstacleUpdate = 0;
-    static POINT     lastCursorPosition = {};
-    static bool      hasCursorPosition = false;
     static ULONGLONG lastCursorErrorLog = 0;
     static ULONGLONG lastRenderErrorLog = 0;
     static unsigned  consecutiveRenderFailures = 0;
@@ -1091,36 +1096,42 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_nextResetMs += 60000;
             }
 
-            POINT mousePosition = lastCursorPosition;
-            if (GetCursorPos(&mousePosition))
+            POINT mousePosition = {};
+            const bool pointerSampleValid =
+                GetCursorPos(&mousePosition) != FALSE;
+            const DWORD pointerSampleError =
+                pointerSampleValid ? ERROR_SUCCESS : GetLastError();
+            if (!pointerSampleValid)
             {
-                lastCursorPosition = mousePosition;
-                hasCursorPosition  = true;
-            }
-            else
-            {
-                if (!hasCursorPosition)
-                    mousePosition = {};
                 if (tick - lastCursorErrorLog >= 5000)
                 {
                     LogMessage(L"WARNING: GetCursorPos failed error=%lu",
-                               GetLastError());
+                               pointerSampleError);
                     lastCursorErrorLog = tick;
                 }
             }
 
+            const SteadyClock::time_point pointerSampleTime =
+                SteadyClock::now();
             const std::int64_t timestampNanoseconds =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    frameTime.time_since_epoch())
+                    pointerSampleTime.time_since_epoch())
                     .count();
             const yuki::DesktopSnapshot snapshot =
                 g_sceneAdapter.BuildSnapshot(sw,
                                              sh,
                                              g_Obstacles,
                                              mousePosition,
-                                             hasCursorPosition,
+                                             pointerSampleValid,
                                              timestampNanoseconds);
             g_trackedScene = g_sceneTracker.reconcile(snapshot);
+            if (!g_snowConfig.pointerInteractionEnabled ||
+                g_snowConfig.flakeCount == 0)
+            {
+                g_sceneTracker.consumePointerMovement();
+                g_trackedScene.pointer.moving = false;
+                g_trackedScene.pointer.velocityPerSecond = {};
+            }
 
             std::chrono::nanoseconds frameElapsed = {};
             if (g_hasPreviousFrameTime)
@@ -1136,6 +1147,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_fixedStepScheduler.consume(frameElapsed);
             for (std::uint32_t step = 0; step < fixedStepPlan.steps; ++step)
                 g_simulation.step(g_trackedScene);
+            if (fixedStepPlan.steps > 0)
+                g_sceneTracker.consumePointerMovement();
 
             const yuki::RenderFrame renderFrame = g_simulation.buildRenderFrame(
                 yuki::windows::LegacySceneAdapter::syntheticDisplayId());
