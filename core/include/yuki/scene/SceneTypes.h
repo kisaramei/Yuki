@@ -28,6 +28,42 @@ struct DisplaySnapshot
 {
     DisplayId id;
     Size      logicalSize;
+    Size      pixelSize;
+    Vec2      devicePixelsPerLogicalUnit{1.0f, 1.0f};
+};
+
+enum class DisplayEdge : std::uint8_t
+{
+    left,
+    top,
+    right,
+    bottom,
+};
+
+struct Transform2D
+{
+    Vec2 scale{1.0f, 1.0f};
+    Vec2 translation;
+
+    [[nodiscard]] constexpr Vec2 apply(Vec2 point) const noexcept
+    {
+        return {point.x * scale.x + translation.x,
+                point.y * scale.y + translation.y};
+    }
+
+    friend constexpr bool operator==(const Transform2D &,
+                                     const Transform2D &) = default;
+};
+
+struct DisplayTransition
+{
+    DisplayId  sourceDisplayId;
+    DisplayId  targetDisplayId;
+    DisplayEdge sourceEdge = DisplayEdge::left;
+    Range       sourceEdgeRange;
+    DisplayEdge targetEdge = DisplayEdge::right;
+    Range       targetEdgeRange;
+    Transform2D sourceLocalToTargetLocal;
 };
 
 // M2 deliberately carries a rectangle without interpreting native window
@@ -59,6 +95,7 @@ struct DesktopSnapshot
     // between consecutive snapshots are observed.
     std::int64_t                timestampNanoseconds = 0;
     std::vector<DisplaySnapshot> displays;
+    std::vector<DisplayTransition> displayTransitions;
     // The M2 legacy provider supplies carriers front-to-back. SceneTracker
     // preserves that order one-to-one.
     std::vector<CarrierSurface>  carriers;
@@ -79,6 +116,7 @@ struct TrackedScene
     std::uint64_t                revision             = 0;
     std::int64_t                 timestampNanoseconds = 0;
     std::vector<DisplaySnapshot> displays;
+    std::vector<DisplayTransition> displayTransitions;
     std::vector<CarrierSurface>  carriers;
     PointerState                 pointer;
 };

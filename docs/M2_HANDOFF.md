@@ -128,7 +128,7 @@ $YukiCTest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\
 - `CMAKE_CXX_COMPILER_ID=Clang` 且 `CMAKE_CXX_COMPILER_FRONTEND_VARIANT=MSVC` 的 clang-cl：使用 MSVC 风格 `/W4 /WX /utf-8`，并由生成工程设置 `ConformanceMode=true`；不使用 `-Wall` 或 `/Wall`。clang-cl 22.1.3 的命令行没有重复打印 `/permissive-`，其默认即 non-permissive。
 - GNU Clang、Apple Clang、GCC：`-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror`。
 
-`windows-clangcl-debug` 的 build preset 只构建 `yuki_core_tests` 及其 `yuki_core` 依赖；test preset 按 `core` label 运行核心程序和公共头平台隔离检查，不把 Windows GUI 的额外 Clang 警告范围混入 M2 资格门。
+> M3 后注：M2 封板时 `windows-clangcl-debug` 的 build/test preset 只覆盖 core。M3 已把同名 preset 扩展为同时构建 `yuki_windows`、`yuki_windows_tests`，并运行全部三项 CTest；本段以下结果仍是 M2 历史资格记录。
 
 结果：
 

@@ -16,13 +16,14 @@ struct SearchContext
 {
     std::vector<Obstacle> *pResult;
     std::vector<RECT>      blockers;
-    HWND                   ignoredWindow;
+    const std::vector<HWND> *ignoredWindows;
 };
 
 class WindowUtils
 {
   public:
-    static std::vector<Obstacle> GetObstacles(HWND myHwnd)
+    static std::vector<Obstacle> GetObstacles(
+        const std::vector<HWND> &overlayWindows)
     {
         std::vector<Obstacle> obstacles;
         std::vector<RECT>     blockers;
@@ -45,7 +46,7 @@ class WindowUtils
         SearchContext ctx;
         ctx.pResult       = &obstacles;
         ctx.blockers      = blockers;
-        ctx.ignoredWindow = myHwnd;
+        ctx.ignoredWindows = &overlayWindows;
 
         EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&ctx));
 
@@ -67,8 +68,14 @@ class WindowUtils
     {
         auto *pCtx = reinterpret_cast<SearchContext *>(lParam);
 
-        if (hwnd == pCtx->ignoredWindow)
-            return TRUE;
+        if (pCtx->ignoredWindows)
+        {
+            for (HWND ignored : *pCtx->ignoredWindows)
+            {
+                if (hwnd == ignored)
+                    return TRUE;
+            }
+        }
         if (!IsWindowVisible(hwnd))
             return TRUE;
         if (IsIconic(hwnd))

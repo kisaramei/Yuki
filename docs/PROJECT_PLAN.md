@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：实施基线 1.0｜最后更新：2026-08-12｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M3 实现基线，待物理显示拓扑现场签收｜最后更新：2026-08-13｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -1197,24 +1197,28 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-- [ ] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID。
-- [ ] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
-- [ ] 每个唯一逻辑显示目标创建一个 Overlay 和 renderer target。
-- [ ] 完成物理像素到 display-local DIP 转换。
-- [ ] 正确映射全局鼠标到所在显示器。
-- [ ] 处理 `WM_DISPLAYCHANGE`、`WM_DPICHANGED`、方向/分辨率和主屏变化。
-- [ ] 实现拓扑 diff、热插拔资源创建/释放。
-- [ ] 生成 DisplayTransition 有向接缝图，覆盖错位边、局部相邻区间、空隙和镜像合并。
-- [ ] 增加显示器/坐标调试 Overlay。
-- [ ] 用当前 125% 主屏 + 150% 竖副屏作为持续实机基线。
-- [ ] 验证 DWM 扩展边界与 fallback `GetWindowRect` 在 PMv2 下的坐标口径；复制/镜像模式只生成唯一逻辑显示目标。
+状态：代码与自动化已于 2026-08-13 完成；当前负 Y 混合 DPI 实机基线通过。负 X 实际重排、物理拔插/旋转/主屏切换尚待项目所有者现场签收，未宣称 M3 全部硬件退出标准已封板。详见 `M3_HANDOFF.md`。
+
+- [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；历史绑定有 256 硬上限，只淘汰 inactive LRU。
+- [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
+- [x] 每个唯一逻辑显示目标创建一个 Overlay 和 renderer target。
+- [x] 完成物理像素到 display-local DIP 转换。
+- [x] 正确映射全局鼠标到所在显示器。
+- [x] 处理 `WM_DISPLAYCHANGE`、`WM_DPICHANGED`、方向/分辨率和主屏变化；失败保留 last-known-good 并有界退避重试。
+- [x] 实现拓扑 diff、热插拔资源创建/释放和事务回滚。
+- [x] 生成 DisplayTransition 有向接缝图，覆盖错位边、局部相邻区间、空隙和镜像合并。
+- [x] 增加显示器/坐标调试 Overlay（`--m3-debug-overlay`）。
+- [x] 用当前 125% 主屏 + 150% 竖副屏作为持续实机基线；2026-08-13 现场 probe 为两个 Overlay、0 px 误差。
+- [x] 验证 DWM 扩展边界与 fallback `GetWindowRect` 在 PMv2 下的坐标口径；复制/镜像模式只生成唯一逻辑显示目标（镜像为合成测试）。
+
+2026-08-13 自动化封板记录：MSVC Debug/Release 与 ClangCL Debug 均 0 warning、CTest 3/3；直接测试为 168 个 core checks、567 个 Windows display checks。Release 60 秒 soak 退出码 0，invalid=0，D2D/HWND 配平，active 阶段 GDI 10→10、USER 11→11、handles 1980→1980。详情见 `M3_HANDOFF.md`。
 
 退出标准：
 
 - 当前负 Y 双屏上雪花位置、鼠标斥力和边界完全正确。
 - 每个非镜像逻辑显示目标的 Overlay 与其桌面矩形误差 0 px，无接缝双绘或空洞。
-- 副屏移到主屏左侧后负 X 正确。
-- 接入/拔出/旋转/主屏切换符合第 12 节时限且不崩溃。
+- [ ] 副屏实际移到主屏左侧后负 X 正确（合成测试已通过，未改动项目所有者的物理布局）。
+- [ ] 实际接入/拔出/旋转/主屏切换符合第 12 节时限且不崩溃（合成 churn 已通过，物理硬件验收待项目所有者执行）。
 
 ### M4：窗口场景、可见顶边与任务栏
 

@@ -74,7 +74,9 @@
       "configurePreset": "windows-clangcl-debug",
       "configuration": "Debug",
       "targets": [
-        "yuki_core_tests"
+        "yuki_core_tests",
+        "yuki_windows",
+        "yuki_windows_tests"
       ],
       "jobs": 0
     }
@@ -106,11 +108,6 @@
       "name": "windows-clangcl-debug",
       "configurePreset": "windows-clangcl-debug",
       "configuration": "Debug",
-      "filter": {
-        "include": {
-          "label": "^core$"
-        }
-      },
       "output": {
         "outputOnFailure": true
       },

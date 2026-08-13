@@ -20,7 +20,10 @@ struct RenderFrame
 {
     DisplayId                    displayId;
     Size                         logicalSize;
+    Size                         pixelSize;
+    Vec2                         devicePixelsPerLogicalUnit{1.0f, 1.0f};
     std::uint64_t                simulationTick = 0;
+    bool                         showDisplayDebugOverlay = false;
     std::vector<ParticleInstance> particles;
 };
 

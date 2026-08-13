@@ -13,6 +13,7 @@ TrackedScene SceneTracker::reconcile(const DesktopSnapshot &snapshot)
     scene.revision             = snapshot.revision;
     scene.timestampNanoseconds = snapshot.timestampNanoseconds;
     scene.displays             = snapshot.displays;
+    scene.displayTransitions   = snapshot.displayTransitions;
     scene.carriers             = snapshot.carriers;
 
     const bool pointerDisplayExists =

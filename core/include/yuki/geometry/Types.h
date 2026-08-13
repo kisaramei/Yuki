@@ -48,6 +48,11 @@ constexpr Vec2 &operator+=(Vec2 &lhs, Vec2 rhs) noexcept
     return lhs;
 }
 
+[[nodiscard]] constexpr Vec2 componentMultiply(Vec2 lhs, Vec2 rhs) noexcept
+{
+    return {lhs.x * rhs.x, lhs.y * rhs.y};
+}
+
 struct Size
 {
     SceneUnit width  = 0.0f;

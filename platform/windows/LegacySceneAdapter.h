@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WindowUtils.h"
+#include "DisplayRegistry.h"
 #include "yuki/scene/SceneTypes.h"
 
 #include <windows.h>
@@ -10,23 +11,16 @@
 
 namespace yuki::windows
 {
-// Temporary M2 bridge for the single-overlay MVP. It intentionally preserves
-// the legacy coordinate contract: particle/display extents are 0..virtual
-// width/height while obstacle and pointer positions remain desktop-global.
+// Converts Win32 desktop-pixel observations into the display-local DIP scene
+// contract consumed by core. A desktop obstacle is split at monitor seams.
 class LegacySceneAdapter
 {
   public:
-    DesktopSnapshot BuildSnapshot(int                          screenWidth,
-                                  int                          screenHeight,
+    DesktopSnapshot BuildSnapshot(const DisplayRegistry       &displays,
                                   const std::vector<Obstacle> &obstacles,
                                   POINT                        pointerPosition,
                                   bool                         pointerValid,
                                   std::int64_t timestampNanoseconds);
-
-    [[nodiscard]] static constexpr DisplayId syntheticDisplayId() noexcept
-    {
-        return DisplayId{1};
-    }
 
   private:
     std::uint64_t revision_ = 0;

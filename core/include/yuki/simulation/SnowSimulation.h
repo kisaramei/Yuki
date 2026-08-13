@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace yuki
@@ -42,6 +43,11 @@ class SnowSimulation
     void setConfig(const SnowConfig &config);
     [[nodiscard]] const SnowConfig &config() const noexcept { return config_; }
 
+    // Reconciles display add/remove/resize metadata without advancing
+    // physics. Platform topology notifications use this entry point so the
+    // fixed-step scheduler remains the only owner of simulation time.
+    void reconcileDisplayTopology(const TrackedScene &scene);
+
     // Advances exactly one 1/60-second fixed step. Pointer movement is read
     // from the scene and is deliberately not consumed by this call.
     void step(const TrackedScene &scene);
@@ -64,26 +70,43 @@ class SnowSimulation
         std::uint32_t visualVariant  = 0;
     };
 
+    struct DisplayQuota
+    {
+        DisplayId  displayId;
+        std::size_t particleCount = 0;
+    };
+
+    [[nodiscard]] static std::vector<DisplaySnapshot>
+    canonicalDisplays(std::span<const DisplaySnapshot> displays);
+    [[nodiscard]] static std::vector<DisplayQuota>
+    allocateDisplayQuotas(std::span<const DisplaySnapshot> displays,
+                          std::size_t                      particleCount);
     [[nodiscard]] const DisplaySnapshot *
-    selectDisplay(const TrackedScene &scene) const noexcept;
-    void adoptSceneDisplay(const TrackedScene &scene);
-    void populateInitialParticles();
-    void synchronizeParticleCount();
-    void initializeParticle(Particle &particle);
-    void respawnParticle(Particle &particle);
+    findDisplay(DisplayId displayId) const noexcept;
+    void reconcileDisplays(const TrackedScene &scene);
+    void beginTopologyRebalance();
+    void applyTopologyRebalanceStep();
+    void synchronizeParticleDistribution(bool initialPopulation = false);
+    void initializeParticle(Particle              &particle,
+                            const DisplaySnapshot &display);
+    void respawnParticle(Particle              &particle,
+                         const DisplaySnapshot &display);
     [[nodiscard]] bool particleIsValid(const Particle &particle) const noexcept;
     [[nodiscard]] const CarrierSurface *
     supportingCarrier(const Particle &particle,
                       const TrackedScene &scene) const noexcept;
-    void applyAirborneStep(Particle &particle, const TrackedScene &scene);
+    void applyAirborneStep(Particle              &particle,
+                           const DisplaySnapshot &display,
+                           const TrackedScene     &scene);
 
     SnowConfig       config_;
     std::uint32_t    seed_ = kDefaultSeed;
     DeterministicRng random_;
     std::vector<Particle> particles_;
-    DisplayId        activeDisplayId_;
-    Size             activeDisplaySize_;
-    bool             hasActiveDisplay_ = false;
+    std::vector<DisplaySnapshot> activeDisplays_;
+    std::vector<DisplayQuota> topologyTargetQuotas_;
+    std::size_t topologyRebalanceStepsRemaining_ = 0;
+    std::size_t topologyRebalanceMovesCompleted_ = 0;
     std::uint64_t    tickCount_ = 0;
 };
 

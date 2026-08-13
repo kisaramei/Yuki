@@ -4,6 +4,7 @@
 #include "snow.h"
 #include "WindowUtils.h"
 #include "D2DParticleRenderer.h"
+#include "DisplayRegistry.h"
 #include "LegacySceneAdapter.h"
 #include "yuki/config/SnowConfig.h"
 #include "yuki/scene/SceneTracker.h"
@@ -14,12 +15,14 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cwchar>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -35,6 +38,7 @@
 #define ID_TRAY_ICON     1001           // 图标 ID
 #define IDM_TRAY_EXIT    1002           // 菜单：退出
 #define IDT_TIMER_SNOW   1004           // 雪花刷新定时器
+#define IDT_TIMER_DISPLAY_RETRY 1005
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -45,7 +49,6 @@ yuki::SceneTracker                  g_sceneTracker;
 yuki::SnowSimulation                g_simulation;
 yuki::FixedStepScheduler            g_fixedStepScheduler;
 yuki::windows::LegacySceneAdapter   g_sceneAdapter;
-yuki::windows::D2DParticleRenderer  g_renderer;
 yuki::TrackedScene                   g_trackedScene;
 SteadyClock::time_point              g_previousFrameTime = {};
 bool                                 g_hasPreviousFrameTime = false;
@@ -59,11 +62,24 @@ WCHAR                 szWindowClass[MAX_LOADSTRING];
 std::vector<Obstacle> g_Obstacles;
 NOTIFYICONDATA g_nid = {};  // --- 露露叶新增：托盘图标数据结构 ---
 
+struct OverlayWindow
+{
+    yuki::DisplayId                         displayId;
+    HWND                                    window = nullptr;
+    yuki::windows::D2DParticleRenderer      renderer;
+};
+
+yuki::windows::DisplayRegistry              g_displayRegistry;
+std::vector<std::unique_ptr<OverlayWindow>> g_overlays;
+HWND                                         g_controllerWindow = nullptr;
+yuki::windows::D2DParticleRendererStats      g_retiredRendererStats;
+
 struct AppOptions
 {
     bool          hasRandomSeed = false;
     std::uint32_t randomSeed    = 0;
     std::uint32_t soakSeconds   = 0;
+    bool          showM3DebugOverlay = false;
 
     bool IsM1Soak() const { return soakSeconds > 0; }
 };
@@ -97,11 +113,26 @@ std::size_t    g_forcedResourceResetCount = 0;
 int            g_expectedSoakParticleCount = 1000;
 std::uint64_t  g_totalFrameCount = 0;
 ULONGLONG      g_largestTickGapMs = 0;
+std::uint64_t  g_overlayCreateCount = 0;
+std::uint64_t  g_overlayDestroyCount = 0;
+DWORD          g_initialGdiObjects = 0;
+DWORD          g_initialUserObjects = 0;
+DWORD          g_initialProcessHandles = 0;
+bool           g_systemResourceBaselineCaptured = false;
+bool           g_systemResourceBaselineAttempted = false;
+DWORD          g_finalActiveGdiObjects = 0;
+DWORD          g_finalActiveUserObjects = 0;
+DWORD          g_finalActiveProcessHandles = 0;
+bool           g_systemResourceFinalCaptured = false;
+bool           g_systemResourcesStable = false;
+bool           g_displayRefreshRetryPending = false;
+UINT           g_displayRefreshRetryDelayMs = 250;
 
 // 前向声明:
 ATOM             MyRegisterClass(HINSTANCE hInstance);
 BOOL             InitInstance(HINSTANCE, int);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+LRESULT CALLBACK OverlayWndProc(HWND, UINT, WPARAM, LPARAM);
 INT_PTR CALLBACK About(HWND, UINT, WPARAM, LPARAM);
 
 void    InitializeLogging();
@@ -110,9 +141,16 @@ bool    LogMessage(const wchar_t *format, ...);
 bool    ParseOptions();
 void    DiscardDeviceResources();
 void    DiscardAllGraphicsResources();
-HRESULT Render(HWND hWnd, const yuki::RenderFrame &frame);
+HRESULT RenderOverlays();
 void    RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick);
 void    ApplySnowConfig();
+bool    RefreshDisplayOverlays(bool initial);
+void    ReconcileCurrentDesktop();
+void    DestroyAllOverlays();
+bool    OverlayTopologyIsExact();
+
+constexpr wchar_t kOverlayWindowClass[] = L"YukiDisplayOverlayClass";
+constexpr UINT WM_REFRESH_DISPLAYS = WM_APP + 42;
 
 // 全局设置状态
 HWND  g_hSettingsDlg            = nullptr;  // 记录设置窗口是不是开着
@@ -357,6 +395,12 @@ bool ParseOptions()
             continue;
         }
 
+        if (std::wcscmp(arguments[i], L"--m3-debug-overlay") == 0)
+        {
+            g_appOptions.showM3DebugOverlay = true;
+            continue;
+        }
+
         valid = false;
     }
 
@@ -371,17 +415,126 @@ bool ParseOptions()
 
 void DiscardDeviceResources()
 {
-    g_renderer.DiscardDeviceResources();
+    for (const auto &overlay : g_overlays)
+        overlay->renderer.DiscardDeviceResources();
 }
 
 void DiscardAllGraphicsResources()
 {
-    g_renderer.DiscardAllResources();
+    DestroyAllOverlays();
 }
 
-HRESULT Render(HWND hWnd, const yuki::RenderFrame &frame)
+HRESULT RenderOverlays()
 {
-    return g_renderer.Render(hWnd, frame);
+    HRESULT firstFailure = S_OK;
+    for (const auto &overlay : g_overlays)
+    {
+        yuki::RenderFrame frame =
+            g_simulation.buildRenderFrame(overlay->displayId);
+        frame.showDisplayDebugOverlay = g_appOptions.showM3DebugOverlay;
+        const HRESULT result = overlay->renderer.Render(overlay->window, frame);
+        if (FAILED(result) && SUCCEEDED(firstFailure))
+            firstFailure = result;
+    }
+    return firstFailure;
+}
+
+yuki::windows::D2DParticleRendererStats AggregateRendererStats()
+{
+    yuki::windows::D2DParticleRendererStats total = g_retiredRendererStats;
+    for (const auto &overlay : g_overlays)
+    {
+        const auto stats = overlay->renderer.GetStats();
+        total.factoryCreateCount += stats.factoryCreateCount;
+        total.factoryReleaseCount += stats.factoryReleaseCount;
+        total.renderTargetCreateCount += stats.renderTargetCreateCount;
+        total.renderTargetReleaseCount += stats.renderTargetReleaseCount;
+        total.bitmapCreateCount += stats.bitmapCreateCount;
+        total.bitmapReleaseCount += stats.bitmapReleaseCount;
+        total.factoryActive = total.factoryActive || stats.factoryActive;
+        total.renderTargetActive = total.renderTargetActive ||
+                                   stats.renderTargetActive;
+        total.bitmapActive = total.bitmapActive || stats.bitmapActive;
+    }
+    return total;
+}
+
+bool AllOverlayResourcesActive()
+{
+    if (!OverlayTopologyIsExact())
+        return false;
+    for (const auto &overlay : g_overlays)
+    {
+        const auto stats = overlay->renderer.GetStats();
+        if (!stats.factoryActive || !stats.renderTargetActive ||
+            !stats.bitmapActive)
+            return false;
+    }
+    return true;
+}
+
+void RetireRendererStats(const yuki::windows::D2DParticleRendererStats &stats)
+{
+    g_retiredRendererStats.factoryCreateCount += stats.factoryCreateCount;
+    g_retiredRendererStats.factoryReleaseCount += stats.factoryReleaseCount;
+    g_retiredRendererStats.renderTargetCreateCount +=
+        stats.renderTargetCreateCount;
+    g_retiredRendererStats.renderTargetReleaseCount +=
+        stats.renderTargetReleaseCount;
+    g_retiredRendererStats.bitmapCreateCount += stats.bitmapCreateCount;
+    g_retiredRendererStats.bitmapReleaseCount += stats.bitmapReleaseCount;
+}
+
+bool OverlayTopologyIsExact()
+{
+    if (g_overlays.empty() ||
+        g_overlays.size() != g_displayRegistry.records().size())
+        return false;
+    for (const auto &display : g_displayRegistry.records())
+    {
+        const auto found = std::find_if(
+            g_overlays.begin(), g_overlays.end(), [&display](const auto &entry) {
+                return entry->displayId == display.id;
+            });
+        if (found == g_overlays.end() || !IsWindow((*found)->window))
+            return false;
+        RECT actual = {};
+        if (!GetWindowRect((*found)->window, &actual) ||
+            actual.left != display.monitorRect.left ||
+            actual.top != display.monitorRect.top ||
+            actual.right != display.monitorRect.right ||
+            actual.bottom != display.monitorRect.bottom)
+            return false;
+    }
+    return true;
+}
+
+void DestroyAllOverlays()
+{
+    for (auto &overlay : g_overlays)
+    {
+        overlay->renderer.DiscardAllResources();
+        const auto stats = overlay->renderer.GetStats();
+        if (overlay->window && IsWindow(overlay->window))
+        {
+            const HWND window = overlay->window;
+            if (!DestroyWindow(window))
+            {
+                LogMessage(L"ERROR: shutdown overlay destroy failed display=%llu error=%lu",
+                           static_cast<unsigned long long>(
+                               overlay->displayId.value),
+                           GetLastError());
+                // Do not leave a live HWND pointing at an object that is
+                // about to be released. The resource/count imbalance makes
+                // soak fail explicitly.
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                g_failureSeen = true;
+            }
+        }
+        overlay->window = nullptr;
+        RetireRendererStats(stats);
+    }
+    g_overlays.clear();
 }
 
 void ApplySnowConfig()
@@ -398,6 +551,25 @@ void ApplySnowConfig()
         // after interaction or particles are enabled again.
         g_sceneTracker.consumePointerMovement();
     }
+}
+
+void ReconcileCurrentDesktop()
+{
+    std::vector<HWND> overlayWindows;
+    overlayWindows.reserve(g_overlays.size());
+    for (const auto &overlay : g_overlays)
+        overlayWindows.push_back(overlay->window);
+    g_Obstacles = WindowUtils::GetObstacles(overlayWindows);
+
+    POINT pointer = {};
+    const bool pointerValid = GetCursorPos(&pointer) != FALSE;
+    const auto now = SteadyClock::now();
+    const std::int64_t timestamp =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()).count();
+    g_trackedScene = g_sceneTracker.reconcile(g_sceneAdapter.BuildSnapshot(
+        g_displayRegistry, g_Obstacles, pointer, pointerValid, timestamp));
+    g_simulation.reconcileDisplayTopology(g_trackedScene);
 }
 
 void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
@@ -431,7 +603,7 @@ void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
 
     const yuki::SimulationStats simulationStats = g_simulation.stats();
     const yuki::windows::D2DParticleRendererStats rendererStats =
-        g_renderer.GetStats();
+        AggregateRendererStats();
     const double averageWorkMs = g_frameStatistics.frameCount == 0
                                      ? 0.0
                                      : g_frameStatistics.totalWorkMs /
@@ -715,6 +887,7 @@ void DeleteNotifyIcon() { Shell_NotifyIcon(NIM_DELETE, &g_nid); }
 void CleanupWindowResources(HWND hWnd)
 {
     KillTimer(hWnd, IDT_TIMER_SNOW);
+    KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
     if (g_hSettingsDlg && IsWindow(g_hSettingsDlg))
         DestroyWindow(g_hSettingsDlg);
     DeleteNotifyIcon();
@@ -725,8 +898,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                       _In_ LPWSTR        lpCmdLine,
                       _In_ int           nCmdShow)
 {
-    // DPI 感知 (必须第一行)
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // The manifest is authoritative. The setter is only a compatibility
+    // fallback for launch environments that did not activate it.
+    if (!AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    {
+        if (!SetProcessDpiAwarenessContext(
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+            GetLastError() != ERROR_ACCESS_DENIED)
+            return 1;
+    }
+    if (!AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        return 1;
 
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
@@ -735,7 +921,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     if (!ParseOptions())
     {
         LogMessage(L"ERROR: invalid command line; supported options are "
-                   L"--seed <uint32> and --m1-soak-seconds <seconds>");
+                   L"--seed <uint32>, --m1-soak-seconds <seconds>, and "
+                   L"--m3-debug-overlay");
         ShutdownLogging();
         return 1;
     }
@@ -782,11 +969,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     }
 
     // 主循环前的数据初始化
-    int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-    // 【瀑布式开场】预热障碍物数据。M2 仍使用单个 synthetic display，
-    // 并通过 LegacySceneAdapter 保留 MVP 的全局坐标契约。
     POINT initialPointer = {};
     const bool initialPointerValid = GetCursorPos(&initialPointer) != FALSE;
     const SteadyClock::time_point initialTime = SteadyClock::now();
@@ -795,8 +977,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
             initialTime.time_since_epoch())
             .count();
     const yuki::DesktopSnapshot initialSnapshot = g_sceneAdapter.BuildSnapshot(
-        screenW,
-        screenH,
+        g_displayRegistry,
         g_Obstacles,
         initialPointer,
         initialPointerValid,
@@ -813,11 +994,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     g_previousFrameTime = initialTime;
     g_hasPreviousFrameTime = true;
     const yuki::SimulationStats initialStats = g_simulation.stats();
-    LogMessage(L"engine_initialized seed=%u particles=%zu screen=%dx%d",
+    LogMessage(L"engine_initialized seed=%u particles=%zu displays=%zu",
                initialStats.seed,
                initialStats.particleCount,
-               screenW,
-               screenH);
+               g_displayRegistry.records().size());
 
     if (!QueryPerformanceFrequency(&g_frameStatistics.frequency) ||
         g_frameStatistics.frequency.QuadPart <= 0)
@@ -828,6 +1008,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         DestroyWindow(g_nid.hWnd);
     }
     g_runStartMs = GetTickCount64();
+    if (!g_appOptions.IsM1Soak())
+    {
+        g_initialGdiObjects =
+            GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        g_initialUserObjects =
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        g_systemResourceBaselineAttempted = true;
+        g_systemResourceBaselineCaptured =
+            g_initialGdiObjects != 0 && g_initialUserObjects != 0 &&
+            GetProcessHandleCount(GetCurrentProcess(),
+                                  &g_initialProcessHandles) != FALSE;
+    }
 
     MSG  msg = {};
     BOOL getMessageResult = FALSE;
@@ -858,14 +1050,31 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     DiscardAllGraphicsResources();
     const yuki::SimulationStats finalStats = g_simulation.stats();
     const yuki::windows::D2DParticleRendererStats finalRendererStats =
-        g_renderer.GetStats();
+        AggregateRendererStats();
+    DWORD shutdownProcessHandles = 0;
+    const bool shutdownHandleCountCaptured =
+        GetProcessHandleCount(GetCurrentProcess(), &shutdownProcessHandles) !=
+        FALSE;
+    const DWORD shutdownGdiObjects =
+        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const DWORD shutdownUserObjects =
+        GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
     const bool resourcesBalanced =
+        finalRendererStats.factoryCreateCount ==
+            finalRendererStats.factoryReleaseCount &&
         finalRendererStats.renderTargetCreateCount ==
             finalRendererStats.renderTargetReleaseCount &&
         finalRendererStats.bitmapCreateCount ==
             finalRendererStats.bitmapReleaseCount &&
+        !finalRendererStats.factoryActive &&
         !finalRendererStats.renderTargetActive &&
-        !finalRendererStats.bitmapActive;
+        !finalRendererStats.bitmapActive &&
+        g_overlayCreateCount == g_overlayDestroyCount &&
+        g_overlays.empty();
+    const bool systemResourcesStable =
+        !g_appOptions.IsM1Soak() ||
+        (g_systemResourceBaselineCaptured &&
+         g_systemResourceFinalCaptured && g_systemResourcesStable);
 
     if (g_appOptions.IsM1Soak())
     {
@@ -873,27 +1082,48 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
             g_exitCode = 2;
         if (!resourcesBalanced && g_exitCode == 0)
             g_exitCode = 3;
+        if (!systemResourcesStable && g_exitCode == 0)
+            g_exitCode = 7;
     }
     LogMessage(
-        L"session_end result=%d failure_seen=%u target_create=%llu "
+        L"session_end result=%d failure_seen=%u factory_create=%llu "
+        L"factory_release=%llu target_create=%llu "
         L"target_release=%llu bitmap_create=%llu bitmap_release=%llu "
-        L"resources_balanced=%u",
+        L"overlay_create=%llu overlay_destroy=%llu "
+        L"active_gdi=%lu/%lu active_user=%lu/%lu active_handles=%lu/%lu "
+        L"shutdown_gdi=%lu shutdown_user=%lu shutdown_handles=%lu "
+        L"shutdown_handles_captured=%u resources_balanced=%u system_stable=%u",
         g_exitCode,
         g_failureSeen ? 1u : 0u,
+        static_cast<unsigned long long>(finalRendererStats.factoryCreateCount),
+        static_cast<unsigned long long>(finalRendererStats.factoryReleaseCount),
         static_cast<unsigned long long>(
             finalRendererStats.renderTargetCreateCount),
         static_cast<unsigned long long>(
             finalRendererStats.renderTargetReleaseCount),
         static_cast<unsigned long long>(finalRendererStats.bitmapCreateCount),
         static_cast<unsigned long long>(finalRendererStats.bitmapReleaseCount),
-        resourcesBalanced ? 1u : 0u);
+        static_cast<unsigned long long>(g_overlayCreateCount),
+        static_cast<unsigned long long>(g_overlayDestroyCount),
+        g_initialGdiObjects,
+        g_finalActiveGdiObjects,
+        g_initialUserObjects,
+        g_finalActiveUserObjects,
+        g_initialProcessHandles,
+        g_finalActiveProcessHandles,
+        shutdownGdiObjects,
+        shutdownUserObjects,
+        shutdownProcessHandles,
+        shutdownHandleCountCaptured ? 1u : 0u,
+        resourcesBalanced ? 1u : 0u,
+        systemResourcesStable ? 1u : 0u);
 
     if (g_appOptions.IsM1Soak())
     {
         const bool resultLogged =
             LogMessage(L"M1_SOAK_RESULT status=%ls exit_code=%d completed=%u "
                        L"invalid=%zu resources_balanced=%u frames=%llu "
-                       L"max_gap_ms=%llu cycles=%zu resets=%zu "
+                       L"max_gap_ms=%llu cycles=%zu resets=%zu system_stable=%u "
                        L"log_write_failed=%u",
                        g_exitCode == 0 ? L"PASS" : L"FAIL",
                        g_exitCode,
@@ -904,6 +1134,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                        static_cast<unsigned long long>(g_largestTickGapMs),
                        g_cycleIndex,
                        g_forcedResourceResetCount,
+                       systemResourcesStable ? 1u : 0u,
                        g_logWriteFailed ? 1u : 0u);
         if (!resultLogged)
         {
@@ -914,7 +1145,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                 _TRUNCATE,
                 L"M1_SOAK_RESULT status=FAIL exit_code=%d completed=%u "
                 L"invalid=%zu resources_balanced=%u frames=%llu "
-                L"max_gap_ms=%llu cycles=%zu resets=%zu "
+                L"max_gap_ms=%llu cycles=%zu resets=%zu system_stable=0 "
                 L"log_write_failed=1\r\n",
                 g_exitCode,
                 g_soakCompleted ? 1u : 0u,
@@ -948,7 +1179,280 @@ ATOM MyRegisterClass(HINSTANCE hInstance)
     wcex.hIconSm       = LoadIcon(wcex.hInstance, MAKEINTRESOURCE(IDI_SMALL));
     wcex.hbrBackground = nullptr;
 
-    return RegisterClassExW(&wcex);
+    const ATOM controllerClass = RegisterClassExW(&wcex);
+    if (!controllerClass)
+        return 0;
+
+    WNDCLASSEXW overlayClass = wcex;
+    overlayClass.style = CS_HREDRAW | CS_VREDRAW;
+    overlayClass.lpfnWndProc = OverlayWndProc;
+    overlayClass.hCursor = nullptr;
+    overlayClass.lpszClassName = kOverlayWindowClass;
+    if (!RegisterClassExW(&overlayClass))
+        return 0;
+    return controllerClass;
+}
+
+bool RefreshDisplayOverlays(bool initial)
+{
+    const std::vector<yuki::windows::NativeDisplayRecord> oldRecords =
+        g_displayRegistry.records();
+    struct OldOverlayPlacement
+    {
+        OverlayWindow *overlay = nullptr;
+        RECT           rect{};
+        bool           valid = false;
+    };
+    std::vector<OldOverlayPlacement> oldPlacements;
+    oldPlacements.reserve(g_overlays.size());
+    for (const auto &overlay : g_overlays)
+    {
+        OldOverlayPlacement placement;
+        placement.overlay = overlay.get();
+        placement.valid = overlay->window && IsWindow(overlay->window) &&
+                          GetWindowRect(overlay->window, &placement.rect);
+        oldPlacements.push_back(placement);
+    }
+    const bool hadLastKnownGood =
+        !oldRecords.empty() && OverlayTopologyIsExact();
+    if ((!oldRecords.empty() || !g_overlays.empty()) && !hadLastKnownGood)
+    {
+        LogMessage(L"ERROR: existing overlay topology is not exact before refresh");
+        return false;
+    }
+
+    yuki::windows::DisplayTopologyDiff diff;
+    const yuki::windows::DisplayEnumerationResult result =
+        g_displayRegistry.refresh(diff);
+    if (!result.succeeded)
+    {
+        LogMessage(L"WARNING: display enumeration failed error=%lu", result.error);
+        g_displayRefreshRetryPending = hadLastKnownGood;
+        return hadLastKnownGood;
+    }
+
+    const auto rectsEqual = [](const RECT &lhs, const RECT &rhs) noexcept {
+        return lhs.left == rhs.left && lhs.top == rhs.top &&
+               lhs.right == rhs.right && lhs.bottom == rhs.bottom;
+    };
+    const auto recordFor = [](const std::vector<
+                                  yuki::windows::NativeDisplayRecord> &records,
+                              yuki::DisplayId id)
+        -> const yuki::windows::NativeDisplayRecord * {
+        for (const auto &record : records)
+        {
+            if (record.id == id)
+                return &record;
+        }
+        return nullptr;
+    };
+    std::vector<OverlayWindow *> createdOverlays;
+
+    const auto rollback = [&]() -> bool {
+        bool restored = true;
+        for (OverlayWindow *created : createdOverlays)
+        {
+            const auto found = std::find_if(
+                g_overlays.begin(), g_overlays.end(), [created](const auto &item) {
+                    return item.get() == created;
+                });
+            if (found == g_overlays.end())
+                continue;
+            (*found)->renderer.DiscardAllResources();
+            const auto stats = (*found)->renderer.GetStats();
+            if ((*found)->window && IsWindow((*found)->window) &&
+                !DestroyWindow((*found)->window))
+            {
+                LogMessage(L"ERROR: rollback overlay destroy failed display=%llu error=%lu",
+                           static_cast<unsigned long long>(
+                               (*found)->displayId.value),
+                           GetLastError());
+                restored = false;
+                continue;
+            }
+            RetireRendererStats(stats);
+            g_overlays.erase(found);
+        }
+        for (const OldOverlayPlacement &placement : oldPlacements)
+        {
+            if (!placement.valid || !placement.overlay->window ||
+                !IsWindow(placement.overlay->window))
+                continue;
+            if (!SetWindowPos(placement.overlay->window,
+                              HWND_TOPMOST,
+                              placement.rect.left,
+                              placement.rect.top,
+                              placement.rect.right - placement.rect.left,
+                              placement.rect.bottom - placement.rect.top,
+                              SWP_NOACTIVATE | SWP_SHOWWINDOW))
+                restored = false;
+        }
+        [[maybe_unused]] const yuki::windows::DisplayTopologyDiff rollbackDiff =
+            g_displayRegistry.reconcile(oldRecords);
+        restored = restored && hadLastKnownGood && OverlayTopologyIsExact();
+        LogMessage(restored
+                       ? L"WARNING: display topology transaction rolled back"
+                       : L"ERROR: display topology rollback could not restore last-known-good state");
+        g_displayRefreshRetryPending = restored;
+        return restored;
+    };
+
+    bool transactionSucceeded = true;
+    for (const auto &display : g_displayRegistry.records())
+    {
+        auto existing = std::find_if(
+            g_overlays.begin(), g_overlays.end(), [&display](const auto &entry) {
+                return entry->displayId == display.id;
+            });
+        const int width  = display.monitorRect.right - display.monitorRect.left;
+        const int height = display.monitorRect.bottom - display.monitorRect.top;
+        if (existing == g_overlays.end())
+        {
+            auto overlay = std::make_unique<OverlayWindow>();
+            overlay->displayId = display.id;
+            overlay->window = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                kOverlayWindowClass,
+                szTitle,
+                WS_POPUP,
+                display.monitorRect.left,
+                display.monitorRect.top,
+                width,
+                height,
+                g_controllerWindow,
+                nullptr,
+                hInst,
+                overlay.get());
+            if (!overlay->window)
+            {
+                LogMessage(L"ERROR: overlay create failed display=%llu error=%lu",
+                           static_cast<unsigned long long>(display.id.value),
+                           GetLastError());
+                transactionSucceeded = false;
+                break;
+            }
+            if (!SetLayeredWindowAttributes(overlay->window, 0, 255, LWA_ALPHA))
+            {
+                LogMessage(L"WARNING: overlay alpha setup failed error=%lu",
+                           GetLastError());
+                transactionSucceeded = false;
+            }
+            MARGINS margins = {-1, -1, -1, -1};
+            const HRESULT frameResult =
+                DwmExtendFrameIntoClientArea(overlay->window, &margins);
+            if (FAILED(frameResult))
+            {
+                LogMessage(L"WARNING: overlay DWM setup failed hr=0x%08X",
+                           static_cast<unsigned int>(frameResult));
+                transactionSucceeded = false;
+            }
+            ShowWindow(overlay->window, SW_SHOWNOACTIVATE);
+            UpdateWindow(overlay->window);
+            RECT actual = {};
+            if (!GetWindowRect(overlay->window, &actual) ||
+                !rectsEqual(actual, display.monitorRect))
+            {
+                LogMessage(L"ERROR: overlay rect mismatch display=%llu",
+                           static_cast<unsigned long long>(display.id.value));
+                transactionSucceeded = false;
+            }
+            LogMessage(L"overlay_ready display=%llu rect=(%ld,%ld)-(%ld,%ld) dpi=%u",
+                       static_cast<unsigned long long>(display.id.value),
+                       display.monitorRect.left,
+                       display.monitorRect.top,
+                       display.monitorRect.right,
+                       display.monitorRect.bottom,
+                       display.dpi);
+            OverlayWindow *created = overlay.get();
+            g_overlays.push_back(std::move(overlay));
+            createdOverlays.push_back(created);
+            if (!transactionSucceeded)
+                break;
+        }
+        else
+        {
+            if (!(*existing)->window || !IsWindow((*existing)->window) ||
+                !SetWindowPos((*existing)->window,
+                              HWND_TOPMOST,
+                              display.monitorRect.left,
+                              display.monitorRect.top,
+                              width,
+                              height,
+                              SWP_NOACTIVATE | SWP_SHOWWINDOW))
+            {
+                LogMessage(L"WARNING: overlay update failed display=%llu error=%lu",
+                           static_cast<unsigned long long>(display.id.value),
+                           GetLastError());
+                transactionSucceeded = false;
+                break;
+            }
+            RECT actual = {};
+            if (!GetWindowRect((*existing)->window, &actual) ||
+                !rectsEqual(actual, display.monitorRect))
+            {
+                LogMessage(L"ERROR: overlay rect mismatch display=%llu",
+                           static_cast<unsigned long long>(display.id.value));
+                transactionSucceeded = false;
+                break;
+            }
+            if (initial || !diff.empty())
+            {
+                LogMessage(L"overlay_ready display=%llu rect=(%ld,%ld)-(%ld,%ld) dpi=%u",
+                           static_cast<unsigned long long>(display.id.value),
+                           display.monitorRect.left,
+                           display.monitorRect.top,
+                           display.monitorRect.right,
+                           display.monitorRect.bottom,
+                           display.dpi);
+            }
+        }
+    }
+
+    if (!transactionSucceeded)
+    {
+        return rollback();
+    }
+
+    // Only remove old overlays after every desired overlay was created or
+    // moved and its exact physical rectangle was verified.
+    for (auto it = g_overlays.begin(); it != g_overlays.end();)
+    {
+        if (recordFor(g_displayRegistry.records(), (*it)->displayId))
+        {
+            ++it;
+            continue;
+        }
+        (*it)->renderer.DiscardAllResources();
+        const auto stats = (*it)->renderer.GetStats();
+        const HWND removedWindow = (*it)->window;
+        if (removedWindow && IsWindow(removedWindow) &&
+            !DestroyWindow(removedWindow))
+        {
+            LogMessage(L"ERROR: overlay destroy failed display=%llu error=%lu",
+                       static_cast<unsigned long long>((*it)->displayId.value),
+                       GetLastError());
+            ++it;
+            transactionSucceeded = false;
+            break;
+        }
+        RetireRendererStats(stats);
+        it = g_overlays.erase(it);
+    }
+
+    if (initial || !diff.empty())
+        LogMessage(L"display_topology displays=%zu overlays=%zu added=%zu updated=%zu removed=%zu",
+                   g_displayRegistry.records().size(),
+                   g_overlays.size(),
+                   diff.added.size(), diff.updated.size(), diff.removed.size());
+    if (!transactionSucceeded || !OverlayTopologyIsExact())
+    {
+        LogMessage(L"ERROR: display topology commit is partial; terminating");
+        return false;
+    }
+    g_displayRefreshRetryPending = false;
+    g_displayRefreshRetryDelayMs = 250;
+    return true;
 }
 
 BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
@@ -956,25 +1460,14 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
     UNREFERENCED_PARAMETER(nCmdShow);
     hInst = hInstance;
 
-    int screenX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int screenY = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (screenW <= 0 || screenH <= 0)
-    {
-        SetLastError(ERROR_INVALID_DATA);
-        return FALSE;
-    }
-
-    HWND hWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT |
-                                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+    HWND hWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                 szWindowClass,
                                 szTitle,
-                                WS_POPUP | WS_VISIBLE,
-                                screenX,
-                                screenY,
-                                screenW,
-                                screenH,
+                                WS_POPUP,
+                                0,
+                                0,
+                                0,
+                                0,
                                 nullptr,
                                 nullptr,
                                 hInstance,
@@ -983,19 +1476,20 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
     if (!hWnd)
         return FALSE;
 
-    if (!SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA))
-        LogMessage(L"WARNING: SetLayeredWindowAttributes failed error=%lu",
-                   GetLastError());
-    MARGINS margins = {-1};
-    const HRESULT frameResult = DwmExtendFrameIntoClientArea(hWnd, &margins);
-    if (FAILED(frameResult))
-        LogMessage(L"WARNING: DwmExtendFrameIntoClientArea failed hr=0x%08X",
-                   static_cast<unsigned int>(frameResult));
-
-    UpdateWindow(hWnd);
+    g_controllerWindow = hWnd;
+    if (!RefreshDisplayOverlays(true))
+    {
+        DestroyWindow(hWnd);
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
 
     // --- 预热障碍物 ---
-    g_Obstacles = WindowUtils::GetObstacles(hWnd);
+    std::vector<HWND> overlayWindows;
+    overlayWindows.reserve(g_overlays.size());
+    for (const auto &overlay : g_overlays)
+        overlayWindows.push_back(overlay->window);
+    g_Obstacles = WindowUtils::GetObstacles(overlayWindows);
 
     // --- 露露叶新增：创建托盘图标 ---
     InitNotifyIcon(hWnd);
@@ -1012,6 +1506,48 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     switch (message)
     {
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        PostMessageW(hWnd, WM_REFRESH_DISPLAYS, 0, 0);
+        break;
+
+    case WM_REFRESH_DISPLAYS:
+        if (!RefreshDisplayOverlays(false))
+        {
+            LogMessage(L"ERROR: display topology refresh is unusable; terminating");
+            g_failureSeen = true;
+            if (g_exitCode == 0)
+                g_exitCode = g_appOptions.IsM1Soak() ? 2 : 8;
+            DestroyWindow(hWnd);
+        }
+        else
+        {
+            if (g_displayRefreshRetryPending)
+            {
+                if (!SetTimer(hWnd,
+                              IDT_TIMER_DISPLAY_RETRY,
+                              g_displayRefreshRetryDelayMs,
+                              nullptr))
+                {
+                    LogMessage(L"ERROR: display topology retry timer failed error=%lu",
+                               GetLastError());
+                    g_failureSeen = true;
+                    if (g_exitCode == 0)
+                        g_exitCode = g_appOptions.IsM1Soak() ? 2 : 8;
+                    DestroyWindow(hWnd);
+                    break;
+                }
+                g_displayRefreshRetryDelayMs =
+                    std::min<UINT>(g_displayRefreshRetryDelayMs * 2, 2000);
+            }
+            else
+            {
+                KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
+            }
+            ReconcileCurrentDesktop();
+        }
+        break;
+
     case WM_CREATE:
         if (!SetTimer(hWnd, IDT_TIMER_SNOW, 33, nullptr))
         {
@@ -1031,6 +1567,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
         // --- 露露叶新增：心脏跳动逻辑 ---
     case WM_TIMER:
+        if (wParam == IDT_TIMER_DISPLAY_RETRY)
+        {
+            KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
+            PostMessageW(hWnd, WM_REFRESH_DISPLAYS, 0, 0);
+            break;
+        }
         if (wParam == IDT_TIMER_SNOW)
         {
             LARGE_INTEGER workStart = {};
@@ -1040,22 +1582,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             const ULONGLONG tick = GetTickCount64();
             if (tick - lastObstacleUpdate > 500)
             {
-                g_Obstacles        = WindowUtils::GetObstacles(hWnd);
+                std::vector<HWND> overlayWindows;
+                overlayWindows.reserve(g_overlays.size());
+                for (const auto &overlay : g_overlays)
+                    overlayWindows.push_back(overlay->window);
+                g_Obstacles = WindowUtils::GetObstacles(overlayWindows);
                 lastObstacleUpdate = tick;
-            }
-
-            const int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            const int sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if (sw <= 0 || sh <= 0)
-            {
-                LogMessage(L"ERROR: invalid virtual screen size %dx%d", sw, sh);
-                g_failureSeen = true;
-                if (g_appOptions.IsM1Soak())
-                {
-                    g_exitCode = 2;
-                    DestroyWindow(hWnd);
-                }
-                break;
             }
 
             const ULONGLONG elapsedMs = tick - g_runStartMs;
@@ -1118,8 +1650,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     pointerSampleTime.time_since_epoch())
                     .count();
             const yuki::DesktopSnapshot snapshot =
-                g_sceneAdapter.BuildSnapshot(sw,
-                                             sh,
+                g_sceneAdapter.BuildSnapshot(g_displayRegistry,
                                              g_Obstacles,
                                              mousePosition,
                                              pointerSampleValid,
@@ -1150,9 +1681,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (fixedStepPlan.steps > 0)
                 g_sceneTracker.consumePointerMovement();
 
-            const yuki::RenderFrame renderFrame = g_simulation.buildRenderFrame(
-                yuki::windows::LegacySceneAdapter::syntheticDisplayId());
-            const HRESULT renderResult = Render(hWnd, renderFrame);
+            const HRESULT renderResult = RenderOverlays();
             if (FAILED(renderResult))
             {
                 ++consecutiveRenderFailures;
@@ -1176,9 +1705,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (g_resourceResetPending)
                 {
                     const yuki::windows::D2DParticleRendererStats
-                        recoveryStats = g_renderer.GetStats();
-                    if (recoveryStats.renderTargetActive &&
-                        recoveryStats.bitmapActive)
+                        recoveryStats = AggregateRendererStats();
+                    if (AllOverlayResourcesActive())
                     {
                         g_resourceResetPending = false;
                         LogMessage(
@@ -1190,6 +1718,34 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                             static_cast<unsigned long long>(
                                 recoveryStats.bitmapCreateCount));
                     }
+                }
+
+                // Direct2D and the graphics stack initialize process handles
+                // lazily on their first successful frames. Capture the soak
+                // baseline only after that warm-up, so shutdown is compared
+                // with the same initialized runtime rather than startup.
+                if (g_appOptions.IsM1Soak() &&
+                    !g_systemResourceBaselineAttempted && elapsedMs >= 20000 &&
+                    AllOverlayResourcesActive())
+                {
+                    g_systemResourceBaselineAttempted = true;
+                    g_initialGdiObjects =
+                        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+                    g_initialUserObjects =
+                        GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+                    g_systemResourceBaselineCaptured =
+                        g_initialGdiObjects != 0 &&
+                        g_initialUserObjects != 0 &&
+                        GetProcessHandleCount(GetCurrentProcess(),
+                                              &g_initialProcessHandles) != FALSE;
+                    LogMessage(L"m1_system_resource_baseline captured=%u "
+                               L"gdi=%lu user=%lu handles=%lu",
+                               g_systemResourceBaselineCaptured ? 1u : 0u,
+                               g_initialGdiObjects,
+                               g_initialUserObjects,
+                               g_initialProcessHandles);
+                    if (!g_systemResourceBaselineCaptured)
+                        g_failureSeen = true;
                 }
             }
 
@@ -1210,16 +1766,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
                 const yuki::SimulationStats finalCycleStats =
                     g_simulation.stats();
-                const yuki::windows::D2DParticleRendererStats rendererStats =
-                    g_renderer.GetStats();
                 const bool finalCountMatches =
                     finalCycleStats.particleCount ==
                     static_cast<std::size_t>(g_expectedSoakParticleCount);
                 const bool finalRenderHealthy =
                     SUCCEEDED(renderResult) && consecutiveRenderFailures == 0 &&
-                    rendererStats.renderTargetActive &&
-                    rendererStats.bitmapActive &&
-                    !g_resourceResetPending;
+                    AllOverlayResourcesActive() &&
+                    !g_resourceResetPending &&
+                    !g_displayRefreshRetryPending;
                 const std::size_t expectedCycles =
                     soakDeadlineMs >= 5000
                         ? static_cast<std::size_t>(
@@ -1236,17 +1790,36 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     g_cycleIndex >= expectedCycles &&
                     g_forcedResourceResetCount >= expectedResets &&
                     g_totalFrameCount >= minimumFrames &&
-                    g_largestTickGapMs <= 2000;
+                     g_largestTickGapMs <= 2000;
+                g_finalActiveGdiObjects =
+                    GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+                g_finalActiveUserObjects =
+                    GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+                g_systemResourceFinalCaptured =
+                    g_finalActiveGdiObjects != 0 &&
+                    g_finalActiveUserObjects != 0 &&
+                    GetProcessHandleCount(GetCurrentProcess(),
+                                          &g_finalActiveProcessHandles) != FALSE;
+                g_systemResourcesStable =
+                    g_systemResourceBaselineCaptured &&
+                    g_systemResourceFinalCaptured &&
+                    g_finalActiveGdiObjects <= g_initialGdiObjects + 5 &&
+                    g_finalActiveUserObjects <= g_initialUserObjects + 5 &&
+                    g_finalActiveProcessHandles <=
+                        g_initialProcessHandles + 5;
                 if (finalCycleStats.invalidParticleCount != 0 ||
                     !finalCountMatches || !finalRenderHealthy ||
-                    !coverageComplete)
+                    !coverageComplete || !g_systemResourcesStable)
                     g_failureSeen = true;
                 g_soakCompleted = true;
                 g_exitCode = g_failureSeen ? 2 : 0;
                 LogMessage(L"m1_soak_complete elapsed_ms=%llu invalid=%zu "
                            L"expected=%d actual=%zu render_healthy=%u "
                            L"frames=%llu cycles=%zu/%zu resets=%zu/%zu "
-                           L"max_gap_ms=%llu coverage=%u status=%ls",
+                           L"max_gap_ms=%llu coverage=%u topology_retry_pending=%u "
+                           L"system_stable=%u "
+                           L"active_gdi=%lu/%lu active_user=%lu/%lu "
+                           L"active_handles=%lu/%lu status=%ls",
                            static_cast<unsigned long long>(elapsedMs),
                            finalCycleStats.invalidParticleCount,
                            g_expectedSoakParticleCount,
@@ -1259,6 +1832,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                            expectedResets,
                            static_cast<unsigned long long>(g_largestTickGapMs),
                            coverageComplete ? 1u : 0u,
+                           g_displayRefreshRetryPending ? 1u : 0u,
+                           g_systemResourcesStable ? 1u : 0u,
+                           g_initialGdiObjects,
+                           g_finalActiveGdiObjects,
+                           g_initialUserObjects,
+                           g_finalActiveUserObjects,
+                           g_initialProcessHandles,
+                           g_finalActiveProcessHandles,
                            g_failureSeen ? L"FAIL" : L"PASS");
                 DestroyWindow(hWnd);
             }
@@ -1345,8 +1926,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_DESTROY:
         CleanupWindowResources(hWnd);
+        DestroyAllOverlays();
         PostQuitMessage(0);
         break;
+
+    case WM_NCDESTROY:
+        if (g_controllerWindow == hWnd)
+            g_controllerWindow = nullptr;
+        return DefWindowProcW(hWnd, message, wParam, lParam);
 
     default:
         return DefWindowProc(hWnd, message, wParam, lParam);
@@ -1371,4 +1958,54 @@ INT_PTR CALLBACK About(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         break;
     }
     return (INT_PTR)FALSE;
+}
+
+LRESULT CALLBACK OverlayWndProc(HWND hWnd,
+                                UINT message,
+                                WPARAM wParam,
+                                LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_NCCREATE: {
+        const auto *create = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+        auto *overlay = static_cast<OverlayWindow *>(create->lpCreateParams);
+        SetWindowLongPtrW(hWnd,
+                          GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(overlay));
+        if (overlay)
+            overlay->window = hWnd;
+        ++g_overlayCreateCount;
+        return TRUE;
+    }
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_DPICHANGED:
+        if (g_controllerWindow)
+            PostMessageW(g_controllerWindow, WM_REFRESH_DISPLAYS, 0, 0);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint = {};
+        BeginPaint(hWnd, &paint);
+        EndPaint(hWnd, &paint);
+        return 0;
+    }
+    case WM_NCDESTROY: {
+        auto *overlay = reinterpret_cast<OverlayWindow *>(
+            GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+        if (overlay)
+        {
+            overlay->window = nullptr;
+            ++g_overlayDestroyCount;
+        }
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hWnd, message, wParam, lParam);
+    }
+    default:
+        return DefWindowProcW(hWnd, message, wParam, lParam);
+    }
 }

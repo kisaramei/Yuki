@@ -6,6 +6,7 @@
 #include "yuki/simulation/FixedStepScheduler.h"
 #include "yuki/simulation/SnowSimulation.h"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -65,12 +66,27 @@ class TestContext
     return scene;
 }
 
+[[nodiscard]] yuki::DisplaySnapshot makeDisplay(std::uint64_t id,
+                                                float width,
+                                                float height,
+                                                float scale = 1.0f)
+{
+    return {{id},
+            {width, height},
+            {width * scale, height * scale},
+            {scale, scale}};
+}
+
 [[nodiscard]] bool framesEqual(const yuki::RenderFrame &lhs,
                                const yuki::RenderFrame &rhs)
 {
     if (!(lhs.displayId == rhs.displayId) ||
         !(lhs.logicalSize == rhs.logicalSize) ||
+        !(lhs.pixelSize == rhs.pixelSize) ||
+        !(lhs.devicePixelsPerLogicalUnit ==
+          rhs.devicePixelsPerLogicalUnit) ||
         lhs.simulationTick != rhs.simulationTick ||
+        lhs.showDisplayDebugOverlay != rhs.showDisplayDebugOverlay ||
         lhs.particles.size() != rhs.particles.size())
         return false;
 
@@ -91,8 +107,32 @@ class TestContext
 {
     return lhs.displayId == rhs.displayId &&
            lhs.logicalSize == rhs.logicalSize &&
+           lhs.pixelSize == rhs.pixelSize &&
+           lhs.devicePixelsPerLogicalUnit ==
+               rhs.devicePixelsPerLogicalUnit &&
            lhs.simulationTick == rhs.simulationTick &&
+           lhs.showDisplayDebugOverlay == rhs.showDisplayDebugOverlay &&
            lhs.particles.size() == rhs.particles.size();
+}
+
+[[nodiscard]] bool particlePrefixEqual(const yuki::RenderFrame &lhs,
+                                       const yuki::RenderFrame &rhs,
+                                       std::size_t count)
+{
+    if (lhs.particles.size() < count || rhs.particles.size() < count)
+        return false;
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        const auto &left = lhs.particles[index];
+        const auto &right = rhs.particles[index];
+        if (!(left.center == right.center) || left.radius != right.radius ||
+            left.opacity != right.opacity ||
+            left.visualVariant != right.visualVariant)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool particlePayloadsEqual(const yuki::RenderFrame &lhs,
@@ -225,8 +265,10 @@ void testPointerHistory(TestContext &test)
 {
     yuki::SceneTracker tracker;
     yuki::DesktopSnapshot snapshot;
-    snapshot.displays.push_back({{1}, {800.0f, 600.0f}});
-    snapshot.displays.push_back({{2}, {1024.0f, 768.0f}});
+    snapshot.displays.push_back(
+        {{1}, {800.0f, 600.0f}, {800.0f, 600.0f}, {1.0f, 1.0f}});
+    snapshot.displays.push_back(
+        {{2}, {1024.0f, 768.0f}, {1024.0f, 768.0f}, {1.0f, 1.0f}});
     snapshot.revision             = 1;
     snapshot.timestampNanoseconds = 1'000'000'000;
     snapshot.pointer.valid        = true;
@@ -284,8 +326,8 @@ void testPointerHistory(TestContext &test)
     yuki::SceneTracker latchTracker;
     yuki::FixedStepScheduler latchScheduler;
     yuki::DesktopSnapshot latchSnapshot;
-    latchSnapshot.displays.push_back({{1}, {800.0f, 600.0f}});
-    latchSnapshot.displays.push_back({{2}, {1024.0f, 768.0f}});
+    latchSnapshot.displays.push_back(
+        {{1}, {800.0f, 600.0f}, {800.0f, 600.0f}, {1.0f, 1.0f}});
 
     yuki::SnowConfig latchConfig;
     latchConfig.flakeCount = 1;
@@ -349,6 +391,8 @@ void testPointerHistory(TestContext &test)
     test.check(scene.pointer.moving,
                "a later movement can establish a new pending input");
 
+    latchSnapshot.displays.push_back(
+        {{2}, {1024.0f, 768.0f}, {1024.0f, 768.0f}, {1.0f, 1.0f}});
     latchSnapshot.pointer.displayId = {2};
     latchSnapshot.pointer.position = {500.0f, 500.0f};
     latchSnapshot.timestampNanoseconds += 16'666'667;
@@ -397,7 +441,8 @@ void testIneligiblePointerMovementIsNotReplayed(TestContext &test)
                            std::string_view description) {
         yuki::SceneTracker tracker;
         yuki::DesktopSnapshot snapshot;
-        snapshot.displays.push_back({{1}, {800.0f, 600.0f}});
+        snapshot.displays.push_back(
+            {{1}, {800.0f, 600.0f}, {800.0f, 600.0f}, {1.0f, 1.0f}});
         snapshot.pointer.valid = true;
         snapshot.pointer.displayId = {1};
         snapshot.pointer.position = {10.0f, 10.0f};
@@ -493,6 +538,347 @@ void testCountsValidityAndHeadlessFrames(TestContext &test)
                  particle.opacity <= 1.0f;
     }
     test.check(finite, "RenderFrame contains no NaN or infinity");
+}
+
+void testMultiDisplayQuotasAndFrames(TestContext &test)
+{
+    yuki::TrackedScene scene;
+    scene.displays = {makeDisplay(30, 300.0f, 100.0f, 2.0f),
+                      makeDisplay(10, 100.0f, 100.0f, 1.25f),
+                      makeDisplay(20, 200.0f, 100.0f, 1.5f)};
+
+    yuki::SnowConfig config;
+    config.flakeCount = 1000;
+    yuki::SnowSimulation simulation;
+    simulation.reset(7001U, scene, config);
+
+    const auto first = simulation.buildRenderFrame({10});
+    const auto second = simulation.buildRenderFrame({20});
+    const auto third = simulation.buildRenderFrame({30});
+    test.check(first.particles.size() == 167 &&
+                   second.particles.size() == 333 &&
+                   third.particles.size() == 500,
+               "largest-remainder quotas use logical display area");
+    test.check(first.particles.size() + second.particles.size() +
+                       third.particles.size() ==
+                   1000 &&
+                   simulation.stats().particleCount == 1000,
+               "1000 is an exact global count rather than a per-screen count");
+    test.check(third.logicalSize == yuki::Size{300.0f, 100.0f} &&
+                   third.pixelSize == yuki::Size{600.0f, 200.0f} &&
+                   third.devicePixelsPerLogicalUnit ==
+                       yuki::Vec2{2.0f, 2.0f},
+               "each RenderFrame carries its display-local size and scale");
+
+    config.flakeCount = 0;
+    simulation.setConfig(config);
+    test.check(simulation.buildRenderFrame({10}).particles.empty() &&
+                   simulation.buildRenderFrame({20}).particles.empty() &&
+                   simulation.buildRenderFrame({30}).particles.empty() &&
+                   simulation.stats().particleCount == 0,
+               "zero remains an exact global count across all displays");
+
+    config.flakeCount = 5000;
+    simulation.setConfig(config);
+    const auto maximumFirst = simulation.buildRenderFrame({10});
+    const auto maximumSecond = simulation.buildRenderFrame({20});
+    const auto maximumThird = simulation.buildRenderFrame({30});
+    test.check(maximumFirst.particles.size() == 833 &&
+                   maximumSecond.particles.size() == 1667 &&
+                   maximumThird.particles.size() == 2500 &&
+                   simulation.stats().particleCount == 5000,
+               "5000 is split by largest remainder with an exact total");
+    test.check(simulation.buildRenderFrame({99}).particles.empty() &&
+                   simulation.buildRenderFrame({99}).logicalSize ==
+                       yuki::Size{},
+               "an unknown DisplayId never receives another screen's particles");
+
+    auto mirrored = scene;
+    mirrored.displays.push_back(makeDisplay(20, 200.0f, 100.0f, 1.5f));
+    yuki::SnowSimulation mirrorSimulation;
+    mirrorSimulation.reset(7001U, mirrored, config);
+    test.check(mirrorSimulation.stats().particleCount == 5000 &&
+                   mirrorSimulation.buildRenderFrame({20}).particles.size() ==
+                       1667,
+               "duplicate logical display identities do not duplicate quota");
+}
+
+void testTopologyReconciliation(TestContext &test)
+{
+    yuki::TrackedScene twoDisplays;
+    twoDisplays.displays = {makeDisplay(2, 100.0f, 100.0f),
+                            makeDisplay(1, 100.0f, 100.0f)};
+    yuki::SnowConfig config;
+    config.flakeCount = 8;
+
+    yuki::SnowSimulation changed;
+    yuki::SnowSimulation unchanged;
+    changed.reset(811U, twoDisplays, config);
+    unchanged.reset(811U, twoDisplays, config);
+
+    auto threeDisplays = twoDisplays;
+    threeDisplays.displays.push_back(makeDisplay(3, 100.0f, 100.0f));
+    const std::uint64_t tickBeforeTopology = changed.stats().tickCount;
+    changed.reconcileDisplayTopology(threeDisplays);
+    test.check(changed.stats().tickCount == tickBeforeTopology,
+               "topology reconciliation does not advance fixed-step time");
+    changed.step(threeDisplays);
+    unchanged.step(twoDisplays);
+    const auto changedFirst = changed.buildRenderFrame({1});
+    const auto changedSecond = changed.buildRenderFrame({2});
+    const auto unchangedFirst = unchanged.buildRenderFrame({1});
+    const auto unchangedSecond = unchanged.buildRenderFrame({2});
+    test.check(changedFirst.particles.size() == 4 &&
+                   changedSecond.particles.size() == 4 &&
+                   changed.buildRenderFrame({3}).particles.empty() &&
+                   changed.stats().particleCount == 8,
+               "a small topology rebalance does not front-load its moves");
+    test.check(particlePrefixEqual(changedFirst, unchangedFirst, 4) &&
+                   particlePrefixEqual(changedSecond, unchangedSecond, 4),
+               "topology rebalance preserves existing particles instead of cloning them");
+
+    for (int step = 1; step < 14; ++step)
+        changed.step(threeDisplays);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 4 &&
+                   changed.buildRenderFrame({2}).particles.size() == 4 &&
+                   changed.buildRenderFrame({3}).particles.empty(),
+               "small topology quotas remain spread over the half-second window");
+
+    changed.step(threeDisplays);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
+                   changed.buildRenderFrame({2}).particles.size() == 4 &&
+                   changed.buildRenderFrame({3}).particles.size() == 1,
+               "the first of two quota moves occurs at the half-window point");
+
+    for (int step = 15; step < 29; ++step)
+        changed.step(threeDisplays);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
+                   changed.buildRenderFrame({2}).particles.size() == 4 &&
+                   changed.buildRenderFrame({3}).particles.size() == 1,
+               "the final quota move is not completed before step thirty");
+
+    changed.step(threeDisplays);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
+                   changed.buildRenderFrame({2}).particles.size() == 3 &&
+                   changed.buildRenderFrame({3}).particles.size() == 2 &&
+                   changed.stats().particleCount == 8,
+               "topology quota converges exactly on the thirtieth fixed step");
+
+    for (int step = 0; step < 3; ++step)
+        changed.step(threeDisplays);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
+                   changed.buildRenderFrame({2}).particles.size() == 3 &&
+                   changed.buildRenderFrame({3}).particles.size() == 2 &&
+                   changed.stats().particleCount == 8,
+               "converged topology quotas remain stable");
+
+    yuki::TrackedScene oneDisplay;
+    oneDisplay.displays = {makeDisplay(1, 100.0f, 100.0f)};
+    changed.step(oneDisplay);
+    test.check(changed.buildRenderFrame({1}).particles.size() == 8 &&
+                   changed.buildRenderFrame({2}).particles.empty() &&
+                   changed.buildRenderFrame({3}).particles.empty() &&
+                   changed.stats().particleCount == 8 &&
+                   changed.stats().invalidParticleCount == 0,
+               "display removal recycles ownership into the surviving display");
+
+    yuki::TrackedScene landscape;
+    landscape.displays = {makeDisplay(1, 200.0f, 100.0f)};
+    config.flakeCount = 32;
+    yuki::SnowSimulation rotated;
+    rotated.reset(812U, landscape, config);
+    const auto before = rotated.buildRenderFrame({1});
+    yuki::TrackedScene portrait;
+    portrait.displays = {makeDisplay(1, 100.0f, 200.0f, 1.5f)};
+    rotated.step(portrait);
+    const auto after = rotated.buildRenderFrame({1});
+    bool positionsRescaled = after.particles.size() == before.particles.size();
+    for (std::size_t index = 0; index < before.particles.size(); ++index)
+    {
+        positionsRescaled = positionsRescaled &&
+            std::fabs(after.particles[index].center.x -
+                      before.particles[index].center.x * 0.5f) < 0.3f &&
+            after.particles[index].center.y >
+                before.particles[index].center.y * 2.0f;
+    }
+    test.check(positionsRescaled &&
+                   after.logicalSize == yuki::Size{100.0f, 200.0f} &&
+                   after.pixelSize == yuki::Size{150.0f, 300.0f},
+               "rotation rescales existing local positions and frame metadata");
+
+    yuki::SnowSimulation canonicalFirst;
+    yuki::SnowSimulation canonicalSecond;
+    auto reversed = twoDisplays;
+    std::reverse(reversed.displays.begin(), reversed.displays.end());
+    canonicalFirst.reset(813U, twoDisplays, config);
+    canonicalSecond.reset(813U, reversed, config);
+    test.check(framesEqual(canonicalFirst.buildRenderFrame({1}),
+                           canonicalSecond.buildRenderFrame({1})) &&
+                   framesEqual(canonicalFirst.buildRenderFrame({2}),
+                               canonicalSecond.buildRenderFrame({2})),
+               "display enumeration order cannot change deterministic replay");
+}
+
+void testDisplaySeamsAndExteriorEdges(TestContext &test)
+{
+    yuki::TrackedScene scene;
+    scene.displays = {makeDisplay(1, 100.0f, 1.0f),
+                      makeDisplay(2, 100.0f, 1.0f)};
+    yuki::SnowConfig config;
+    config.flakeCount = 1;
+    yuki::SnowSimulation transition;
+    transition.reset(9001U, scene, config);
+    const float initialX =
+        transition.buildRenderFrame({1}).particles.front().center.x;
+    scene.displayTransitions.push_back({{1},
+                                        {2},
+                                        yuki::DisplayEdge::bottom,
+                                        {0.0f, initialX + 10.0f},
+                                        yuki::DisplayEdge::top,
+                                        {0.0f, initialX + 10.0f},
+                                        {{1.0f, 1.0f}, {0.0f, -1.0f}}});
+    bool crossedSeam = false;
+    for (int step = 0; step < 30; ++step)
+    {
+        transition.step(scene);
+        if (!transition.buildRenderFrame({2}).particles.empty())
+        {
+            crossedSeam = true;
+            break;
+        }
+    }
+    if (crossedSeam)
+        transition.step(scene);
+    test.check(crossedSeam && transition.buildRenderFrame({1}).particles.empty() &&
+                   transition.buildRenderFrame({2}).particles.size() == 1 &&
+                   transition.stats().particleCount == 1,
+               "a partial L-shaped seam transfers one particle without copying");
+
+    yuki::SnowSimulation gap;
+    yuki::TrackedScene noTransition = scene;
+    noTransition.displayTransitions.clear();
+    gap.reset(9001U, noTransition, config);
+    bool recycledAtGap = false;
+    float previousY = gap.buildRenderFrame({1}).particles.front().center.y;
+    for (int step = 0; step < 30; ++step)
+    {
+        gap.step(noTransition);
+        const auto frame = gap.buildRenderFrame({1});
+        const float currentY = frame.particles.front().center.y;
+        recycledAtGap = recycledAtGap || currentY < previousY - 1.0f;
+        previousY = currentY;
+    }
+    test.check(recycledAtGap && gap.buildRenderFrame({2}).particles.empty() &&
+                   gap.stats().particleCount == 1,
+               "a physical gap or exterior boundary respawns without copying");
+
+    yuki::SnowSimulation malformed;
+    auto invalidTransition = noTransition;
+    invalidTransition.displayTransitions.push_back(
+        {{1},
+         {2},
+         yuki::DisplayEdge::bottom,
+         {0.0f, initialX + 10.0f},
+         yuki::DisplayEdge::top,
+         {0.0f, initialX + 10.0f},
+         {{1.0f, 1.0f}, {0.0f, 0.0f}}});
+    malformed.reset(9001U, invalidTransition, config);
+    for (int step = 0; step < 30; ++step)
+        malformed.step(invalidTransition);
+    test.check(malformed.buildRenderFrame({2}).particles.empty() &&
+                   malformed.stats().particleCount == 1,
+               "a transition whose transform misses the target edge is rejected");
+
+    yuki::TrackedScene veryShort;
+    veryShort.displays = {makeDisplay(1, 10.0f, 0.01f)};
+    yuki::SnowSimulation exterior;
+    exterior.reset(9002U, veryShort, config);
+    bool stayedInSpawnOrDisplayBounds = true;
+    for (int step = 0; step < 30; ++step)
+    {
+        exterior.step(veryShort);
+        const float y = exterior.buildRenderFrame({1}).particles.front().center.y;
+        stayedInSpawnOrDisplayBounds =
+            stayedInSpawnOrDisplayBounds && y < veryShort.displays[0].logicalSize.height;
+    }
+    test.check(stayedInSpawnOrDisplayBounds,
+               "a particle crossing an entire short display in one step respawns immediately");
+}
+
+void testTopologyTransitionReplay(TestContext &test)
+{
+    yuki::TrackedScene scene;
+    scene.displays = {makeDisplay(1, 100.0f, 1.0f),
+                      makeDisplay(2, 100.0f, 1.0f)};
+    yuki::SnowConfig config;
+    config.flakeCount = 1;
+
+    yuki::SnowSimulation first;
+    yuki::SnowSimulation second;
+    first.reset(9010U, scene, config);
+    second.reset(9010U, scene, config);
+    const float initialX = first.buildRenderFrame({1}).particles.front().center.x;
+    scene.displayTransitions.push_back({{1},
+                                        {2},
+                                        yuki::DisplayEdge::bottom,
+                                        {0.0f, initialX + 10.0f},
+                                        yuki::DisplayEdge::top,
+                                        {0.0f, initialX + 10.0f},
+                                        {{1.0f, 1.0f}, {0.0f, -1.0f}}});
+
+    bool replayEqual = true;
+    const auto compareAllFrames = [&]() {
+        replayEqual = replayEqual &&
+            framesEqual(first.buildRenderFrame({1}),
+                        second.buildRenderFrame({1})) &&
+            framesEqual(first.buildRenderFrame({2}),
+                        second.buildRenderFrame({2})) &&
+            framesEqual(first.buildRenderFrame({3}),
+                        second.buildRenderFrame({3})) &&
+            first.stats().particleCount == second.stats().particleCount &&
+            first.stats().invalidParticleCount ==
+                second.stats().invalidParticleCount &&
+            first.stats().tickCount == second.stats().tickCount;
+    };
+
+    bool crossedSeam = false;
+    for (int step = 0; step < 30 && !crossedSeam; ++step)
+    {
+        first.step(scene);
+        second.step(scene);
+        compareAllFrames();
+        crossedSeam = !first.buildRenderFrame({2}).particles.empty();
+    }
+
+    scene.displayTransitions.clear();
+    bool respawnedAtGap = false;
+    float previousY = first.buildRenderFrame({2}).particles.front().center.y;
+    for (int step = 0; step < 30 && !respawnedAtGap; ++step)
+    {
+        first.step(scene);
+        second.step(scene);
+        compareAllFrames();
+        const float currentY = first.buildRenderFrame({2}).particles.front().center.y;
+        respawnedAtGap = currentY < previousY - 1.0f;
+        previousY = currentY;
+    }
+
+    scene.displays.push_back(makeDisplay(3, 100.0f, 1.0f));
+    for (int step = 0; step < 30; ++step)
+    {
+        first.step(scene);
+        second.step(scene);
+        compareAllFrames();
+    }
+
+    test.check(crossedSeam && respawnedAtGap &&
+                   first.buildRenderFrame({1}).particles.size() == 1 &&
+                   first.buildRenderFrame({2}).particles.empty() &&
+                   first.buildRenderFrame({3}).particles.empty(),
+               "replay fixture exercises seam transfer, gap respawn, and topology rebalance");
+    test.check(replayEqual && first.stats().invalidParticleCount == 0 &&
+                   second.stats().invalidParticleCount == 0,
+               "same seed reproduces every frame across topology, seam, and gap paths");
 }
 
 void testForces(TestContext &test)
@@ -742,6 +1128,10 @@ int main()
     testPointerHistory(test);
     testIneligiblePointerMovementIsNotReplayed(test);
     testCountsValidityAndHeadlessFrames(test);
+    testMultiDisplayQuotasAndFrames(test);
+    testTopologyReconciliation(test);
+    testDisplaySeamsAndExteriorEdges(test);
+    testTopologyTransitionReplay(test);
     testForces(test);
     testCollisionLifecycleAndRespawn(test);
     testReplay(test);

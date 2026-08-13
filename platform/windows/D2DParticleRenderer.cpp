@@ -8,7 +8,8 @@ namespace yuki::windows
 {
 using Microsoft::WRL::ComPtr;
 
-HRESULT D2DParticleRenderer::EnsureDeviceResources(HWND window)
+HRESULT D2DParticleRenderer::EnsureDeviceResources(HWND window,
+                                                   const RenderFrame &frame)
 {
     if (!factory_)
     {
@@ -23,10 +24,8 @@ HRESULT D2DParticleRenderer::EnsureDeviceResources(HWND window)
             reinterpret_cast<void **>(factory_.GetAddressOf()));
         if (FAILED(result))
             return result;
+        ++factoryCreateCount_;
     }
-
-    if (renderTarget_)
-        return S_OK;
 
     RECT clientRect = {};
     if (!GetClientRect(window, &clientRect))
@@ -40,6 +39,28 @@ HRESULT D2DParticleRenderer::EnsureDeviceResources(HWND window)
     const LONG height = clientRect.bottom - clientRect.top;
     if (width <= 0 || height <= 0)
         return E_INVALIDARG;
+
+    if (renderTarget_)
+    {
+        const D2D1_SIZE_U current = renderTarget_->GetPixelSize();
+        if (current.width != static_cast<UINT32>(width) ||
+            current.height != static_cast<UINT32>(height))
+        {
+            const HRESULT resizeResult = renderTarget_->Resize(
+                D2D1::SizeU(static_cast<UINT32>(width),
+                            static_cast<UINT32>(height)));
+            if (FAILED(resizeResult))
+            {
+                if (resizeResult == D2DERR_RECREATE_TARGET)
+                    DiscardDeviceResources();
+                return resizeResult;
+            }
+        }
+        renderTarget_->SetDpi(
+            frame.devicePixelsPerLogicalUnit.x * 96.0f,
+            frame.devicePixelsPerLogicalUnit.y * 96.0f);
+        return S_OK;
+    }
 
     const D2D1_PIXEL_FORMAT pixelFormat = D2D1::PixelFormat(
         DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED);
@@ -56,7 +77,8 @@ HRESULT D2DParticleRenderer::EnsureDeviceResources(HWND window)
     if (FAILED(result))
         return result;
 
-    renderTarget_->SetDpi(96.0f, 96.0f);
+    renderTarget_->SetDpi(frame.devicePixelsPerLogicalUnit.x * 96.0f,
+                          frame.devicePixelsPerLogicalUnit.y * 96.0f);
     ++renderTargetCreateCount_;
     return S_OK;
 }
@@ -121,7 +143,21 @@ HRESULT D2DParticleRenderer::EnsureSnowBitmap()
 
 HRESULT D2DParticleRenderer::Render(HWND window, const RenderFrame &frame)
 {
-    HRESULT result = EnsureDeviceResources(window);
+    if (!displayBound_)
+    {
+        displayId_    = frame.displayId;
+        displayBound_ = true;
+    }
+    else if (!(displayId_ == frame.displayId))
+    {
+        return E_INVALIDARG;
+    }
+
+    if (!(frame.devicePixelsPerLogicalUnit.x > 0.0f) ||
+        !(frame.devicePixelsPerLogicalUnit.y > 0.0f))
+        return E_INVALIDARG;
+
+    HRESULT result = EnsureDeviceResources(window, frame);
     if (FAILED(result))
         return result;
 
@@ -157,6 +193,36 @@ HRESULT D2DParticleRenderer::Render(HWND window, const RenderFrame &frame)
                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
+    if (frame.showDisplayDebugOverlay)
+    {
+        if (!debugBrush_)
+        {
+            result = renderTarget_->CreateSolidColorBrush(
+                D2D1::ColorF(D2D1::ColorF::Magenta, 0.9f),
+                debugBrush_.GetAddressOf());
+            if (FAILED(result))
+            {
+                renderTarget_->EndDraw();
+                if (result == D2DERR_RECREATE_TARGET)
+                    DiscardDeviceResources();
+                return result;
+            }
+        }
+        const float right = std::max(0.0f, frame.logicalSize.width - 0.5f);
+        const float bottom = std::max(0.0f, frame.logicalSize.height - 0.5f);
+        renderTarget_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, right, bottom),
+                                     debugBrush_.Get(),
+                                     1.0f);
+        renderTarget_->DrawLine(D2D1::Point2F(0.0f, 0.0f),
+                                D2D1::Point2F(24.0f, 0.0f),
+                                debugBrush_.Get(),
+                                2.0f);
+        renderTarget_->DrawLine(D2D1::Point2F(0.0f, 0.0f),
+                                D2D1::Point2F(0.0f, 24.0f),
+                                debugBrush_.Get(),
+                                2.0f);
+    }
+
     result = renderTarget_->EndDraw();
     if (result == D2DERR_RECREATE_TARGET)
         DiscardDeviceResources();
@@ -165,6 +231,7 @@ HRESULT D2DParticleRenderer::Render(HWND window, const RenderFrame &frame)
 
 void D2DParticleRenderer::DiscardDeviceResources()
 {
+    debugBrush_.Reset();
     if (snowBitmap_)
     {
         snowBitmap_.Reset();
@@ -180,15 +247,22 @@ void D2DParticleRenderer::DiscardDeviceResources()
 void D2DParticleRenderer::DiscardAllResources()
 {
     DiscardDeviceResources();
-    factory_.Reset();
+    if (factory_)
+    {
+        factory_.Reset();
+        ++factoryReleaseCount_;
+    }
 }
 
 D2DParticleRendererStats D2DParticleRenderer::GetStats() const
 {
-    return D2DParticleRendererStats{renderTargetCreateCount_,
+    return D2DParticleRendererStats{factoryCreateCount_,
+                                    factoryReleaseCount_,
+                                    renderTargetCreateCount_,
                                     renderTargetReleaseCount_,
                                     bitmapCreateCount_,
                                     bitmapReleaseCount_,
+                                    static_cast<bool>(factory_),
                                     static_cast<bool>(renderTarget_),
                                     static_cast<bool>(snowBitmap_)};
 }

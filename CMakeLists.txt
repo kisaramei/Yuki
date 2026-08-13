@@ -81,6 +81,8 @@ if(WIN32)
     WIN32
       snow/src/Main.cpp
       snow/res/snow.rc
+      platform/windows/Yuki.manifest
+      platform/windows/DisplayRegistry.cpp
       platform/windows/LegacySceneAdapter.cpp
       platform/windows/D2DParticleRenderer.cpp
   )
@@ -105,6 +107,7 @@ if(WIN32)
       user32
       gdi32
       ole32
+      shcore
   )
   yuki_enable_strict_warnings(yuki_windows)
 endif()
@@ -129,4 +132,40 @@ if(BUILD_TESTING)
     yuki_core_public_headers_are_platform_neutral
     PROPERTIES LABELS "core;architecture"
   )
+
+  if(WIN32)
+    add_executable(
+      yuki_windows_tests
+      tests/windows/DisplayRegistryTests.cpp
+      platform/windows/DisplayRegistry.cpp
+      platform/windows/Yuki.manifest
+    )
+    target_compile_features(yuki_windows_tests PRIVATE cxx_std_20)
+    target_compile_definitions(
+      yuki_windows_tests
+      PRIVATE
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    target_include_directories(
+      yuki_windows_tests
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    )
+    target_link_libraries(
+      yuki_windows_tests
+      PRIVATE
+        yuki_core
+        user32
+        shcore
+    )
+    yuki_enable_strict_warnings(yuki_windows_tests)
+
+    add_test(NAME yuki_windows_display_tests COMMAND yuki_windows_tests)
+    set_tests_properties(
+      yuki_windows_display_tests
+      PROPERTIES LABELS "windows;display"
+    )
+  endif()
 endif()
