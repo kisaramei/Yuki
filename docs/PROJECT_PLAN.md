@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M3/M3.1 已于 2026-08-18 正式封板；三套工具链、60 秒 soak 与 A–F 物理显示验收均已完成｜最后更新：2026-08-18｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M3.2.1 已正式封板，M4 可开始但尚未实现｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -627,7 +627,7 @@ CarrierId         = ownerId + displayId + edgeRole
 
 #### 8.2.1 雪花视觉尺寸与密度配置（新增产品需求）
 
-该需求由项目所有者于 2026-08-18 在混合分辨率/DPI 实机验收中提出，计划随 M7 设置系统实施，**不反向阻断已封板的 M3**：
+该需求由项目所有者于 2026-08-18 在混合分辨率/DPI 实机验收中提出，计划随 M7 设置系统实施，**不属于 M3.2.1 范围，也不阻止当前 checkpoint**：
 
 - 增加全局 `flakeSizeScale`，建议用户范围 `0.50–2.00`，默认 `1.00`。基础半径继续使用 SceneUnit（Windows 为 DIP），设备像素半径仍由 `radiusScene × devicePixelsPerLogicalUnit` 得到，不直接按原始分辨率放大或缩小。
 - 将“雪花大小”与“雪花密度”拆成两个配置。`flakeCount` 继续是核心接收的全局总数；可选的“按逻辑面积保持密度”模式由共享配置/应用协调层换算并 clamp 成该全局总数，不改变 M3 的精确全局配额契约。
@@ -1207,7 +1207,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-状态：已于 2026-08-18 正式封板。M3 基线、M3.1 拓扑/任务栏加固、三套工具链、Release 60 秒 soak 和 A–F 全部物理操作均已完成。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md` 与 ADR 0002。
+状态：M3.2.1 已于 2026-08-19 正式封板，M4 可开始但尚未实现。M3.1 物理验收基线与 M3.2/M3.2.1 自动化、soak、deadline checkpoint 均已纳入版本控制。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md`、`evidence/M3_2_ACCEPTANCE.md` 与 ADR 0002。
 
 - [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；显示记录上限 256，stable-key 历史绑定上限 512，只淘汰 inactive LRU。
 - [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
@@ -1215,6 +1215,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 - [x] 完成物理像素到 display-local DIP 转换。
 - [x] 正确映射全局鼠标到所在显示器。
 - [x] 处理 `WM_DISPLAYCHANGE`、`WM_DPICHANGED`、方向/分辨率和主屏变化；失败保留 last-known-good 并有界退避重试。
+- [x] M3.2/M3.2.1：刷新事务 in-flight 时到达的 observed 显示事件合并为一次 follow-up；当前事务成功后重新执行完整枚举。follow-up 获得新的 attempt/backoff 状态，但墙钟 deadline 锚定最早 observed follow-up 的实际到达时刻，重复事件与旧事务完成时间均不能续期；首次刷新立即投递，100 ms 只是首次失败后的 retry delay。事务自产的 exact-DPI 消息不创建 follow-up。
 - [x] 实现拓扑 diff、热插拔资源创建/释放和事务回滚。
 - [x] 生成 DisplayTransition 有向接缝图，覆盖错位边、局部相邻区间、空隙和镜像合并。
 - [x] 增加显示器/坐标调试 Overlay（`--m3-debug-overlay`）。
@@ -1225,7 +1226,11 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 2026-08-18 M3.1 封板记录：MSVC Debug、MSVC Release、ClangCL Debug 均执行 clean configure/build，严格警告与 warning-as-error 下 CTest 各 4/4；每套直接测试为 182 个 core checks、667 个 Windows display checks、88 个 display retry checks，PowerShell 5.1 实机探针合同为 18 checks。修复后 Release 60 秒 soak 退出码 0，`invalid=0`，1271 帧，0/1000/5000 循环 6/6、D2D reset 1/1；factory 2/2、target 4/4、bitmap 4/4、Overlay 2/2，GDI 11→11、USER 11→11、handles 1970→1970，任务栏 `ready`、`stale=0`、`taskbar_coherent=1`。A/B 由各自当时的现场 probe/视觉基线签收；C–F 使用最终 Release 长会话 PID 13296 和新版严格 probe 验证。
 
-退出标准：
+2026-08-19 M3.2/M3.2.1 封板记录：M3.2 先修复成功事务清空状态时吞掉 in-flight 新事件的竞态；M3.2.1 再把 follow-up 的 2 秒墙钟 deadline 从错误的 promotion 时刻改为最早 observed follow-up 的实际到达时刻。旧事务失败仍使用原 attempts/backoff/deadline 并保留 follow-up；旧事务成功后 follow-up 的 attempts 重置为 0、backoff 恢复为 100 ms，但 `startedAt/deadlineAt` 不续期。promotion 时已过期则不 Post，直接安全终止。匹配当前 candidate DisplayId 与 X/Y DPI 的事务自产 Overlay `WM_DPICHANGED` 标为 generated，不写 follow-up reason 或时间。三套工具链均实际执行 configure + clean-first build，0 warning，CTest 各 4/4；直接测试均为 182 core / 667 display / 143 retry checks，probe ContractTest 18/18。seed `20260818` 的独立最终 Release soak 实跑 60.016 秒、1276 帧、exit 0、`invalid=0`、`resources_balanced=1`、`scene_epoch_valid=1`，GDI 11→11、USER 11→11、handles 1970→1970，ERROR/WARNING/FAIL 均为 0。M3.2/M3.2.1 没有重跑也没有补写 A–F；下列 A–F 均为 M3.1 物理验收历史基线。
+
+M3.2/M3.2.1 明确支持边界：正常运行期的分辨率、DPI、主屏、热插拔及 clone/extend 拓扑演进要求 `QueryDisplayConfig` 返回可信的整批 source identity snapshot。若该 API 长期不可用，GDI fallback-only 只保证以有效、非空且 alias 可归一化的 observation 首次建立 registry、exact-equivalent 刷新和 last-known-good 安全；与已提交 LKG 不等价的 fallback observation 会被原子拒绝，并在以最早 observed 事件到达时刻锚定的 2 秒/最多 6 次重试仍不可信时安全退出。该限制避免把会话 GDI alias 错当稳定逻辑 source；本次没有伪装成已支持 fallback-only 动态演进。
+
+退出标准（A–F 为 M3.1 已完成的物理验收历史基线；M3.2/M3.2.1 未重跑）：
 
 - 当前负 Y 双屏上雪花位置、鼠标斥力和边界完全正确。
 - 每个非镜像逻辑显示目标的 Overlay 与其桌面矩形误差 0 px，无接缝双绘或空洞。

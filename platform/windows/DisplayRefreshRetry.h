@@ -31,6 +31,37 @@ enum class DisplayRefreshAction : std::uint8_t
     none,
 };
 
+enum class DisplayRefreshRequestOrigin : std::uint8_t
+{
+    observed,
+    transactionGenerated,
+};
+
+enum class DisplayRefreshCompletionRoute : std::uint8_t
+{
+    complete,
+    postFollowUp,
+    failTerminal,
+    failContract,
+};
+
+[[nodiscard]] constexpr DisplayRefreshCompletionRoute
+RouteDisplayRefreshCompletion(DisplayRefreshAction action) noexcept
+{
+    switch (action)
+    {
+    case DisplayRefreshAction::none:
+        return DisplayRefreshCompletionRoute::complete;
+    case DisplayRefreshAction::attemptNow:
+        return DisplayRefreshCompletionRoute::postFollowUp;
+    case DisplayRefreshAction::terminalExit:
+        return DisplayRefreshCompletionRoute::failTerminal;
+    case DisplayRefreshAction::scheduleRetry:
+        return DisplayRefreshCompletionRoute::failContract;
+    }
+    return DisplayRefreshCompletionRoute::failContract;
+}
+
 // HWND-free retry state machine. Milliseconds are supplied by the caller so
 // transition behavior is deterministic in tests.
 class DisplayRefreshRetry
@@ -48,8 +79,33 @@ class DisplayRefreshRetry
 
     [[nodiscard]] constexpr DisplayRefreshAction request(
         DisplayRefreshReason reason,
-        std::uint64_t        nowMilliseconds) noexcept
+        std::uint64_t        nowMilliseconds,
+        DisplayRefreshRequestOrigin origin =
+            DisplayRefreshRequestOrigin::observed) noexcept
     {
+        // CreateWindow/SetWindowPos can synchronously send WM_DPICHANGED for
+        // the exact candidate being installed. It is already covered by the
+        // in-flight snapshot and must not create a self-sustaining follow-up.
+        if (origin == DisplayRefreshRequestOrigin::transactionGenerated)
+            return DisplayRefreshAction::none;
+
+        // An observed request delivered from inside a native refresh call may
+        // describe a second topology epoch that the current snapshot predates.
+        // Record it before checking the old deadline: the outer attempt owns
+        // deadline handling and must not be destroyed re-entrantly from a
+        // synchronous window callback.
+        if (active_ && inFlight_)
+        {
+            if (followUpReasons_ == DisplayRefreshReason::none)
+                followUpStartedAtMs_ = nowMilliseconds;
+            else
+                followUpStartedAtMs_ =
+                    std::min(followUpStartedAtMs_, nowMilliseconds);
+            reasons_ = reasons_ | reason;
+            followUpReasons_ = followUpReasons_ | reason;
+            return DisplayRefreshAction::none;
+        }
+
         reasons_ = reasons_ | reason;
         if (!active_)
         {
@@ -149,7 +205,37 @@ class DisplayRefreshRetry
         return DisplayRefreshAction::attemptNow;
     }
 
-    constexpr void succeeded() noexcept { *this = {}; }
+    [[nodiscard]] constexpr DisplayRefreshAction succeeded(
+        std::uint64_t nowMilliseconds) noexcept
+    {
+        if (!active_ || !inFlight_)
+            return DisplayRefreshAction::none;
+        if (terminal(nowMilliseconds))
+            return DisplayRefreshAction::terminalExit;
+
+        const DisplayRefreshReason followUpReasons = followUpReasons_;
+        const std::uint64_t followUpStartedAt = followUpStartedAtMs_;
+        *this = {};
+        if (followUpReasons == DisplayRefreshReason::none)
+            return DisplayRefreshAction::none;
+
+        // Promotion resets attempt/backoff ownership, but its wall-clock
+        // deadline remains anchored to the earliest observed event. Finishing
+        // the old transaction can never extend the new event's two seconds.
+        active_        = true;
+        attempts_      = 0;
+        nextDelayMs_   = kInitialDelayMs;
+        startedAtMs_   = followUpStartedAt;
+        deadlineAtMs_  = followUpStartedAt + kDeadlineMs;
+        reasons_       = followUpReasons;
+        if (terminal(nowMilliseconds))
+            return DisplayRefreshAction::terminalExit;
+
+        // The first follow-up enumeration is immediate. kInitialDelayMs is
+        // only the retry delay if that attempt fails.
+        messageQueued_ = true;
+        return DisplayRefreshAction::attemptNow;
+    }
 
     [[nodiscard]] constexpr bool terminal(
         std::uint64_t nowMilliseconds) const noexcept
@@ -195,6 +281,19 @@ class DisplayRefreshRetry
     {
         return reasons_;
     }
+    [[nodiscard]] constexpr DisplayRefreshReason followUpReasons()
+        const noexcept
+    {
+        return followUpReasons_;
+    }
+    [[nodiscard]] constexpr bool followUpPending() const noexcept
+    {
+        return followUpReasons_ != DisplayRefreshReason::none;
+    }
+    [[nodiscard]] constexpr std::uint64_t followUpStartedAt() const noexcept
+    {
+        return followUpStartedAtMs_;
+    }
 
   private:
     bool                 active_ = false;
@@ -206,6 +305,8 @@ class DisplayRefreshRetry
     std::uint64_t        startedAtMs_ = 0;
     std::uint64_t        deadlineAtMs_ = 0;
     DisplayRefreshReason reasons_ = DisplayRefreshReason::none;
+    DisplayRefreshReason followUpReasons_ = DisplayRefreshReason::none;
+    std::uint64_t        followUpStartedAtMs_ = 0;
 };
 
 }  // namespace yuki::windows

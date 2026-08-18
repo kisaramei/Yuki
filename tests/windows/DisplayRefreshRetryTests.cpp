@@ -39,8 +39,11 @@ class TestContext
 };
 
 using yuki::windows::DisplayRefreshAction;
+using yuki::windows::DisplayRefreshCompletionRoute;
 using yuki::windows::DisplayRefreshReason;
+using yuki::windows::DisplayRefreshRequestOrigin;
 using yuki::windows::DisplayRefreshRetry;
+using yuki::windows::RouteDisplayRefreshCompletion;
 using yuki::windows::TaskbarSceneReadiness;
 using yuki::windows::TaskbarSceneState;
 
@@ -83,7 +86,8 @@ void TestTransientRecovery(TestContext &test)
     test.check(retry.beginAttempt(110) == DisplayRefreshAction::attemptNow &&
                    retry.attempts() == 2,
                "recovery attempt remains in the original sequence");
-    retry.succeeded();
+    test.check(retry.succeeded(115) == DisplayRefreshAction::none,
+               "successful retry without an in-flight event needs no follow-up");
     test.check(!retry.active() && retry.attempts() == 0 &&
                    retry.reasons() == DisplayRefreshReason::none &&
                    !retry.inFlight(),
@@ -104,13 +108,17 @@ void TestAttemptStateGuards(TestContext &test)
                    retry.inFlight() && !retry.messageQueued() &&
                    retry.attempts() == 1,
                "queued message becomes one in-flight attempt");
-    test.check(retry.request(DisplayRefreshReason::settingChange, 1010) ==
+    test.check(retry.request(
+                   DisplayRefreshReason::settingChange,
+                   1010,
+                   DisplayRefreshRequestOrigin::transactionGenerated) ==
                    DisplayRefreshAction::none &&
                    retry.beginAttempt(1010) == DisplayRefreshAction::none &&
                    retry.inFlight() && retry.attempts() == 1 &&
                    retry.deadlineAt() == 3000 &&
-                   static_cast<unsigned int>(retry.reasons()) == 5u,
-               "re-entrant request merges without queuing or beginning more work");
+                   static_cast<unsigned int>(retry.reasons()) == 1u &&
+                   !retry.followUpPending(),
+               "transaction-generated re-entrant request cannot queue more work");
     test.check(retry.transientFailure(1020) ==
                    DisplayRefreshAction::scheduleRetry &&
                    retry.timerArmed() && !retry.inFlight(),
@@ -119,7 +127,7 @@ void TestAttemptStateGuards(TestContext &test)
                    DisplayRefreshAction::none &&
                    retry.beginAttempt(1030) == DisplayRefreshAction::none &&
                    retry.timerArmed() && retry.attempts() == 1 &&
-                   static_cast<unsigned int>(retry.reasons()) == 7u,
+                   static_cast<unsigned int>(retry.reasons()) == 3u,
                "request and spurious begin while timer-armed only merge reasons");
     test.check(retry.transientFailure(1040) == DisplayRefreshAction::none &&
                    retry.timerArmed() && retry.attempts() == 1,
@@ -131,11 +139,397 @@ void TestAttemptStateGuards(TestContext &test)
     test.check(retry.beginAttempt(1120) == DisplayRefreshAction::attemptNow &&
                    retry.inFlight() && retry.attempts() == 2,
                "timer-queued message begins the second attempt");
-    retry.succeeded();
+    test.check(retry.succeeded(1130) == DisplayRefreshAction::none,
+               "success without an observed in-flight request has no follow-up");
     test.check(!retry.active() && !retry.messageQueued() &&
                    !retry.timerArmed() && !retry.inFlight() &&
                    retry.attempts() == 0,
                "success resets every ownership state");
+}
+
+void TestInFlightFollowUpPromotion(TestContext &test)
+{
+    DisplayRefreshRetry retry;
+    test.check(retry.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow,
+               "request A begins one in-flight transaction");
+    test.check(retry.request(DisplayRefreshReason::dpiChange, 1100) ==
+                       DisplayRefreshAction::none &&
+                   retry.followUpPending() &&
+                   retry.followUpReasons() == DisplayRefreshReason::dpiChange &&
+                   retry.followUpStartedAt() == 1100 &&
+                   retry.attempts() == 1 && !retry.messageQueued(),
+               "observed request B is retained without re-entering A");
+
+    test.check(retry.succeeded(1200) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.active() && retry.messageQueued() &&
+                   !retry.inFlight() && retry.attempts() == 0 &&
+                   retry.startedAt() == 1100 && retry.deadlineAt() == 3100 &&
+                   retry.reasons() == DisplayRefreshReason::dpiChange &&
+                   !retry.followUpPending(),
+               "A success promotes B with its arrival-anchored deadline");
+    test.check(retry.beginAttempt(1200) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.attempts() == 1,
+               "promoted B owns exactly one queued attempt");
+    test.check(retry.succeeded(1210) == DisplayRefreshAction::none &&
+                   !retry.active() && !retry.messageQueued() &&
+                   !retry.timerArmed() && !retry.inFlight() &&
+                   retry.attempts() == 0 &&
+                   retry.reasons() == DisplayRefreshReason::none &&
+                   !retry.followUpPending(),
+               "follow-up success returns every state field to zero");
+}
+
+void TestSucceededStateGuards(TestContext &test)
+{
+    DisplayRefreshRetry inactive;
+    test.check(inactive.succeeded(1000) == DisplayRefreshAction::none &&
+                   !inactive.active() && inactive.attempts() == 0 &&
+                   inactive.startedAt() == 0 && inactive.deadlineAt() == 0 &&
+                   inactive.reasons() == DisplayRefreshReason::none,
+               "inactive success is a no-op with every field unchanged");
+
+    DisplayRefreshRetry queued;
+    test.check(queued.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   queued.succeeded(1100) == DisplayRefreshAction::none &&
+                   queued.active() && queued.messageQueued() &&
+                   !queued.inFlight() && queued.attempts() == 0 &&
+                   queued.startedAt() == 1000 &&
+                   queued.deadlineAt() == 3000 &&
+                   queued.reasons() == DisplayRefreshReason::displayChange,
+               "queued but non-in-flight success cannot consume the sequence");
+}
+
+void TestMultipleInFlightRequestsMergeOnce(TestContext &test)
+{
+    DisplayRefreshRetry retry;
+    test.check(retry.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow,
+               "multi-request sequence begins A");
+    test.check(retry.request(DisplayRefreshReason::dpiChange, 1100) ==
+                       DisplayRefreshAction::none &&
+                   retry.request(DisplayRefreshReason::settingChange, 1150) ==
+                       DisplayRefreshAction::none &&
+                   static_cast<unsigned int>(retry.followUpReasons()) == 6u &&
+                   retry.followUpStartedAt() == 1100,
+               "B and C merge reasons without extending B's arrival time");
+    test.check(retry.request(DisplayRefreshReason::dpiChange, 1050) ==
+                       DisplayRefreshAction::none &&
+                   static_cast<unsigned int>(retry.followUpReasons()) == 6u &&
+                   retry.followUpStartedAt() == 1050,
+               "an out-of-order synthetic request moves the anchor earlier");
+    test.check(retry.succeeded(1200) == DisplayRefreshAction::attemptNow &&
+                   retry.messageQueued() && retry.attempts() == 0 &&
+                   static_cast<unsigned int>(retry.reasons()) == 6u &&
+                   retry.startedAt() == 1050 && retry.deadlineAt() == 3050,
+               "all merged requests produce exactly one follow-up message");
+    test.check(retry.request(DisplayRefreshReason::displayChange, 1250) ==
+                       DisplayRefreshAction::none &&
+                   retry.startedAt() == 1050 && retry.deadlineAt() == 3050 &&
+                   static_cast<unsigned int>(retry.reasons()) == 7u &&
+                   retry.beginAttempt(1250) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(1250) == DisplayRefreshAction::none &&
+                   retry.attempts() == 1 && !retry.followUpPending(),
+               "a queued request merges without extending or duplicating the follow-up");
+    test.check(retry.succeeded(1260) == DisplayRefreshAction::none &&
+                   !retry.active(),
+               "the merged follow-up does not recursively reproduce itself");
+}
+
+void TestFailurePreservesFollowUp(TestContext &test)
+{
+    DisplayRefreshRetry retry;
+    test.check(retry.request(DisplayRefreshReason::displayChange, 100) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(100) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.request(DisplayRefreshReason::settingChange, 150) ==
+                       DisplayRefreshAction::none,
+               "failure scenario records B during A");
+    test.check(retry.transientFailure(200) ==
+                       DisplayRefreshAction::scheduleRetry &&
+                   retry.attempts() == 1 && retry.startedAt() == 100 &&
+                   retry.deadlineAt() == 2100 && retry.followUpPending() &&
+                   retry.followUpReasons() ==
+                       DisplayRefreshReason::settingChange &&
+                   retry.followUpStartedAt() == 150 &&
+                   static_cast<unsigned int>(retry.reasons()) == 5u,
+               "A failure preserves its old budget and the new reason");
+    test.check(retry.retryDelay(200) == 100,
+               "B does not alter A's existing backoff");
+    retry.retryScheduled();
+    test.check(retry.timerArmed() && retry.followUpReasons() ==
+                                           DisplayRefreshReason::settingChange &&
+                   retry.startedAt() == 100 && retry.deadlineAt() == 2100 &&
+                   retry.followUpStartedAt() == 150 &&
+                   retry.timerFired(300) == DisplayRefreshAction::attemptNow &&
+                   retry.followUpReasons() ==
+                       DisplayRefreshReason::settingChange &&
+                   retry.startedAt() == 100 && retry.deadlineAt() == 2100 &&
+                   retry.beginAttempt(300) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.attempts() == 2 && retry.followUpPending() &&
+                   retry.followUpReasons() ==
+                       DisplayRefreshReason::settingChange &&
+                   retry.startedAt() == 100 && retry.deadlineAt() == 2100 &&
+                   retry.followUpStartedAt() == 150,
+               "A retry preserves B's reason and original arrival time");
+    test.check(retry.succeeded(320) == DisplayRefreshAction::attemptNow &&
+                   retry.attempts() == 0 && retry.startedAt() == 150 &&
+                   retry.deadlineAt() == 2150 &&
+                   retry.retryDelay(320) == 100 &&
+                   retry.reasons() == DisplayRefreshReason::settingChange,
+               "event B resets attempts but not its wall-clock deadline");
+    test.check(retry.beginAttempt(320) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.succeeded(330) == DisplayRefreshAction::none &&
+                   !retry.active(),
+               "the preserved follow-up completes and clears cleanly");
+}
+
+void TestGeneratedMessagesAndExecutionSeam(TestContext &test)
+{
+    DisplayRefreshRetry generated;
+    test.check(generated.request(
+                   DisplayRefreshReason::dpiChange,
+                   0,
+                   DisplayRefreshRequestOrigin::transactionGenerated) ==
+                       DisplayRefreshAction::none &&
+                   !generated.active(),
+               "transaction-generated DPI while idle cannot start a sequence");
+    test.check(generated.request(DisplayRefreshReason::displayChange, 10) ==
+                       DisplayRefreshAction::attemptNow &&
+                   generated.beginAttempt(10) ==
+                       DisplayRefreshAction::attemptNow,
+               "observed request starts the generated-message scenario");
+    for (std::uint64_t now = 11; now != 21; ++now)
+    {
+        test.check(generated.request(
+                       DisplayRefreshReason::dpiChange,
+                       now,
+                       DisplayRefreshRequestOrigin::transactionGenerated) ==
+                           DisplayRefreshAction::none,
+                   "repeated transaction-generated DPI remains coalesced away");
+    }
+    test.check(!generated.followUpPending() &&
+                   generated.followUpStartedAt() == 0 &&
+                   generated.reasons() == DisplayRefreshReason::displayChange &&
+                   generated.request(DisplayRefreshReason::settingChange, 21) ==
+                       DisplayRefreshAction::none &&
+                   generated.followUpPending() &&
+                   generated.followUpStartedAt() == 21,
+               "generated messages leave timing empty and a later observed event starts it");
+    test.check(generated.request(
+                   DisplayRefreshReason::dpiChange,
+                   1,
+                   DisplayRefreshRequestOrigin::transactionGenerated) ==
+                       DisplayRefreshAction::none &&
+                   generated.followUpReasons() ==
+                       DisplayRefreshReason::settingChange &&
+                   generated.followUpStartedAt() == 21,
+               "generated noise cannot alter an existing observed follow-up");
+    test.check(generated.succeeded(22) ==
+                       DisplayRefreshAction::attemptNow &&
+                   generated.startedAt() == 21 &&
+                   generated.deadlineAt() == 2021 &&
+                   generated.beginAttempt(22) ==
+                       DisplayRefreshAction::attemptNow &&
+                   generated.succeeded(23) == DisplayRefreshAction::none &&
+                   !generated.active(),
+               "observed event after generated noise completes without a loop");
+
+    DisplayRefreshRetry seam;
+    DisplayRefreshAction action =
+        seam.request(DisplayRefreshReason::displayChange, 1000);
+    int enumerations = 0;
+    while (action == DisplayRefreshAction::attemptNow)
+    {
+        test.check(seam.beginAttempt(1000 + enumerations * 10) ==
+                       DisplayRefreshAction::attemptNow,
+                   "synthetic seam begins its queued full enumeration");
+        ++enumerations;
+        if (enumerations == 1)
+        {
+            test.check(seam.request(DisplayRefreshReason::settingChange,
+                                    1001) == DisplayRefreshAction::none,
+                       "synthetic second topology event arrives in-flight");
+        }
+        action = seam.succeeded(1000 + enumerations * 10);
+    }
+    test.check(enumerations == 2 && !seam.active(),
+               "synthetic seam executes exactly two complete refresh callbacks");
+}
+
+void TestFollowUpDeadlineOwnership(TestContext &test)
+{
+    DisplayRefreshRetry retry;
+    test.check(retry.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.request(DisplayRefreshReason::dpiChange, 1000) ==
+                       DisplayRefreshAction::none,
+               "follow-up can arrive at the same time as A");
+    test.check(retry.succeeded(2999) == DisplayRefreshAction::attemptNow &&
+                   retry.startedAt() == 1000 && retry.deadlineAt() == 3000 &&
+                   retry.attempts() == 0 && retry.retryDelay(2999) == 1,
+               "late A success leaves only B's original one millisecond");
+    test.check(retry.beginAttempt(3000) ==
+                       DisplayRefreshAction::terminalExit,
+               "queued follow-up is terminal at its arrival-anchored deadline");
+
+    DisplayRefreshRetry promotionExpired;
+    test.check(promotionExpired.request(
+                   DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   promotionExpired.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   promotionExpired.request(
+                       DisplayRefreshReason::settingChange, 0) ==
+                       DisplayRefreshAction::none &&
+                   promotionExpired.succeeded(2000) ==
+                       DisplayRefreshAction::terminalExit &&
+                   promotionExpired.active() &&
+                   !promotionExpired.messageQueued() &&
+                   !promotionExpired.inFlight() &&
+                   promotionExpired.attempts() == 0 &&
+                   promotionExpired.startedAt() == 0 &&
+                   promotionExpired.deadlineAt() == 2000 &&
+                   promotionExpired.reasons() ==
+                       DisplayRefreshReason::settingChange,
+               "expired follow-up promotes to a preserved terminal state without posting");
+
+    DisplayRefreshRetry promotionOverdue;
+    test.check(promotionOverdue.request(
+                   DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   promotionOverdue.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   promotionOverdue.request(
+                       DisplayRefreshReason::dpiChange, 100) ==
+                       DisplayRefreshAction::none &&
+                   promotionOverdue.succeeded(2101) ==
+                       DisplayRefreshAction::terminalExit &&
+                   promotionOverdue.active() &&
+                   !promotionOverdue.messageQueued() &&
+                   promotionOverdue.startedAt() == 100 &&
+                   promotionOverdue.deadlineAt() == 2100 &&
+                   promotionOverdue.attempts() == 0 &&
+                   promotionOverdue.reasons() ==
+                       DisplayRefreshReason::dpiChange,
+               "promotion beyond the follow-up deadline is terminal without a post");
+
+    DisplayRefreshRetry aExpired;
+    test.check(aExpired.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   aExpired.beginAttempt(2999) ==
+                       DisplayRefreshAction::attemptNow &&
+                   aExpired.request(DisplayRefreshReason::settingChange, 1100) ==
+                       DisplayRefreshAction::none &&
+                   aExpired.succeeded(3000) ==
+                       DisplayRefreshAction::terminalExit &&
+                   aExpired.inFlight() && aExpired.attempts() == 1 &&
+                   aExpired.startedAt() == 1000 &&
+                   aExpired.deadlineAt() == 3000 &&
+                   aExpired.messageQueued() == false &&
+                   static_cast<unsigned int>(aExpired.reasons()) == 5u &&
+                   aExpired.followUpReasons() ==
+                       DisplayRefreshReason::settingChange &&
+                   aExpired.followUpStartedAt() == 1100,
+               "A's own deadline terminates without promoting B around it");
+}
+
+void TestChainedFollowUpGenerations(TestContext &test)
+{
+    DisplayRefreshRetry retry;
+    test.check(retry.request(DisplayRefreshReason::displayChange, 0) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.beginAttempt(0) == DisplayRefreshAction::attemptNow &&
+                   retry.request(DisplayRefreshReason::dpiChange, 100) ==
+                       DisplayRefreshAction::none &&
+                   retry.succeeded(200) == DisplayRefreshAction::attemptNow &&
+                   retry.startedAt() == 100 && retry.deadlineAt() == 2100,
+               "A promotes exactly one B generation");
+    test.check(retry.beginAttempt(200) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.request(DisplayRefreshReason::settingChange, 250) ==
+                       DisplayRefreshAction::none &&
+                   retry.followUpStartedAt() == 250 &&
+                   retry.succeeded(300) == DisplayRefreshAction::attemptNow &&
+                   retry.startedAt() == 250 && retry.deadlineAt() == 2250 &&
+                   retry.reasons() == DisplayRefreshReason::settingChange,
+               "real D during B becomes one next-generation follow-up");
+    test.check(retry.beginAttempt(300) ==
+                       DisplayRefreshAction::attemptNow &&
+                   retry.succeeded(310) == DisplayRefreshAction::none &&
+                   !retry.active() && !retry.messageQueued() &&
+                   !retry.timerArmed() && !retry.inFlight() &&
+                   !retry.followUpPending() && retry.attempts() == 0 &&
+                   retry.startedAt() == 0 && retry.deadlineAt() == 0 &&
+                   retry.reasons() == DisplayRefreshReason::none &&
+                   retry.followUpReasons() == DisplayRefreshReason::none &&
+                   retry.followUpStartedAt() == 0,
+               "D success clears the chain without an infinite loop");
+}
+
+void TestCompletionActionRouter(TestContext &test)
+{
+    struct Counts
+    {
+        int posts = 0;
+        int failures = 0;
+    };
+    const auto route = [](DisplayRefreshAction action) {
+        Counts counts;
+        switch (RouteDisplayRefreshCompletion(action))
+        {
+        case DisplayRefreshCompletionRoute::complete:
+            break;
+        case DisplayRefreshCompletionRoute::postFollowUp:
+            ++counts.posts;
+            break;
+        case DisplayRefreshCompletionRoute::failTerminal:
+        case DisplayRefreshCompletionRoute::failContract:
+            ++counts.failures;
+            break;
+        }
+        return counts;
+    };
+
+    const Counts complete = route(DisplayRefreshAction::none);
+    test.check(complete.posts == 0 && complete.failures == 0,
+               "none completes without a post or failure");
+    const Counts followUp = route(DisplayRefreshAction::attemptNow);
+    test.check(followUp.posts == 1 && followUp.failures == 0,
+               "attemptNow posts exactly one follow-up");
+    const Counts terminal = route(DisplayRefreshAction::terminalExit);
+    test.check(terminal.posts == 0 && terminal.failures == 1,
+               "terminalExit fails without posting");
+    const Counts contract = route(DisplayRefreshAction::scheduleRetry);
+    test.check(contract.posts == 0 && contract.failures == 1,
+               "scheduleRetry is treated as a success-path contract failure");
+
+    DisplayRefreshRetry expired;
+    test.check(expired.request(DisplayRefreshReason::displayChange, 1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   expired.beginAttempt(1000) ==
+                       DisplayRefreshAction::attemptNow &&
+                   expired.request(DisplayRefreshReason::dpiChange, 0) ==
+                       DisplayRefreshAction::none,
+               "router seam prepares a follow-up that expires at promotion");
+    const DisplayRefreshAction expiredAction = expired.succeeded(2000);
+    const Counts expiredRoute = route(expiredAction);
+    test.check(expiredAction == DisplayRefreshAction::terminalExit &&
+                   expiredRoute.posts == 0 && expiredRoute.failures == 1,
+               "an actual expired promotion routes to fail once and never post");
 }
 
 void TestPersistentFailureTerminates(TestContext &test)
@@ -360,6 +754,14 @@ int main()
     TestRequestMerging(test);
     TestTransientRecovery(test);
     TestAttemptStateGuards(test);
+    TestInFlightFollowUpPromotion(test);
+    TestSucceededStateGuards(test);
+    TestMultipleInFlightRequestsMergeOnce(test);
+    TestFailurePreservesFollowUp(test);
+    TestGeneratedMessagesAndExecutionSeam(test);
+    TestFollowUpDeadlineOwnership(test);
+    TestChainedFollowUpGenerations(test);
+    TestCompletionActionRouter(test);
     TestPersistentFailureTerminates(test);
     TestTaskbarSceneReadiness(test);
     return test.finish();

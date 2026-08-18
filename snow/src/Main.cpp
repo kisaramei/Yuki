@@ -197,13 +197,22 @@ void    ReconcileCurrentDesktop();
 void    DestroyAllOverlays();
 bool    OverlayTopologyIsExact();
 void    QueueDisplayRefresh(HWND controller,
-                            yuki::windows::DisplayRefreshReason reason,
-                            const wchar_t *source);
+                             yuki::windows::DisplayRefreshReason reason,
+                             const wchar_t *source,
+                             yuki::windows::DisplayRefreshRequestOrigin origin =
+                                 yuki::windows::DisplayRefreshRequestOrigin::observed);
 bool    ArmDisplayRefreshRetry(HWND controller);
 void    FailDisplayRefresh(HWND controller, const wchar_t *stage);
+void    FailDisplayRefreshAt(HWND           controller,
+                             const wchar_t *stage,
+                             std::uint64_t  observedAtMs);
 std::uint64_t LogTopologyRefreshOutcome(const wchar_t *status,
                                         bool           retryPending,
                                         bool           initial);
+std::uint64_t LogTopologyRefreshOutcomeAt(const wchar_t *status,
+                                          bool           retryPending,
+                                          bool           initial,
+                                          std::uint64_t  elapsedMs);
 void    LogTopologySettledIfReady(HRESULT renderResult);
 void    CleanupWindowResources(HWND window);
 
@@ -1402,17 +1411,14 @@ bool OverlayTopologyIsExact()
     return true;
 }
 
-std::uint64_t LogTopologyRefreshOutcome(const wchar_t *status,
-                                        bool           retryPending,
-                                        bool           initial)
+std::uint64_t LogTopologyRefreshOutcomeAt(const wchar_t *status,
+                                          bool           retryPending,
+                                          bool           initial,
+                                          std::uint64_t  elapsedMs)
 {
     const yuki::SimulationStats simulationStats = g_simulation.stats();
     const yuki::windows::D2DParticleRendererStats rendererStats =
         AggregateRendererStats();
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG elapsed = g_displayRefreshRetry.active()
-                                  ? now - g_displayRefreshRetry.startedAt()
-                                  : 0;
     const std::uint64_t sequence = ++g_topologyRefreshLogSequence;
     LogMessage(
         L"m3_topology_refresh session=%llu sequence=%llu initial=%u "
@@ -1427,7 +1433,7 @@ std::uint64_t LogTopologyRefreshOutcome(const wchar_t *status,
         static_cast<unsigned long long>(sequence),
         initial ? 1u : 0u,
         status,
-        static_cast<unsigned long long>(elapsed),
+        static_cast<unsigned long long>(elapsedMs),
         g_displayRegistry.records().size(),
         g_overlays.size(),
         g_lastDisplayRefreshDiff.added,
@@ -1449,6 +1455,19 @@ std::uint64_t LogTopologyRefreshOutcome(const wchar_t *status,
         retryPending ? 1u : 0u,
         TaskbarSceneStateName(g_taskbarSceneReadiness.state()));
     return sequence;
+}
+
+std::uint64_t LogTopologyRefreshOutcome(const wchar_t *status,
+                                        bool           retryPending,
+                                        bool           initial)
+{
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG elapsed =
+        g_displayRefreshRetry.active() &&
+                now >= g_displayRefreshRetry.startedAt()
+            ? now - g_displayRefreshRetry.startedAt()
+            : 0;
+    return LogTopologyRefreshOutcomeAt(status, retryPending, initial, elapsed);
 }
 
 void LogTopologySettledIfReady(HRESULT renderResult)
@@ -1509,18 +1528,32 @@ void LogTopologySettledIfReady(HRESULT renderResult)
 
 void FailDisplayRefresh(HWND controller, const wchar_t *stage)
 {
-    const ULONGLONG now = GetTickCount64();
+    FailDisplayRefreshAt(controller, stage, GetTickCount64());
+}
+
+void FailDisplayRefreshAt(HWND           controller,
+                          const wchar_t *stage,
+                          std::uint64_t  observedAtMs)
+{
+    const ULONGLONG elapsed =
+        observedAtMs >= g_displayRefreshRetry.startedAt()
+            ? observedAtMs - g_displayRefreshRetry.startedAt()
+            : 0;
     LogMessage(L"display_refresh_terminal stage=%ls attempts=%u elapsed_ms=%llu "
-               L"reasons=0x%08X overlays=%zu displays=%zu action=exit",
+               L"started_at_ms=%llu deadline_at_ms=%llu reasons=0x%08X "
+               L"overlays=%zu displays=%zu action=exit",
                stage,
                g_displayRefreshRetry.attempts(),
+               static_cast<unsigned long long>(elapsed),
                static_cast<unsigned long long>(
-                   now - g_displayRefreshRetry.startedAt()),
+                   g_displayRefreshRetry.startedAt()),
+               static_cast<unsigned long long>(
+                   g_displayRefreshRetry.deadlineAt()),
                static_cast<unsigned int>(g_displayRefreshRetry.reasons()),
                g_overlays.size(),
                g_displayRegistry.records().size());
     [[maybe_unused]] const std::uint64_t terminalSequence =
-        LogTopologyRefreshOutcome(L"terminal", false, false);
+        LogTopologyRefreshOutcomeAt(L"terminal", false, false, elapsed);
     KillTimer(controller, IDT_TIMER_DISPLAY_RETRY);
     g_displayRefreshRetryPending = true;
     g_failureSeen = true;
@@ -1536,18 +1569,49 @@ void FailDisplayRefresh(HWND controller, const wchar_t *stage)
     }
 }
 
+[[nodiscard]] yuki::windows::DisplayRefreshRequestOrigin
+ClassifyOverlayDpiRefreshRequest(HWND overlayWindow, WPARAM dpi) noexcept
+{
+    if (!g_displayRefreshRetry.inFlight())
+        return yuki::windows::DisplayRefreshRequestOrigin::observed;
+
+    const auto *overlay = reinterpret_cast<const OverlayWindow *>(
+        GetWindowLongPtrW(overlayWindow, GWLP_USERDATA));
+    if (!overlay)
+        return yuki::windows::DisplayRefreshRequestOrigin::observed;
+
+    const UINT dpiX = LOWORD(dpi);
+    const UINT dpiY = HIWORD(dpi);
+    for (const auto &record : g_displayRegistry.records())
+    {
+        if (record.id == overlay->displayId && dpiX == record.dpi &&
+            dpiY == record.dpi)
+        {
+            // The in-flight transaction already enumerated this exact DPI.
+            // CreateWindow/SetWindowPos can synchronously emit this message;
+            // classifying it explicitly prevents a self-refresh loop without
+            // suppressing a later message whose DPI differs from the snapshot.
+            return yuki::windows::
+                DisplayRefreshRequestOrigin::transactionGenerated;
+        }
+    }
+    return yuki::windows::DisplayRefreshRequestOrigin::observed;
+}
+
 void QueueDisplayRefresh(HWND                 controller,
-                         yuki::windows::DisplayRefreshReason reason,
-                         const wchar_t       *source)
+                          yuki::windows::DisplayRefreshReason reason,
+                          const wchar_t       *source,
+                          yuki::windows::DisplayRefreshRequestOrigin origin)
 {
     if (!controller || !IsWindow(controller))
         return;
     const ULONGLONG now = GetTickCount64();
     const bool wasActive = g_displayRefreshRetry.active();
     const yuki::windows::DisplayRefreshAction action =
-        g_displayRefreshRetry.request(reason, now);
-    g_displayRefreshRetryPending = true;
-    if (!wasActive)
+        g_displayRefreshRetry.request(reason, now, origin);
+    const bool isActive = g_displayRefreshRetry.active();
+    g_displayRefreshRetryPending = isActive;
+    if (!wasActive && isActive)
     {
         // Never derive pointer motion across two display-local coordinate
         // spaces. The retry interval deliberately supplies invalid samples;
@@ -1570,14 +1634,24 @@ void QueueDisplayRefresh(HWND                 controller,
             return;
         }
     }
-    LogMessage(L"display_refresh_request source=%ls merged=%u reasons=0x%08X "
-               L"attempts=%u deadline_ms=%llu",
+    const ULONGLONG remaining =
+        isActive && now < g_displayRefreshRetry.deadlineAt()
+            ? g_displayRefreshRetry.deadlineAt() - now
+            : 0;
+    LogMessage(L"display_refresh_request source=%ls origin=%ls merged=%u "
+               L"reasons=0x%08X followup_reasons=0x%08X attempts=%u "
+               L"deadline_ms=%llu",
                source,
+               origin == yuki::windows::
+                             DisplayRefreshRequestOrigin::transactionGenerated
+                   ? L"transaction_generated"
+                   : L"observed",
                wasActive ? 1u : 0u,
                static_cast<unsigned int>(g_displayRefreshRetry.reasons()),
+               static_cast<unsigned int>(
+                   g_displayRefreshRetry.followUpReasons()),
                g_displayRefreshRetry.attempts(),
-               static_cast<unsigned long long>(
-                   g_displayRefreshRetry.deadlineAt() - now));
+               static_cast<unsigned long long>(remaining));
 }
 
 bool ArmDisplayRefreshRetry(HWND controller)
@@ -2890,18 +2964,84 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         else
         {
             const UINT attempts = g_displayRefreshRetry.attempts();
-            const ULONGLONG elapsed =
-                GetTickCount64() - g_displayRefreshRetry.startedAt();
+            const ULONGLONG sequenceStartedAt =
+                g_displayRefreshRetry.startedAt();
             const auto reasons = g_displayRefreshRetry.reasons();
             KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
             ReconcileCurrentDesktop();
-            if (g_displayRefreshRetry.deadlineExpired(GetTickCount64()))
+
+            // Take one completion timestamp after all native/scene commit work.
+            // Both the old sequence deadline and any promoted follow-up are
+            // decided against this same instant, so crossing a deadline cannot
+            // produce two different success-path decisions.
+            const ULONGLONG commitCompletedAt = GetTickCount64();
+            const ULONGLONG elapsed =
+                commitCompletedAt >= sequenceStartedAt
+                    ? commitCompletedAt - sequenceStartedAt
+                    : 0;
+            const bool currentSequenceExpired =
+                g_displayRefreshRetry.deadlineExpired(commitCompletedAt);
+            const yuki::windows::DisplayRefreshAction successAction =
+                g_displayRefreshRetry.succeeded(commitCompletedAt);
+            const yuki::windows::DisplayRefreshCompletionRoute completionRoute =
+                yuki::windows::RouteDisplayRefreshCompletion(successAction);
+
+            if (currentSequenceExpired)
             {
-                FailDisplayRefresh(hWnd, L"commit_deadline");
+                if (completionRoute != yuki::windows::
+                                           DisplayRefreshCompletionRoute::
+                                               failTerminal)
+                {
+                    LogMessage(
+                        L"ERROR: display refresh completion contract violated "
+                        L"stage=commit_deadline action=%u",
+                        static_cast<unsigned int>(successAction));
+                }
+                g_displayRefreshRetryPending = true;
+                g_sceneTracker.reset();
+                g_trackedScene.pointer = {};
+                g_sceneEpochVerified = false;
+                FailDisplayRefreshAt(
+                    hWnd, L"commit_deadline", commitCompletedAt);
                 break;
             }
+
+            const bool followUpQueued =
+                completionRoute == yuki::windows::
+                                       DisplayRefreshCompletionRoute::
+                                           postFollowUp;
+            const bool completionFailed =
+                completionRoute == yuki::windows::
+                                       DisplayRefreshCompletionRoute::
+                                           failTerminal ||
+                completionRoute == yuki::windows::
+                                       DisplayRefreshCompletionRoute::
+                                           failContract;
+            g_displayRefreshRetryPending =
+                followUpQueued || completionFailed;
+            if (g_displayRefreshRetryPending)
+            {
+                g_sceneTracker.reset();
+                g_trackedScene.pointer = {};
+                g_sceneEpochVerified = false;
+            }
+
+            if (completionRoute == yuki::windows::
+                                       DisplayRefreshCompletionRoute::
+                                           failContract)
+            {
+                LogMessage(
+                    L"ERROR: display refresh completion contract violated "
+                    L"stage=success_action action=%u",
+                    static_cast<unsigned int>(successAction));
+                FailDisplayRefreshAt(
+                    hWnd, L"success_action_contract", commitCompletedAt);
+                break;
+            }
+
             const std::uint64_t committedSequence =
-                LogTopologyRefreshOutcome(L"committed", false, false);
+                LogTopologyRefreshOutcomeAt(
+                    L"committed", g_displayRefreshRetryPending, false, elapsed);
             g_lastCommittedTopologySequence = committedSequence;
             LogTaskbarCarrierState(
                 committedSequence,
@@ -2915,24 +3055,74 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             // A driver may deliver a duplicate notification after the real
             // topology transaction committed but before its first rendered
             // frame. A no-op refresh must not overwrite that pending proof.
-            if (topologyChanged || !g_pendingTopologySettled.active)
+            if (!completionFailed &&
+                (topologyChanged || !g_pendingTopologySettled.active))
             {
                 g_pendingTopologySettled = {
                     true,
                     false,
                     committedSequence,
-                    GetTickCount64(),
+                    commitCompletedAt,
                     g_taskbarSceneReadiness.state(),
                     g_verifiedTaskbarObservedCount};
             }
-            g_displayRefreshRetry.succeeded();
             LogMessage(L"display_refresh_committed attempts=%u elapsed_ms=%llu "
-                       L"reasons=0x%08X overlays=%zu displays=%zu",
+                       L"reasons=0x%08X overlays=%zu displays=%zu action=%u",
                        attempts,
                        static_cast<unsigned long long>(elapsed),
                        static_cast<unsigned int>(reasons),
                        g_overlays.size(),
-                       g_displayRegistry.records().size());
+                       g_displayRegistry.records().size(),
+                       static_cast<unsigned int>(successAction));
+
+            switch (completionRoute)
+            {
+            case yuki::windows::DisplayRefreshCompletionRoute::complete:
+                g_displayRefreshRetryPending = false;
+                break;
+            case yuki::windows::DisplayRefreshCompletionRoute::postFollowUp: {
+                // A real display event arrived after this transaction had
+                // taken its native snapshot. The promoted sequence gets fresh
+                // attempts/backoff, while its wall-clock deadline remains
+                // anchored to the earliest event arrival. Re-enter the normal
+                // message path once so it performs a complete enumeration.
+                const ULONGLONG followUpRemaining =
+                    commitCompletedAt < g_displayRefreshRetry.deadlineAt()
+                        ? g_displayRefreshRetry.deadlineAt() -
+                              commitCompletedAt
+                        : 0;
+                LogMessage(
+                    L"display_refresh_followup action=queue reasons=0x%08X "
+                    L"attempts=%u started_at_ms=%llu deadline_at_ms=%llu "
+                    L"remaining_ms=%llu",
+                    static_cast<unsigned int>(
+                        g_displayRefreshRetry.reasons()),
+                    g_displayRefreshRetry.attempts(),
+                    static_cast<unsigned long long>(
+                        g_displayRefreshRetry.startedAt()),
+                    static_cast<unsigned long long>(
+                        g_displayRefreshRetry.deadlineAt()),
+                    static_cast<unsigned long long>(
+                        followUpRemaining));
+                if (!PostMessageW(hWnd, WM_REFRESH_DISPLAYS, 0, 0))
+                {
+                    FailDisplayRefreshAt(
+                        hWnd, L"followup_post_message", commitCompletedAt);
+                    break;
+                }
+                break;
+            }
+            case yuki::windows::DisplayRefreshCompletionRoute::failTerminal:
+                // A committed topology cannot extend a later event's wall
+                // clock. If that follow-up has already expired, do not post;
+                // terminate with the promoted reason/timing state intact.
+                FailDisplayRefreshAt(
+                    hWnd, L"followup_deadline", commitCompletedAt);
+                break;
+            case yuki::windows::DisplayRefreshCompletionRoute::failContract:
+                // Handled before publishing the committed evidence above.
+                break;
+            }
         }
         break;
     }
@@ -3477,7 +3667,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd,
         if (g_controllerWindow)
             QueueDisplayRefresh(g_controllerWindow,
                                 yuki::windows::DisplayRefreshReason::dpiChange,
-                                L"WM_DPICHANGED");
+                                L"WM_DPICHANGED",
+                                ClassifyOverlayDpiRefreshRequest(hWnd, wParam));
         return 0;
     case WM_ERASEBKGND:
         return 1;
