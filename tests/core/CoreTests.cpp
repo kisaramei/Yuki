@@ -53,6 +53,23 @@ class TestContext
     return std::fabs(lhs - rhs) <= tolerance;
 }
 
+constexpr float kExpectedLandedRenderCenterInsetRatio = 0.20f;
+
+[[nodiscard]] float physicalBottomFromLandedRenderInstance(
+    const yuki::ParticleInstance &particle) noexcept
+{
+    return particle.center.y +
+           particle.radius *
+               (1.0f - kExpectedLandedRenderCenterInsetRatio);
+}
+
+[[nodiscard]] float landedVisualOverlap(
+    const yuki::ParticleInstance &particle,
+    float                         carrierTop) noexcept
+{
+    return particle.center.y + particle.radius - carrierTop;
+}
+
 [[nodiscard]] yuki::TrackedScene makeScene(float width = 800.0f,
                                            float height = 600.0f)
 {
@@ -1065,6 +1082,359 @@ void testCollisionLifecycleAndRespawn(TestContext &test)
                "respawn preserves all particle invariants");
 }
 
+void testCarrierTangentGeometry(TestContext &test)
+{
+    constexpr float carrierTop = 25.0f;
+    auto scene = makeScene(300.0f, 200.0f);
+    scene.carriers.push_back({{20},
+                              {1},
+                              {0.0f, carrierTop, 300.0f, 100.0f},
+                              true});
+
+    yuki::SnowConfig config;
+    config.flakeCount = 1;
+    config.fallSpeedScale = 3.0f;
+
+    constexpr std::size_t seedCount = 2;
+    constexpr std::uint32_t seeds[seedCount] = {701U, 1701U};
+    float landedRadii[2] = {};
+    bool allLanded = true;
+    bool allLandingTangents = true;
+    bool allMeltTangents = true;
+    bool allReplayFramesEqual = true;
+    bool allMelted = true;
+    bool noSupportDetaches = true;
+    bool falseSupportDetaches = true;
+    bool thinFrontPreservesBackSupport = true;
+    bool loweredSupportDetaches = true;
+
+    for (std::size_t seedIndex = 0; seedIndex < seedCount;
+         ++seedIndex)
+    {
+        yuki::SnowSimulation simulation;
+        yuki::SnowSimulation replay;
+        simulation.reset(seeds[seedIndex], scene, config);
+        replay.reset(seeds[seedIndex], scene, config);
+
+        yuki::RenderFrame landedFrame;
+        bool landed = false;
+        for (int step = 0; step < 600; ++step)
+        {
+            simulation.step(scene);
+            replay.step(scene);
+            const yuki::RenderFrame frame = simulation.buildRenderFrame({1});
+            allReplayFramesEqual = allReplayFramesEqual &&
+                                   framesEqual(frame,
+                                               replay.buildRenderFrame({1}));
+            if (simulation.stats().landedCount == 1)
+            {
+                landedFrame = frame;
+                landed = true;
+                break;
+            }
+        }
+
+        allLanded = allLanded && landed;
+        if (!landed || landedFrame.particles.size() != 1)
+        {
+            allLandingTangents = false;
+            allMeltTangents = false;
+            allMelted = false;
+            noSupportDetaches = false;
+            falseSupportDetaches = false;
+            continue;
+        }
+
+        const auto &landedParticle = landedFrame.particles[0];
+        landedRadii[seedIndex] = landedParticle.radius;
+        allLandingTangents = allLandingTangents &&
+            near(physicalBottomFromLandedRenderInstance(landedParticle),
+                 carrierTop) &&
+            near(landedVisualOverlap(landedParticle, carrierTop),
+                 landedParticle.radius *
+                     kExpectedLandedRenderCenterInsetRatio);
+
+        yuki::SnowSimulation withoutSupport = simulation;
+        auto unsupportedScene = scene;
+        unsupportedScene.carriers.clear();
+        withoutSupport.step(unsupportedScene);
+        const yuki::RenderFrame unsupportedFrame =
+            withoutSupport.buildRenderFrame({1});
+        noSupportDetaches = noSupportDetaches &&
+            withoutSupport.stats().landedCount == 0 &&
+            unsupportedFrame.particles.size() == 1 &&
+            near(unsupportedFrame.particles[0].center.y,
+                 carrierTop - landedParticle.radius + 2.0f);
+
+        yuki::SnowSimulation withFalseSupport = simulation;
+        auto falseSupportScene = scene;
+        falseSupportScene.carriers[0].canCarrySnow = false;
+        withFalseSupport.step(falseSupportScene);
+        const yuki::RenderFrame falseSupportFrame =
+            withFalseSupport.buildRenderFrame({1});
+        falseSupportDetaches = falseSupportDetaches &&
+            withFalseSupport.stats().landedCount == 0 &&
+            falseSupportFrame.particles.size() == 1 &&
+            near(falseSupportFrame.particles[0].center.y,
+                 carrierTop - landedParticle.radius + 2.0f);
+
+        yuki::SnowSimulation withThinFront = simulation;
+        auto thinFrontScene = scene;
+        thinFrontScene.carriers.insert(
+            thinFrontScene.carriers.begin(),
+            {{22},
+             {1},
+             {0.0f,
+              carrierTop - 5.0f,
+              300.0f,
+              carrierTop - 1.0f},
+             false});
+        withThinFront.step(thinFrontScene);
+        const yuki::RenderFrame thinFrontFrame =
+            withThinFront.buildRenderFrame({1});
+        thinFrontPreservesBackSupport = thinFrontPreservesBackSupport &&
+            withThinFront.stats().landedCount == 1 &&
+            thinFrontFrame.particles.size() == 1 &&
+            near(physicalBottomFromLandedRenderInstance(
+                     thinFrontFrame.particles[0]),
+                 carrierTop);
+
+        yuki::SnowSimulation withLoweredSupport = simulation;
+        auto loweredSupportScene = scene;
+        loweredSupportScene.carriers[0].bounds.top += 5.0f;
+        withLoweredSupport.step(loweredSupportScene);
+        loweredSupportDetaches = loweredSupportDetaches &&
+                                 withLoweredSupport.stats().landedCount == 0;
+
+        const float landingRadius = landedParticle.radius;
+        float finalRadius = landingRadius;
+        for (int meltStep = 0; meltStep < 8; ++meltStep)
+        {
+            simulation.step(scene);
+            replay.step(scene);
+            const yuki::RenderFrame frame = simulation.buildRenderFrame({1});
+            const yuki::RenderFrame replayFrame = replay.buildRenderFrame({1});
+            allReplayFramesEqual = allReplayFramesEqual &&
+                                   framesEqual(frame, replayFrame);
+            if (simulation.stats().landedCount != 1 ||
+                frame.particles.size() != 1)
+            {
+                allMeltTangents = false;
+                allMelted = false;
+                break;
+            }
+            const auto &particle = frame.particles[0];
+            allMeltTangents = allMeltTangents &&
+                              near(physicalBottomFromLandedRenderInstance(
+                                       particle),
+                                   carrierTop) &&
+                              near(landedVisualOverlap(particle, carrierTop),
+                                   particle.radius *
+                                       kExpectedLandedRenderCenterInsetRatio);
+            finalRadius = particle.radius;
+        }
+        allMelted = allMelted && finalRadius < landingRadius;
+    }
+
+    test.check(allLanded,
+               "fixed seeds produce landed particles for tangent checks");
+    test.check(!near(landedRadii[0], landedRadii[1]),
+               "different deterministic radii share the carrier tangent contract");
+    test.check(allLandingTangents,
+               "landed RenderFrames add only the radius-proportional visual inset");
+    test.check(allMeltTangents && allMelted,
+               "melting updates the visual inset from each current radius");
+    test.check(allReplayFramesEqual,
+               "carrier landing and melting replay identical RenderFrames");
+    test.check(noSupportDetaches,
+               "support loss detaches without retaining the landed render inset");
+    test.check(falseSupportDetaches,
+               "false support detaches without retaining the landed render inset");
+    test.check(thinFrontPreservesBackSupport,
+               "a thin front carrier ending above contact cannot steal back support");
+    test.check(loweredSupportDetaches,
+               "moving a support top down detaches its old tangent immediately");
+
+    const auto shallowOverlapDoesNotLand = []() {
+        auto airborneScene = makeScene(300.0f, 200.0f);
+        yuki::SnowConfig airborneConfig;
+        airborneConfig.flakeCount = 1;
+        airborneConfig.fallSpeedScale = 3.0f;
+        yuki::SnowSimulation simulation;
+        simulation.reset(3701U, airborneScene, airborneConfig);
+
+        for (int step = 0; step < 600; ++step)
+        {
+            const yuki::RenderFrame before =
+                simulation.buildRenderFrame({1});
+            if (before.particles.size() == 1)
+            {
+                const auto &particle = before.particles[0];
+                const float previousBottom =
+                    particle.center.y + particle.radius;
+                if (previousBottom > 10.0f && previousBottom < 100.0f)
+                {
+                    const float shallowTop = previousBottom - 0.5f;
+                    auto overlapScene = airborneScene;
+                    overlapScene.carriers.push_back(
+                        {{23},
+                         {1},
+                         {-400.0f,
+                          shallowTop,
+                          700.0f,
+                          shallowTop + 20.0f},
+                         true});
+                    simulation.step(overlapScene);
+                    return simulation.stats().landedCount == 0;
+                }
+            }
+            simulation.step(airborneScene);
+        }
+        return false;
+    };
+    test.check(shallowOverlapDoesNotLand(),
+               "a dynamically added shallow-overlap carrier does not absorb a particle");
+
+    const auto crossingSweepLands = [](float fallSpeedScale,
+                                       std::uint32_t seed) {
+        auto airborneScene = makeScene(300.0f, 200.0f);
+        yuki::SnowConfig airborneConfig;
+        airborneConfig.flakeCount = 1;
+        airborneConfig.fallSpeedScale = fallSpeedScale;
+        yuki::SnowSimulation simulation;
+        simulation.reset(seed, airborneScene, airborneConfig);
+
+        for (int step = 0; step < 600; ++step)
+        {
+            const yuki::RenderFrame before =
+                simulation.buildRenderFrame({1});
+            if (before.particles.size() != 1)
+                return false;
+
+            const auto &beforeParticle = before.particles[0];
+            const float previousBottom =
+                beforeParticle.center.y + beforeParticle.radius;
+            if (previousBottom > 10.0f && previousBottom < 100.0f)
+            {
+                yuki::SnowSimulation probe = simulation;
+                probe.step(airborneScene);
+                const yuki::RenderFrame proposed =
+                    probe.buildRenderFrame({1});
+                if (proposed.particles.size() != 1)
+                    return false;
+                const float proposedBottom =
+                    proposed.particles[0].center.y +
+                    proposed.particles[0].radius;
+                if (!(previousBottom < proposedBottom))
+                    return false;
+
+                const float carrierTopAtCrossing =
+                    (previousBottom + proposedBottom) * 0.5f;
+                auto sweepScene = airborneScene;
+                sweepScene.carriers.push_back(
+                    {{24},
+                     {1},
+                     {-400.0f,
+                      carrierTopAtCrossing,
+                      700.0f,
+                      carrierTopAtCrossing + 20.0f},
+                     true});
+                simulation.step(sweepScene);
+                const yuki::RenderFrame landed =
+                    simulation.buildRenderFrame({1});
+                return simulation.stats().landedCount == 1 &&
+                       landed.particles.size() == 1 &&
+                       near(physicalBottomFromLandedRenderInstance(
+                                landed.particles[0]),
+                            carrierTopAtCrossing);
+            }
+            simulation.step(airborneScene);
+        }
+        return false;
+    };
+    test.check(crossingSweepLands(1.0f, 4701U),
+               "a normal-speed bottom crossing lands at its swept TOI");
+    test.check(crossingSweepLands(3.0f, 5701U),
+               "a high-speed bottom crossing lands at its swept TOI");
+
+    auto unitScaleScene = scene;
+    unitScaleScene.displays = {makeDisplay(1, 300.0f, 200.0f, 1.0f)};
+    auto scaledScene = scene;
+    scaledScene.displays = {makeDisplay(1, 300.0f, 200.0f, 1.5f)};
+    yuki::SnowSimulation unitScaleSimulation;
+    yuki::SnowSimulation scaledSimulation;
+    unitScaleSimulation.reset(6701U, unitScaleScene, config);
+    scaledSimulation.reset(6701U, scaledScene, config);
+    bool scaleIsPurelyProportional = false;
+    for (int step = 0; step < 600; ++step)
+    {
+        unitScaleSimulation.step(unitScaleScene);
+        scaledSimulation.step(scaledScene);
+        if (unitScaleSimulation.stats().landedCount != 1 ||
+            scaledSimulation.stats().landedCount != 1)
+        {
+            continue;
+        }
+
+        const yuki::RenderFrame unitFrame =
+            unitScaleSimulation.buildRenderFrame({1});
+        const yuki::RenderFrame scaledFrame =
+            scaledSimulation.buildRenderFrame({1});
+        if (unitFrame.particles.size() == 1 &&
+            scaledFrame.particles.size() == 1)
+        {
+            const float unitOverlap =
+                landedVisualOverlap(unitFrame.particles[0], carrierTop);
+            const float scaledOverlap =
+                landedVisualOverlap(scaledFrame.particles[0], carrierTop);
+            const float unitPixelOverlap =
+                unitOverlap * unitFrame.devicePixelsPerLogicalUnit.y;
+            const float scaledPixelOverlap =
+                scaledOverlap * scaledFrame.devicePixelsPerLogicalUnit.y;
+            scaleIsPurelyProportional =
+                particlePayloadsEqual(unitFrame, scaledFrame) &&
+                near(unitOverlap,
+                     unitFrame.particles[0].radius *
+                         kExpectedLandedRenderCenterInsetRatio) &&
+                near(scaledOverlap, unitOverlap) &&
+                near(scaledPixelOverlap, unitPixelOverlap * 1.5f);
+        }
+        break;
+    }
+    test.check(scaleIsPurelyProportional,
+               "the landed visual inset scales only through frame pixel metadata");
+
+    constexpr float nearZeroTop = 0.25f;
+    auto nearZeroScene = makeScene(300.0f, 200.0f);
+    nearZeroScene.carriers.push_back({{21},
+                                      {1},
+                                      {0.0f, nearZeroTop, 300.0f, 100.0f},
+                                      true});
+    yuki::SnowSimulation nearZero;
+    nearZero.reset(2701U, nearZeroScene, config);
+    bool nearZeroLandedFinite = false;
+    for (int step = 0; step < 600; ++step)
+    {
+        nearZero.step(nearZeroScene);
+        if (nearZero.stats().landedCount != 1)
+            continue;
+
+        const yuki::RenderFrame frame = nearZero.buildRenderFrame({1});
+        if (frame.particles.size() == 1)
+        {
+            const auto &particle = frame.particles[0];
+            nearZeroLandedFinite = std::isfinite(particle.center.y) &&
+                std::isfinite(particle.radius) &&
+                near(physicalBottomFromLandedRenderInstance(particle),
+                     nearZeroTop) &&
+                nearZero.stats().invalidParticleCount == 0;
+        }
+        break;
+    }
+    test.check(nearZeroLandedFinite,
+               "a carrier top near zero keeps tangent particle state finite");
+}
+
 void testReplay(TestContext &test)
 {
     auto scene = makeScene();
@@ -1134,6 +1504,7 @@ int main()
     testTopologyTransitionReplay(test);
     testForces(test);
     testCollisionLifecycleAndRespawn(test);
+    testCarrierTangentGeometry(test);
     testReplay(test);
     return test.finish();
 }

@@ -76,7 +76,8 @@
       "targets": [
         "yuki_core_tests",
         "yuki_windows",
-        "yuki_windows_tests"
+        "yuki_windows_tests",
+        "yuki_windows_display_retry_tests"
       ],
       "jobs": 0
     }

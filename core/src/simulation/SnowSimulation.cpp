@@ -19,6 +19,7 @@ constexpr float kSupportTolerance = 10.0f;
 constexpr float kUnsupportedNudge = 2.0f;
 constexpr float kStateTolerance = 0.0001f;
 constexpr float kTransitionInset = 0.01f;
+constexpr float kLandedRenderCenterInsetRatio = 0.20f;
 constexpr std::size_t kTopologyRebalanceStepCount = 30;
 
 [[nodiscard]] bool isUsableDisplay(const DisplaySnapshot &display) noexcept
@@ -678,19 +679,31 @@ const CarrierSurface *SnowSimulation::supportingCarrier(
     const Particle &particle,
     const TrackedScene &scene) const noexcept
 {
+    const float contactY = particle.position.y + particle.radius;
     for (const auto &carrier : scene.carriers)
     {
         if (!(carrier.displayId == particle.displayId) ||
             !isFinite(carrier.bounds) || carrier.bounds.empty())
             continue;
 
-        if (carrier.bounds.contains(particle.position))
+        // Carriers are ordered front-to-back. The circular particle's support
+        // point is its bottom tangent, while horizontal ownership remains
+        // half-open so adjacent surfaces cannot both retain it.
+        if (particle.position.x < carrier.bounds.left ||
+            particle.position.x >= carrier.bounds.right)
         {
-            if (std::fabs(particle.position.y - carrier.bounds.top) <
-                kSupportTolerance)
-                return carrier.canCarrySnow ? &carrier : nullptr;
-            return nullptr;
+            continue;
         }
+        if (contactY < carrier.bounds.top - kStateTolerance ||
+            contactY >= carrier.bounds.bottom)
+        {
+            continue;
+        }
+        if (std::fabs(contactY - carrier.bounds.top) < kSupportTolerance)
+        {
+            return carrier.canCarrySnow ? &carrier : nullptr;
+        }
+        return nullptr;
     }
     return nullptr;
 }
@@ -759,11 +772,14 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
             const float top = carrier.bounds.top;
             if (top < 0.0f || top >= display.logicalSize.height)
                 continue;
-            if (particle.previousPosition.y > top || proposedPosition.y < top)
+            const float previousBottom =
+                particle.previousPosition.y + particle.radius;
+            const float proposedBottom = proposedPosition.y + particle.radius;
+            if (previousBottom > top || proposedBottom < top)
                 continue;
 
             const float hitFraction =
-                (top - particle.previousPosition.y) / verticalTravel;
+                (top - previousBottom) / verticalTravel;
             if (hitFraction < 0.0f || hitFraction > 1.0f ||
                 hitFraction >= earliestHit)
                 continue;
@@ -801,7 +817,9 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
     if (std::isfinite(earliestHit) &&
         (!crossing.crossed || earliestHit <= crossing.fraction))
     {
-        particle.position = hitPosition;
+        particle.position = {hitPosition.x,
+                             hitPosition.y - particle.radius};
+        particle.previousPosition = particle.position;
         particle.landed = true;
         particle.life = 1.0f;
         return;
@@ -911,7 +929,8 @@ void SnowSimulation::step(const TrackedScene &scene)
 
         if (particle.landed)
         {
-            if (supportingCarrier(particle, scene) == nullptr)
+            const CarrierSurface *support = supportingCarrier(particle, scene);
+            if (support == nullptr)
             {
                 particle.landed = false;
                 particle.position.y += kUnsupportedNudge;
@@ -926,6 +945,7 @@ void SnowSimulation::step(const TrackedScene &scene)
                 continue;
             }
             particle.radius = particle.maximumRadius * particle.life;
+            particle.position.y = support->bounds.top - particle.radius;
             particle.previousPosition = particle.position;
             continue;
         }
@@ -957,7 +977,13 @@ RenderFrame SnowSimulation::buildRenderFrame(DisplayId displayId) const
             continue;
         }
 
-        frame.particles.push_back({particle.position,
+        Vec2 renderCenter = particle.position;
+        if (particle.landed)
+        {
+            renderCenter.y +=
+                particle.radius * kLandedRenderCenterInsetRatio;
+        }
+        frame.particles.push_back({renderCenter,
                                    particle.radius,
                                    0.8f * (particle.landed ? particle.life
                                                            : 1.0f),

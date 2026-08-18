@@ -12,6 +12,13 @@ struct Obstacle
     bool canAccumulate;  // true=正常积雪, false=我是墙但不积雪(如最大化窗口)
 };
 
+struct TaskbarObstacleGeometry
+{
+    RECT outerRect;
+    RECT carrierRect;
+    bool hasCarrier;
+};
+
 struct SearchContext
 {
     std::vector<Obstacle> *pResult;
@@ -23,23 +30,19 @@ class WindowUtils
 {
   public:
     static std::vector<Obstacle> GetObstacles(
-        const std::vector<HWND> &overlayWindows)
+        const std::vector<HWND>                    &overlayWindows,
+        const std::vector<TaskbarObstacleGeometry> &taskbars)
     {
         std::vector<Obstacle> obstacles;
         std::vector<RECT>     blockers;
 
-        // 1. 获取任务栏
-        HWND hTaskBar = FindWindow(L"Shell_TrayWnd", NULL);
-        if (hTaskBar && IsWindowVisible(hTaskBar))
+        // Shell outer rectangles remain blockers, while only their validated
+        // visible window-region rectangles are snow carriers.
+        for (const TaskbarObstacleGeometry &taskbar : taskbars)
         {
-            RECT rc = {};
-            if (GetWindowRect(hTaskBar, &rc) && rc.right > rc.left &&
-                rc.bottom > rc.top)
-            {
-                // 任务栏既是障碍物(可积雪)，也是遮挡物
-                obstacles.push_back({rc, true});
-                blockers.push_back(rc);
-            }
+            blockers.push_back(taskbar.outerRect);
+            if (taskbar.hasCarrier)
+                obstacles.push_back({taskbar.carrierRect, true});
         }
 
         // 2. 遍历窗口
@@ -90,6 +93,13 @@ class WindowUtils
             return TRUE;
         if (wcscmp(className, L"WorkerW") == 0)
             return TRUE;
+        if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+            wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
+        {
+            // Taskbars were captured atomically with their Win32 regions.
+            // Never re-introduce their raw outer rectangles as carriers.
+            return TRUE;
+        }
 
         RECT    rcFrame = {};
         HRESULT hr = DwmGetWindowAttribute(

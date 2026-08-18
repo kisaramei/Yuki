@@ -167,5 +167,25 @@ if(BUILD_TESTING)
       yuki_windows_display_tests
       PROPERTIES LABELS "windows;display"
     )
+
+    add_executable(
+      yuki_windows_display_retry_tests
+      tests/windows/DisplayRefreshRetryTests.cpp
+    )
+    target_compile_features(yuki_windows_display_retry_tests PRIVATE cxx_std_20)
+    target_include_directories(
+      yuki_windows_display_retry_tests
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    )
+    yuki_enable_strict_warnings(yuki_windows_display_retry_tests)
+    add_test(
+      NAME yuki_windows_display_retry_tests
+      COMMAND yuki_windows_display_retry_tests
+    )
+    set_tests_properties(
+      yuki_windows_display_retry_tests
+      PROPERTIES LABELS "windows;display"
+    )
   endif()
 endif()

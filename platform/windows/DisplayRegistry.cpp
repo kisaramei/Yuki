@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
+#include <limits>
+#include <tuple>
 #include <utility>
 
 namespace yuki::windows
@@ -15,6 +17,146 @@ namespace
 [[nodiscard]] bool IsNonEmptyRect(const RECT &rect) noexcept
 {
     return rect.left < rect.right && rect.top < rect.bottom;
+}
+
+struct TaskbarEdgeMatch
+{
+    bool intersects = false;
+    bool top = false;
+    bool bottom = false;
+    bool left = false;
+    bool right = false;
+
+    [[nodiscard]] bool docked() const noexcept
+    {
+        return top || bottom || left || right;
+    }
+};
+
+[[nodiscard]] TaskbarDockEdge DockEdgeFromMatch(
+    const TaskbarEdgeMatch &match) noexcept
+{
+    const int count = static_cast<int>(match.top) +
+                      static_cast<int>(match.bottom) +
+                      static_cast<int>(match.left) +
+                      static_cast<int>(match.right);
+    if (count != 1)
+        return TaskbarDockEdge::none;
+    if (match.top)
+        return TaskbarDockEdge::top;
+    if (match.bottom)
+        return TaskbarDockEdge::bottom;
+    if (match.left)
+        return TaskbarDockEdge::left;
+    return TaskbarDockEdge::right;
+}
+
+[[nodiscard]] TaskbarEdgeMatch ClassifyTaskbarFragment(
+    const RECT &taskbar,
+    const RECT &monitor) noexcept
+{
+    const RECT fragment{
+        std::max(taskbar.left, monitor.left),
+        std::max(taskbar.top, monitor.top),
+        std::min(taskbar.right, monitor.right),
+        std::min(taskbar.bottom, monitor.bottom)};
+    if (!IsNonEmptyRect(fragment))
+        return {};
+
+    TaskbarEdgeMatch match;
+    match.intersects = true;
+    const bool horizontal =
+        fragment.left == monitor.left && fragment.right == monitor.right &&
+        fragment.bottom - fragment.top < monitor.bottom - monitor.top;
+    if (horizontal)
+    {
+        match.top = fragment.top == monitor.top;
+        match.bottom = fragment.bottom == monitor.bottom;
+    }
+    const bool vertical =
+        fragment.top == monitor.top && fragment.bottom == monitor.bottom &&
+        fragment.right - fragment.left < monitor.right - monitor.left;
+    if (vertical)
+    {
+        match.left = fragment.left == monitor.left;
+        match.right = fragment.right == monitor.right;
+    }
+    return match;
+}
+
+[[nodiscard]] bool WorkAreaReservesEdge(
+    const NativeDisplayRecord &display,
+    TaskbarDockEdge            edge) noexcept
+{
+    switch (edge)
+    {
+    case TaskbarDockEdge::top:
+        return display.workRect.top > display.monitorRect.top;
+    case TaskbarDockEdge::bottom:
+        return display.workRect.bottom < display.monitorRect.bottom;
+    case TaskbarDockEdge::left:
+        return display.workRect.left > display.monitorRect.left;
+    case TaskbarDockEdge::right:
+        return display.workRect.right < display.monitorRect.right;
+    case TaskbarDockEdge::none:
+        return true;
+    }
+    return true;
+}
+
+[[nodiscard]] bool OuterSupportsEdge(const RECT &outer,
+                                     const RECT &monitor,
+                                     TaskbarDockEdge edge) noexcept
+{
+    switch (edge)
+    {
+    case TaskbarDockEdge::top:
+        return outer.left == monitor.left && outer.right == monitor.right &&
+               outer.top <= monitor.top && outer.bottom >= monitor.top;
+    case TaskbarDockEdge::bottom:
+        return outer.left == monitor.left && outer.right == monitor.right &&
+               outer.top <= monitor.bottom && outer.bottom >= monitor.bottom;
+    case TaskbarDockEdge::left:
+        return outer.top == monitor.top && outer.bottom == monitor.bottom &&
+               outer.left <= monitor.left && outer.right >= monitor.left;
+    case TaskbarDockEdge::right:
+        return outer.top == monitor.top && outer.bottom == monitor.bottom &&
+               outer.left <= monitor.right && outer.right >= monitor.right;
+    case TaskbarDockEdge::none:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] TaskbarDockEdge ClassifyWhollyOffscreenTaskbar(
+    const RECT &outer,
+    const RECT &region,
+    const RECT &monitor) noexcept
+{
+    const bool horizontalSpan =
+        region.left == monitor.left && region.right == monitor.right;
+    if (horizontalSpan)
+    {
+        if (region.bottom <= monitor.top &&
+            OuterSupportsEdge(outer, monitor, TaskbarDockEdge::top))
+            return TaskbarDockEdge::top;
+        if (region.top >= monitor.bottom &&
+            OuterSupportsEdge(outer, monitor, TaskbarDockEdge::bottom))
+            return TaskbarDockEdge::bottom;
+    }
+
+    const bool verticalSpan =
+        region.top == monitor.top && region.bottom == monitor.bottom;
+    if (verticalSpan)
+    {
+        if (region.right <= monitor.left &&
+            OuterSupportsEdge(outer, monitor, TaskbarDockEdge::left))
+            return TaskbarDockEdge::left;
+        if (region.left >= monitor.right &&
+            OuterSupportsEdge(outer, monitor, TaskbarDockEdge::right))
+            return TaskbarDockEdge::right;
+    }
+    return TaskbarDockEdge::none;
 }
 
 [[nodiscard]] bool RectsEqual(const RECT &lhs, const RECT &rhs) noexcept
@@ -43,14 +185,114 @@ namespace
 
 [[nodiscard]] std::wstring MakeRectFallbackKey(const RECT &rect)
 {
-    return L"desktop:" + std::to_wstring(rect.left) + L"," +
+    return L"DESKTOP:" + std::to_wstring(rect.left) + L"," +
            std::to_wstring(rect.top) + L"," + std::to_wstring(rect.right) +
            L"," + std::to_wstring(rect.bottom);
 }
 
-[[nodiscard]] std::wstring MakeDisplayConfigSourceKey(
-    const wchar_t *gdiDeviceName)
+[[nodiscard]] std::wstring MakeFallbackKey(
+    const NativeDisplayRecord &display)
 {
+    if (!display.deviceName.empty())
+        return L"GDI:" + NormalizeStableKey(display.deviceName);
+    return MakeRectFallbackKey(display.monitorRect);
+}
+
+void PreferRepresentative(NativeDisplayRecord &current,
+                          NativeDisplayRecord  candidate);
+
+// A fallback observation has no DisplayConfig source identity. Collapse clone
+// records by their identical logical desktop rectangle first, then require the
+// remaining GDI/rectangle aliases to be one-to-one with logical targets.
+[[nodiscard]] bool NormalizeFallbackObservation(
+    std::vector<NativeDisplayRecord> &records)
+{
+    std::vector<NativeDisplayRecord> logicalTargets;
+    logicalTargets.reserve(records.size());
+    for (NativeDisplayRecord record : records)
+    {
+        record.deviceName = NormalizeStableKey(std::move(record.deviceName));
+        record.stableKey.clear();
+        const auto duplicate = std::find_if(
+            logicalTargets.begin(),
+            logicalTargets.end(),
+            [&record](const NativeDisplayRecord &candidate) {
+                return RectsEqual(candidate.monitorRect, record.monitorRect);
+            });
+        if (duplicate == logicalTargets.end())
+            logicalTargets.push_back(std::move(record));
+        else
+            PreferRepresentative(*duplicate, std::move(record));
+    }
+
+    std::vector<std::wstring> aliases;
+    aliases.reserve(logicalTargets.size());
+    for (const NativeDisplayRecord &target : logicalTargets)
+    {
+        const std::wstring alias = MakeFallbackKey(target);
+        if (std::find(aliases.begin(), aliases.end(), alias) != aliases.end())
+            return false;
+        aliases.push_back(alias);
+    }
+
+    records = std::move(logicalTargets);
+    return true;
+}
+
+[[nodiscard]] bool FallbackTopologyEquivalent(
+    std::span<const NativeDisplayRecord> observed,
+    std::span<const NativeDisplayRecord> lastKnownGood)
+{
+    if (observed.size() != lastKnownGood.size())
+        return false;
+
+    std::vector<bool> matched(lastKnownGood.size(), false);
+    for (const NativeDisplayRecord &entry : observed)
+    {
+        const std::wstring fallbackKey = MakeFallbackKey(entry);
+        const std::wstring normalizedDevice =
+            NormalizeStableKey(entry.deviceName);
+        bool found = false;
+        for (std::size_t index = 0; index < lastKnownGood.size(); ++index)
+        {
+            if (matched[index])
+                continue;
+            const NativeDisplayRecord &previous = lastKnownGood[index];
+            if (MakeFallbackKey(previous) == fallbackKey &&
+                NormalizeStableKey(previous.deviceName) == normalizedDevice &&
+                RectsEqual(entry.monitorRect, previous.monitorRect) &&
+                RectsEqual(entry.workRect, previous.workRect) &&
+                entry.dpi == previous.dpi && entry.scale == previous.scale &&
+                entry.logicalSize == previous.logicalSize &&
+                entry.primary == previous.primary)
+            {
+                matched[index] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring MakeDisplayConfigSourceKey(
+    const DISPLAYCONFIG_PATH_SOURCE_INFO &source)
+{
+    return L"SOURCE:" +
+           std::to_wstring(
+               static_cast<std::uint32_t>(source.adapterId.HighPart)) +
+           L":" + std::to_wstring(source.adapterId.LowPart) + L":" +
+           std::to_wstring(source.id);
+}
+
+// QueryDisplayConfig is intentionally called once per native enumeration.
+// Its complete result is merged only after EnumDisplayMonitors has finished.
+[[nodiscard]] DisplayConfigSourceSnapshot
+QueryDisplayConfigSourceSnapshot()
+{
+    DisplayConfigSourceSnapshot snapshot;
     UINT32 pathCount = 0;
     UINT32 modeCount = 0;
     constexpr UINT32 queryFlags = QDC_ONLY_ACTIVE_PATHS |
@@ -59,7 +301,10 @@ namespace
                                                &pathCount,
                                                &modeCount);
     if (result != ERROR_SUCCESS)
-        return {};
+    {
+        snapshot.error = static_cast<DWORD>(result);
+        return snapshot;
+    }
 
     for (int attempt = 0; attempt < 3; ++attempt)
     {
@@ -75,18 +320,24 @@ namespace
                                     nullptr);
         if (result == ERROR_INSUFFICIENT_BUFFER)
         {
-            if (GetDisplayConfigBufferSizes(queryFlags,
-                                            &pathCount,
-                                            &modeCount) != ERROR_SUCCESS)
+            const LONG resizeResult = GetDisplayConfigBufferSizes(
+                queryFlags, &pathCount, &modeCount);
+            if (resizeResult != ERROR_SUCCESS)
             {
-                return {};
+                snapshot.error = static_cast<DWORD>(resizeResult);
+                return snapshot;
             }
             continue;
         }
         if (result != ERROR_SUCCESS)
-            return {};
+        {
+            snapshot.error = static_cast<DWORD>(result);
+            return snapshot;
+        }
 
         paths.resize(returnedPathCount);
+        modes.resize(returnedModeCount);
+        snapshot.records.reserve(paths.size());
         for (const DISPLAYCONFIG_PATH_INFO &path : paths)
         {
             DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
@@ -94,36 +345,83 @@ namespace
             sourceName.header.size = sizeof(sourceName);
             sourceName.header.adapterId = path.sourceInfo.adapterId;
             sourceName.header.id = path.sourceInfo.id;
-            if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS ||
-                _wcsicmp(sourceName.viewGdiDeviceName, gdiDeviceName) != 0)
+            const LONG deviceInfoResult =
+                DisplayConfigGetDeviceInfo(&sourceName.header);
+            if (deviceInfoResult != ERROR_SUCCESS ||
+                sourceName.viewGdiDeviceName[0] == L'\0')
             {
-                continue;
+                // A successful QueryDisplayConfig call is still incomplete
+                // when any returned path cannot be identified. Never splice
+                // the remaining paths into an apparently valid topology.
+                snapshot.records.clear();
+                snapshot.error = deviceInfoResult != ERROR_SUCCESS
+                                     ? static_cast<DWORD>(deviceInfoResult)
+                                     : ERROR_INVALID_DATA;
+                return snapshot;
             }
 
             // The display-config source is the logical desktop target. Clone
             // paths share this source even when several physical panels are
             // attached to it, so it is a better session key than HMONITOR or
             // a target's physical device path.
-            return L"source:" +
-                   std::to_wstring(static_cast<std::uint32_t>(
-                       path.sourceInfo.adapterId.HighPart)) +
-                   L":" +
-                   std::to_wstring(path.sourceInfo.adapterId.LowPart) + L":" +
-                   std::to_wstring(path.sourceInfo.id);
-        }
-        return {};
-    }
-    return {};
-}
+            DisplayConfigSourceRecord identity;
+            identity.deviceName =
+                NormalizeStableKey(sourceName.viewGdiDeviceName);
+            identity.sourceKey = MakeDisplayConfigSourceKey(path.sourceInfo);
 
-[[nodiscard]] std::wstring EffectiveStableKey(
-    const NativeDisplayRecord &display)
-{
-    if (!display.stableKey.empty())
-        return NormalizeStableKey(display.stableKey);
-    if (!display.deviceName.empty())
-        return NormalizeStableKey(display.deviceName);
-    return MakeRectFallbackKey(display.monitorRect);
+            const bool virtualModeAware =
+                (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0;
+            const UINT32 modeIndex = virtualModeAware
+                                         ? path.sourceInfo.sourceModeInfoIdx
+                                         : path.sourceInfo.modeInfoIdx;
+            const bool invalidModeIndex =
+                virtualModeAware
+                    ? modeIndex == DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID
+                    : modeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            if (!invalidModeIndex && modeIndex < modes.size())
+            {
+                const DISPLAYCONFIG_MODE_INFO &mode = modes[modeIndex];
+                const bool sameAdapter =
+                    mode.adapterId.HighPart == path.sourceInfo.adapterId.HighPart &&
+                    mode.adapterId.LowPart == path.sourceInfo.adapterId.LowPart;
+                if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                    sameAdapter && mode.id == path.sourceInfo.id &&
+                    mode.sourceMode.width != 0 &&
+                    mode.sourceMode.height != 0)
+                {
+                    const DisplayConfigDesktopExtent desktopSize =
+                        DisplayConfigDesktopSize(
+                        mode.sourceMode.width,
+                        mode.sourceMode.height,
+                        path.targetInfo.rotation);
+                    const std::int64_t right =
+                        static_cast<std::int64_t>(mode.sourceMode.position.x) +
+                        desktopSize.width;
+                    const std::int64_t bottom =
+                        static_cast<std::int64_t>(mode.sourceMode.position.y) +
+                        desktopSize.height;
+                    if (right <= std::numeric_limits<LONG>::max() &&
+                        bottom <= std::numeric_limits<LONG>::max())
+                    {
+                        identity.desktopRect = {
+                            mode.sourceMode.position.x,
+                            mode.sourceMode.position.y,
+                            static_cast<LONG>(right),
+                            static_cast<LONG>(bottom)};
+                        identity.hasDesktopRect = true;
+                    }
+                }
+            }
+            // Keep every path here. The pure merge step detects duplicates and
+            // contradictions atomically instead of silently choosing one.
+            snapshot.records.push_back(std::move(identity));
+        }
+        snapshot.querySucceeded = true;
+        snapshot.error          = ERROR_SUCCESS;
+        return snapshot;
+    }
+    snapshot.error = ERROR_INSUFFICIENT_BUFFER;
+    return snapshot;
 }
 
 [[nodiscard]] DWORD ErrorFromHResult(HRESULT result) noexcept
@@ -236,9 +534,6 @@ BOOL CALLBACK MonitorEnumerationCallback(HMONITOR monitor,
             scale};
     record.primary    = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
     record.deviceName = info.szDevice;
-    record.stableKey  = MakeDisplayConfigSourceKey(info.szDevice);
-    if (record.stableKey.empty())
-        record.stableKey = record.deviceName;
     context.records.push_back(std::move(record));
     return TRUE;
 }
@@ -314,12 +609,683 @@ void AppendVerticalTransitions(std::vector<DisplayTransition> &result,
 
 }  // namespace
 
+DisplayConfigDesktopExtent DisplayConfigDesktopSize(
+    UINT32 sourceWidth,
+    UINT32 sourceHeight,
+    DISPLAYCONFIG_ROTATION targetRotation) noexcept
+{
+    // The active CCD path reports source-surface dimensions in the target's
+    // unrotated axes on the hardware exercised by M3. Convert quarter-turn
+    // targets to the desktop-axis extent before comparing with rcMonitor.
+    const bool quarterTurn =
+        targetRotation == DISPLAYCONFIG_ROTATION_ROTATE90 ||
+        targetRotation == DISPLAYCONFIG_ROTATION_ROTATE270;
+    return {quarterTurn ? sourceHeight : sourceWidth,
+            quarterTurn ? sourceWidth : sourceHeight};
+}
+
+DisplayRollbackState ClassifyDisplayRollbackState(
+    bool mutationsRestored,
+    bool hadLastKnownGood,
+    bool lastKnownGoodTopologyExact,
+    bool registryEmpty,
+    bool overlaysEmpty) noexcept
+{
+    if (!mutationsRestored)
+        return DisplayRollbackState::failed;
+    if (hadLastKnownGood)
+    {
+        return lastKnownGoodTopologyExact
+                   ? DisplayRollbackState::lastKnownGood
+                   : DisplayRollbackState::failed;
+    }
+    return registryEmpty && overlaysEmpty ? DisplayRollbackState::empty
+                                          : DisplayRollbackState::failed;
+}
+
+DisplayEnumerationResult MergeDisplayConfigSourceSnapshot(
+    DisplayEnumerationResult    monitorObservation,
+    DisplayConfigSourceSnapshot sourceSnapshot)
+{
+    if (!monitorObservation.succeeded)
+        return monitorObservation;
+
+    const auto rejectObservation = [&monitorObservation](DWORD error) {
+        monitorObservation.succeeded = false;
+        monitorObservation.error     = error;
+        monitorObservation.records.clear();
+        return monitorObservation;
+    };
+
+    // The native monitor half of the transaction must be complete before any
+    // clone records are collapsed by desktop rectangle. Otherwise a valid
+    // representative could silently hide an invalid sibling and turn a mixed
+    // observation into an apparently trustworthy logical target.
+    if (monitorObservation.records.empty() ||
+        !std::all_of(monitorObservation.records.begin(),
+                     monitorObservation.records.end(),
+                     IsValidDisplayRecord))
+    {
+        return rejectObservation(ERROR_INVALID_DATA);
+    }
+
+    if (!sourceSnapshot.querySucceeded)
+    {
+        // QueryDisplayConfig can be unavailable transiently or on unusual
+        // drivers. In that case all records consistently use their GDI alias.
+        for (NativeDisplayRecord &display : monitorObservation.records)
+            display.stableKey.clear();
+        return monitorObservation;
+    }
+
+    struct SourceGroup
+    {
+        std::wstring       deviceName;
+        std::wstring       sourceKey;
+        std::vector<RECT>  desktopCandidates;
+        std::size_t        logicalTarget =
+            std::numeric_limits<std::size_t>::max();
+    };
+
+    // One CCD source may have several active target paths in clone mode. Keep
+    // every distinct desktop-extent candidate in that source group: target
+    // rotations may differ even though the paths name the same GDI source and
+    // exact source key.
+    std::vector<SourceGroup> sourceGroups;
+    sourceGroups.reserve(sourceSnapshot.records.size());
+    for (DisplayConfigSourceRecord source : sourceSnapshot.records)
+    {
+        source.deviceName = NormalizeStableKey(std::move(source.deviceName));
+        source.sourceKey  = NormalizeStableKey(std::move(source.sourceKey));
+        if (source.deviceName.empty() || source.sourceKey.empty())
+            return rejectObservation(ERROR_INVALID_DATA);
+        if (!source.hasDesktopRect ||
+            !IsNonEmptyRect(source.desktopRect))
+        {
+            return rejectObservation(ERROR_RETRY);
+        }
+
+        const auto sameSourceKey = std::find_if(
+            sourceGroups.begin(),
+            sourceGroups.end(),
+            [&source](const SourceGroup &entry) {
+                return entry.sourceKey == source.sourceKey &&
+                       entry.deviceName != source.deviceName;
+            });
+        if (sameSourceKey != sourceGroups.end())
+            return rejectObservation(ERROR_INVALID_DATA);
+
+        const auto existing = std::find_if(
+            sourceGroups.begin(),
+            sourceGroups.end(),
+            [&source](const SourceGroup &entry) {
+                return entry.deviceName == source.deviceName;
+            });
+        if (existing == sourceGroups.end())
+        {
+            SourceGroup group;
+            group.deviceName = std::move(source.deviceName);
+            group.sourceKey  = std::move(source.sourceKey);
+            group.desktopCandidates.push_back(source.desktopRect);
+            sourceGroups.push_back(std::move(group));
+        }
+        else if (existing->sourceKey != source.sourceKey)
+        {
+            return rejectObservation(ERROR_INVALID_DATA);
+        }
+        else
+        {
+            const bool duplicateCandidate = std::any_of(
+                existing->desktopCandidates.begin(),
+                existing->desktopCandidates.end(),
+                [&source](const RECT &candidate) {
+                    return RectsEqual(candidate, source.desktopRect);
+                });
+            if (!duplicateCandidate)
+                existing->desktopCandidates.push_back(source.desktopRect);
+        }
+    }
+
+    struct LogicalMonitor
+    {
+        NativeDisplayRecord      representative;
+        std::vector<std::wstring> deviceAliases;
+    };
+
+    // EnumDisplayMonitors may expose more than one physical/GDI alias for a
+    // cloned desktop surface. Collapse those aliases by the half-open desktop
+    // rectangle before comparing with CCD, using the same deterministic
+    // representative rule as reconciliation. A single GDI alias describing
+    // two different logical rectangles is contradictory, not a clone.
+    std::vector<LogicalMonitor> logicalMonitors;
+    logicalMonitors.reserve(monitorObservation.records.size());
+    for (NativeDisplayRecord display : monitorObservation.records)
+    {
+        display.deviceName = NormalizeStableKey(std::move(display.deviceName));
+        if (display.deviceName.empty())
+            return rejectObservation(ERROR_INVALID_DATA);
+
+        const auto reusedAlias = std::find_if(
+            logicalMonitors.begin(),
+            logicalMonitors.end(),
+            [&display](const LogicalMonitor &entry) {
+                return !RectsEqual(entry.representative.monitorRect,
+                                   display.monitorRect) &&
+                       std::find(entry.deviceAliases.begin(),
+                                 entry.deviceAliases.end(),
+                                 display.deviceName) !=
+                           entry.deviceAliases.end();
+            });
+        if (reusedAlias != logicalMonitors.end())
+            return rejectObservation(ERROR_INVALID_DATA);
+
+        const auto logical = std::find_if(
+            logicalMonitors.begin(),
+            logicalMonitors.end(),
+            [&display](const LogicalMonitor &entry) {
+                return RectsEqual(entry.representative.monitorRect,
+                                  display.monitorRect);
+            });
+        if (logical == logicalMonitors.end())
+        {
+            LogicalMonitor target;
+            target.representative = std::move(display);
+            target.deviceAliases.push_back(target.representative.deviceName);
+            logicalMonitors.push_back(std::move(target));
+            continue;
+        }
+
+        if (std::find(logical->deviceAliases.begin(),
+                      logical->deviceAliases.end(),
+                      display.deviceName) == logical->deviceAliases.end())
+        {
+            logical->deviceAliases.push_back(display.deviceName);
+        }
+        PreferRepresentative(logical->representative, std::move(display));
+    }
+
+    if (logicalMonitors.empty() || sourceGroups.empty())
+        return rejectObservation(ERROR_RETRY);
+
+    // Every complete CCD source group must map to exactly one logical desktop
+    // rectangle. Different source/device groups may map to the same rectangle
+    // in clone mode, but no group may straddle two logical targets or describe
+    // only geometry absent from the GDI observation.
+    for (SourceGroup &source : sourceGroups)
+    {
+        std::vector<std::size_t> matches;
+        for (const RECT &candidate : source.desktopCandidates)
+        {
+            for (std::size_t index = 0; index < logicalMonitors.size(); ++index)
+            {
+                if (!RectsEqual(candidate,
+                                logicalMonitors[index]
+                                    .representative.monitorRect) ||
+                    std::find(matches.begin(), matches.end(), index) !=
+                        matches.end())
+                {
+                    continue;
+                }
+                matches.push_back(index);
+            }
+        }
+        if (matches.size() != 1)
+            return rejectObservation(ERROR_RETRY);
+        source.logicalTarget = matches.front();
+    }
+
+    std::vector<NativeDisplayRecord> normalized;
+    normalized.reserve(logicalMonitors.size());
+    for (std::size_t index = 0; index < logicalMonitors.size(); ++index)
+    {
+        LogicalMonitor &logical = logicalMonitors[index];
+        const auto sourceForAlias = [&sourceGroups, index](
+                                        const std::wstring &deviceName) {
+            return std::find_if(
+                sourceGroups.begin(),
+                sourceGroups.end(),
+                [&deviceName, index](const SourceGroup &source) {
+                    return source.logicalTarget == index &&
+                           source.deviceName == deviceName;
+                });
+        };
+
+        // Each GDI alias in the logical target must be represented in the same
+        // CCD snapshot. This preserves the atomic cross-topology guard while
+        // still allowing additional physical CCD sources to clone that target.
+        for (const std::wstring &alias : logical.deviceAliases)
+        {
+            if (sourceForAlias(alias) == sourceGroups.end())
+                return rejectObservation(ERROR_RETRY);
+        }
+
+        const auto representativeSource =
+            sourceForAlias(logical.representative.deviceName);
+        if (representativeSource == sourceGroups.end())
+            return rejectObservation(ERROR_RETRY);
+        logical.representative.stableKey = representativeSource->sourceKey;
+        normalized.push_back(std::move(logical.representative));
+    }
+
+    monitorObservation.records = std::move(normalized);
+    monitorObservation.error = ERROR_SUCCESS;
+    return monitorObservation;
+}
+
 bool IsValidDisplayRecord(const NativeDisplayRecord &display) noexcept
 {
     return IsNonEmptyRect(display.monitorRect) && display.dpi != 0 &&
            std::isfinite(display.scale) && display.scale > 0.0f &&
            isFinite(display.logicalSize) && display.logicalSize.width > 0.0f &&
            display.logicalSize.height > 0.0f;
+}
+
+bool TaskbarRectsAreConsistentWithDisplays(
+    std::span<const RECT>                taskbarRects,
+    std::span<const NativeDisplayRecord> displays) noexcept
+{
+    return std::all_of(
+        taskbarRects.begin(),
+        taskbarRects.end(),
+        [displays](const RECT &taskbar) {
+            if (!IsNonEmptyRect(taskbar))
+                return false;
+
+            for (const NativeDisplayRecord &display : displays)
+            {
+                if (!IsValidDisplayRecord(display))
+                    continue;
+
+                const TaskbarEdgeMatch match =
+                    ClassifyTaskbarFragment(taskbar, display.monitorRect);
+                if (!match.intersects)
+                    continue;
+                if (!match.docked())
+                    return false;
+            }
+            // Shell can briefly retain an off-desktop HWND. It has no
+            // positive-area fragment and therefore cannot contaminate any
+            // display-local scene; ignore it rather than inventing a 1:1
+            // HWND-to-monitor requirement.
+            return true;
+        });
+}
+
+TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
+    RECT                                 outerRect,
+    RECT                                 localRegionRect,
+    TaskbarRegionKind                    regionKind,
+    std::span<const NativeDisplayRecord> displays) noexcept
+{
+    TaskbarCarrierGeometryResult result;
+    switch (regionKind)
+    {
+    case TaskbarRegionKind::error:
+        result.status = TaskbarCarrierStatus::regionError;
+        return result;
+    case TaskbarRegionKind::nullRegion:
+        result.status = TaskbarCarrierStatus::nullRegion;
+        return result;
+    case TaskbarRegionKind::complexRegion:
+        result.status = TaskbarCarrierStatus::complexRegion;
+        return result;
+    case TaskbarRegionKind::simpleRegion:
+        break;
+    }
+
+    if (!IsNonEmptyRect(outerRect))
+    {
+        result.status = TaskbarCarrierStatus::invalidOuter;
+        return result;
+    }
+    if (!IsNonEmptyRect(localRegionRect))
+    {
+        result.status = TaskbarCarrierStatus::emptyRegion;
+        return result;
+    }
+
+    const std::int64_t outerWidth =
+        static_cast<std::int64_t>(outerRect.right) - outerRect.left;
+    const std::int64_t outerHeight =
+        static_cast<std::int64_t>(outerRect.bottom) - outerRect.top;
+    if (localRegionRect.left < 0 || localRegionRect.top < 0 ||
+        static_cast<std::int64_t>(localRegionRect.right) > outerWidth ||
+        static_cast<std::int64_t>(localRegionRect.bottom) > outerHeight)
+    {
+        result.status = TaskbarCarrierStatus::regionOutOfBounds;
+        return result;
+    }
+
+    const RECT rawEffectiveRect{
+        outerRect.left + localRegionRect.left,
+        outerRect.top + localRegionRect.top,
+        outerRect.left + localRegionRect.right,
+        outerRect.top + localRegionRect.bottom};
+
+    const NativeDisplayRecord *owner = nullptr;
+    TaskbarDockEdge             ownerEdge = TaskbarDockEdge::none;
+    RECT                        visibleCarrier{};
+    bool                        ownerHasCarrier = false;
+    bool                        ownerEdgeReserved = false;
+    bool                        invalidIntersection = false;
+    std::size_t                 candidateCount = 0;
+    std::size_t                 positiveIntersectionCount = 0;
+    for (const NativeDisplayRecord &display : displays)
+    {
+        if (!IsValidDisplayRecord(display))
+            continue;
+        const RECT intersection{
+            std::max(rawEffectiveRect.left, display.monitorRect.left),
+            std::max(rawEffectiveRect.top, display.monitorRect.top),
+            std::min(rawEffectiveRect.right, display.monitorRect.right),
+            std::min(rawEffectiveRect.bottom, display.monitorRect.bottom)};
+        const bool hasIntersection = IsNonEmptyRect(intersection);
+        TaskbarDockEdge edge = TaskbarDockEdge::none;
+        if (hasIntersection)
+        {
+            ++positiveIntersectionCount;
+            if (positiveIntersectionCount > 1)
+            {
+                result.status = TaskbarCarrierStatus::multipleMonitors;
+                return result;
+            }
+            edge = DockEdgeFromMatch(
+                ClassifyTaskbarFragment(intersection, display.monitorRect));
+            if (edge == TaskbarDockEdge::none ||
+                !OuterSupportsEdge(outerRect, display.monitorRect, edge))
+            {
+                invalidIntersection = true;
+                continue;
+            }
+        }
+        else
+        {
+            edge = ClassifyWhollyOffscreenTaskbar(
+                outerRect, rawEffectiveRect, display.monitorRect);
+            if (edge == TaskbarDockEdge::none)
+                continue;
+        }
+
+        ++candidateCount;
+        if (candidateCount > 1)
+        {
+            result.status = TaskbarCarrierStatus::multipleMonitors;
+            return result;
+        }
+        owner = &display;
+        ownerEdge = edge;
+        ownerHasCarrier = hasIntersection;
+        visibleCarrier = hasIntersection ? intersection : RECT{};
+        ownerEdgeReserved =
+            !hasIntersection && WorkAreaReservesEdge(display, edge);
+    }
+    if (invalidIntersection)
+    {
+        result.status = TaskbarCarrierStatus::notFullSpanEdge;
+        return result;
+    }
+    if (!owner)
+    {
+        result.status = TaskbarCarrierStatus::noMonitor;
+        return result;
+    }
+    if (ownerEdgeReserved)
+    {
+        result.status = TaskbarCarrierStatus::offscreenEdgeReserved;
+        return result;
+    }
+
+    result.status = TaskbarCarrierStatus::success;
+    result.effectiveRect = visibleCarrier;
+    result.displayId = owner->id;
+    result.edge = ownerEdge;
+    result.hasCarrier = ownerHasCarrier;
+    return result;
+}
+
+TaskbarObservationValidationResult ValidateTaskbarGeometryObservation(
+    std::span<const TaskbarGeometryRecord> records,
+    std::span<const NativeDisplayRecord>   displays) noexcept
+{
+    const NativeDisplayRecord *primaryDisplay = nullptr;
+    for (const NativeDisplayRecord &display : displays)
+    {
+        if (!display.primary || !IsValidDisplayRecord(display))
+            continue;
+        if (primaryDisplay)
+            return {TaskbarCarrierStatus::invalidObservation, 0};
+        primaryDisplay = &display;
+    }
+
+    bool sawPrimary = false;
+    for (std::size_t index = 0; index < records.size(); ++index)
+    {
+        const TaskbarGeometryRecord &record = records[index];
+        const auto owner = std::find_if(
+            displays.begin(),
+            displays.end(),
+            [&record](const NativeDisplayRecord &display) {
+                return display.id == record.displayId &&
+                       IsValidDisplayRecord(display);
+            });
+        if (owner == displays.end() || record.edge == TaskbarDockEdge::none ||
+            (record.hasCarrier != IsNonEmptyRect(record.effectiveCarrierRect)))
+        {
+            return {TaskbarCarrierStatus::invalidObservation, index};
+        }
+        if (record.primary)
+        {
+            if (!primaryDisplay || record.displayId != primaryDisplay->id)
+                return {TaskbarCarrierStatus::invalidPrimaryOwner, index};
+            if (sawPrimary)
+                return {TaskbarCarrierStatus::duplicatePrimary, index};
+            sawPrimary = true;
+        }
+
+        for (std::size_t previousIndex = 0; previousIndex < index;
+             ++previousIndex)
+        {
+            const TaskbarGeometryRecord &previous = records[previousIndex];
+            if (record.displayId == previous.displayId)
+            {
+                return {TaskbarCarrierStatus::duplicateDisplayRecord, index};
+            }
+            if (record.hasCarrier && previous.hasCarrier &&
+                RectsEqual(record.effectiveCarrierRect,
+                           previous.effectiveCarrierRect))
+            {
+                return {TaskbarCarrierStatus::duplicateEffectiveCarrier, index};
+            }
+        }
+    }
+    return {TaskbarCarrierStatus::success, 0};
+}
+
+bool TaskbarGeometrySetsEqual(
+    std::span<const TaskbarGeometryRecord> first,
+    std::span<const TaskbarGeometryRecord> second)
+{
+    if (first.size() != second.size())
+        return false;
+    std::vector<TaskbarGeometryRecord> left(first.begin(), first.end());
+    std::vector<TaskbarGeometryRecord> right(second.begin(), second.end());
+    const auto key = [](const TaskbarGeometryRecord &entry) {
+        return std::tuple{
+            entry.primary,
+            entry.displayId.value,
+            static_cast<int>(entry.regionKind),
+            entry.outerRect.left,
+            entry.outerRect.top,
+            entry.outerRect.right,
+            entry.outerRect.bottom,
+            entry.localRegionRect.left,
+            entry.localRegionRect.top,
+            entry.localRegionRect.right,
+            entry.localRegionRect.bottom,
+            entry.effectiveCarrierRect.left,
+            entry.effectiveCarrierRect.top,
+            entry.effectiveCarrierRect.right,
+            entry.effectiveCarrierRect.bottom,
+            static_cast<int>(entry.edge),
+            entry.hasCarrier};
+    };
+    const auto less = [&key](const TaskbarGeometryRecord &lhs,
+                             const TaskbarGeometryRecord &rhs) {
+        return key(lhs) < key(rhs);
+    };
+    std::sort(left.begin(), left.end(), less);
+    std::sort(right.begin(), right.end(), less);
+    return std::equal(
+        left.begin(),
+        left.end(),
+        right.begin(),
+        [&key](const TaskbarGeometryRecord &lhs,
+               const TaskbarGeometryRecord &rhs) { return key(lhs) == key(rhs); });
+}
+
+bool TaskbarContinuityIsConsistentWithDisplays(
+    std::span<const RECT>                previousTaskbarRects,
+    std::span<const NativeDisplayRecord> previousDisplays,
+    std::span<const RECT>                currentTaskbarRects,
+    std::span<const NativeDisplayRecord> currentDisplays) noexcept
+{
+    if (!TaskbarRectsAreConsistentWithDisplays(previousTaskbarRects,
+                                                previousDisplays) ||
+        !TaskbarRectsAreConsistentWithDisplays(currentTaskbarRects,
+                                                currentDisplays))
+    {
+        return false;
+    }
+
+    for (const NativeDisplayRecord &previous : previousDisplays)
+    {
+        if (!IsValidDisplayRecord(previous))
+            continue;
+        const auto current = std::find_if(
+            currentDisplays.begin(),
+            currentDisplays.end(),
+            [&previous](const NativeDisplayRecord &candidate) {
+                return candidate.id == previous.id;
+            });
+        if (current == currentDisplays.end() || !IsValidDisplayRecord(*current))
+            continue;
+
+        TaskbarEdgeMatch previousEdges;
+        for (const RECT &taskbar : previousTaskbarRects)
+        {
+            const TaskbarEdgeMatch edge =
+                ClassifyTaskbarFragment(taskbar, previous.monitorRect);
+            previousEdges.top = previousEdges.top || edge.top;
+            previousEdges.bottom = previousEdges.bottom || edge.bottom;
+            previousEdges.left = previousEdges.left || edge.left;
+            previousEdges.right = previousEdges.right || edge.right;
+        }
+
+        const bool requireTop = previousEdges.top &&
+                                current->workRect.top > current->monitorRect.top;
+        const bool requireBottom =
+            previousEdges.bottom &&
+            current->workRect.bottom < current->monitorRect.bottom;
+        const bool requireLeft = previousEdges.left &&
+                                 current->workRect.left > current->monitorRect.left;
+        const bool requireRight =
+            previousEdges.right &&
+            current->workRect.right < current->monitorRect.right;
+        if (!requireTop && !requireBottom && !requireLeft && !requireRight)
+            continue;
+
+        TaskbarEdgeMatch currentEdges;
+        for (const RECT &taskbar : currentTaskbarRects)
+        {
+            const TaskbarEdgeMatch edge =
+                ClassifyTaskbarFragment(taskbar, current->monitorRect);
+            currentEdges.top = currentEdges.top || edge.top;
+            currentEdges.bottom = currentEdges.bottom || edge.bottom;
+            currentEdges.left = currentEdges.left || edge.left;
+            currentEdges.right = currentEdges.right || edge.right;
+        }
+        if ((requireTop && !currentEdges.top) ||
+            (requireBottom && !currentEdges.bottom) ||
+            (requireLeft && !currentEdges.left) ||
+            (requireRight && !currentEdges.right))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PrimaryTaskbarContinuityIsConsistentWithDisplays(
+    std::span<const RECT>                previousPrimaryTaskbarRects,
+    std::span<const RECT>                currentPrimaryTaskbarRects,
+    std::span<const NativeDisplayRecord> currentDisplays) noexcept
+{
+    if (!TaskbarRectsAreConsistentWithDisplays(currentPrimaryTaskbarRects,
+                                                currentDisplays))
+    {
+        return false;
+    }
+
+    bool foundPrimary = false;
+    bool requiresTray = false;
+    for (const NativeDisplayRecord &display : currentDisplays)
+    {
+        if (!display.primary || !IsValidDisplayRecord(display))
+            continue;
+        foundPrimary = true;
+
+        const bool reserveTop = display.workRect.top > display.monitorRect.top;
+        const bool reserveBottom =
+            display.workRect.bottom < display.monitorRect.bottom;
+        const bool reserveLeft =
+            display.workRect.left > display.monitorRect.left;
+        const bool reserveRight =
+            display.workRect.right < display.monitorRect.right;
+        requiresTray = requiresTray || reserveTop || reserveBottom ||
+                       reserveLeft || reserveRight;
+    }
+    if (!foundPrimary)
+        return false;
+
+    bool hasOnDesktopPrimaryTray = false;
+    for (const RECT &taskbar : currentPrimaryTaskbarRects)
+    {
+        bool intersectsDesktop = false;
+        bool docksOnPrimary = false;
+        for (const NativeDisplayRecord &display : currentDisplays)
+        {
+            if (!IsValidDisplayRecord(display))
+                continue;
+            const TaskbarEdgeMatch edge =
+                ClassifyTaskbarFragment(taskbar, display.monitorRect);
+            intersectsDesktop = intersectsDesktop || edge.intersects;
+            if (!display.primary)
+                continue;
+
+            docksOnPrimary = docksOnPrimary || edge.docked();
+        }
+        if (intersectsDesktop && !docksOnPrimary)
+            return false;
+        hasOnDesktopPrimaryTray =
+            hasOnDesktopPrimaryTray || (intersectsDesktop && docksOnPrimary);
+    }
+    // A Shell_TrayWnd rectangle that itself docks on the current primary is
+    // direct ownership/geometry proof. rcWork may reserve a different edge for
+    // a third-party appbar, so it must not override that direct observation.
+    if (hasOnDesktopPrimaryTray)
+        return true;
+    if (requiresTray)
+    {
+        // No prior Shell_TrayWnd means an empty observation is a valid initial
+        // LKG even when a third-party appbar reserves an edge.
+        // A visible but wholly off-desktop Shell_TrayWnd is transitional, not
+        // an empty observation, and must wait for the Shell geometry to settle.
+        return previousPrimaryTaskbarRects.empty() &&
+               currentPrimaryTaskbarRects.empty();
+    }
+    // Full work area: empty/all-off-desktop observations are valid. Every
+    // on-desktop rectangle has already been required to dock on the primary.
+    return true;
 }
 
 bool DisplayContainsDesktopPoint(const NativeDisplayRecord &display,
@@ -541,9 +1507,13 @@ DisplayEnumerationResult DisplayRegistry::EnumerateNativeDisplays()
     result.error = result.succeeded
                        ? ERROR_SUCCESS
                        : (context.error != ERROR_SUCCESS ? context.error
-                                                         : GetLastError());
+                                                          : GetLastError());
     if (result.succeeded)
+    {
         result.records = std::move(context.records);
+        result = MergeDisplayConfigSourceSnapshot(
+            std::move(result), QueryDisplayConfigSourceSnapshot());
+    }
     return result;
 }
 
@@ -562,13 +1532,50 @@ DisplayEnumerationResult DisplayRegistry::applyEnumerationResult(
         return result;
     }
 
-    const bool hasValidRecord = std::any_of(result.records.begin(),
-                                            result.records.end(),
-                                            IsValidDisplayRecord);
-    if (!hasValidRecord)
+    // Native enumeration is one atomic observation. Silently discarding one
+    // invalid monitor would turn a transient per-monitor failure into a false
+    // unplug, so empty, all-invalid, and mixed-validity results are rejected.
+    if (result.records.empty() ||
+        !std::all_of(result.records.begin(),
+                     result.records.end(),
+                     IsValidDisplayRecord))
     {
         result.succeeded = false;
         result.error     = ERROR_INVALID_DATA;
+        result.records.clear();
+        diff = {};
+        return result;
+    }
+
+    const bool fallbackOnly = std::all_of(
+        result.records.begin(), result.records.end(), [](const auto &record) {
+            return record.stableKey.empty();
+        });
+    const bool sourceOnly = std::all_of(
+        result.records.begin(), result.records.end(), [](const auto &record) {
+            return !record.stableKey.empty();
+        });
+    if (!fallbackOnly && !sourceOnly)
+    {
+        result.succeeded = false;
+        result.error     = ERROR_INVALID_DATA;
+        result.records.clear();
+        diff = {};
+        return result;
+    }
+    if (fallbackOnly && !NormalizeFallbackObservation(result.records))
+    {
+        result.succeeded = false;
+        result.error     = ERROR_INVALID_DATA;
+        result.records.clear();
+        diff = {};
+        return result;
+    }
+    if (fallbackOnly && !records_.empty() &&
+        !FallbackTopologyEquivalent(result.records, records_))
+    {
+        result.succeeded = false;
+        result.error     = ERROR_RETRY;
         result.records.clear();
         diff = {};
         return result;
@@ -585,13 +1592,14 @@ DisplayTopologyDiff DisplayRegistry::reconcile(
     ++reconcileRevision_;
     std::vector<NativeDisplayRecord> normalized;
     normalized.reserve(
-        std::min(observedDisplays.size(), kMaximumStableIdBindings));
+        std::min(observedDisplays.size(), kMaximumDisplayRecords));
     for (NativeDisplayRecord &display : observedDisplays)
     {
         if (!IsValidDisplayRecord(display))
             continue;
 
-        display.stableKey = EffectiveStableKey(display);
+        display.deviceName = NormalizeStableKey(display.deviceName);
+        display.stableKey  = NormalizeStableKey(display.stableKey);
         const auto duplicate = std::find_if(
             normalized.begin(), normalized.end(), [&display](const auto &entry) {
                 return HasSameDesktopRect(entry, display);
@@ -617,8 +1625,8 @@ DisplayTopologyDiff DisplayRegistry::reconcile(
             return lhs.monitorRect.top < rhs.monitorRect.top;
         return lhs.stableKey < rhs.stableKey;
     });
-    if (normalized.size() > kMaximumStableIdBindings)
-        normalized.resize(kMaximumStableIdBindings);
+    if (normalized.size() > kMaximumDisplayRecords)
+        normalized.resize(kMaximumDisplayRecords);
 
     // Make room before assigning IDs. Only bindings absent from the desired
     // topology are eligible, so every accepted active display keeps its ID.
@@ -626,27 +1634,85 @@ DisplayTopologyDiff DisplayRegistry::reconcile(
 
     for (NativeDisplayRecord &display : normalized)
     {
-        const auto current = std::find_if(
-            records_.begin(), records_.end(), [&display](const auto &entry) {
-                return entry.stableKey == display.stableKey;
-            });
-        if (current != records_.end())
-        {
-            display.id = current->id;
-            touchStableKey(display.stableKey);
-            continue;
-        }
+        const std::wstring sourceKey = display.stableKey;
+        const std::wstring fallbackKey = MakeFallbackKey(display);
+        auto sourceBound = sourceKey.empty() ? std::optional<DisplayId>{}
+                                             : findBoundId(sourceKey);
+        auto fallbackBound = findBoundId(fallbackKey);
 
-        if (const auto bound = findBoundId(display.stableKey))
+        const auto currentByDevice = std::find_if(
+            records_.begin(), records_.end(), [&display](const auto &entry) {
+                return !display.deviceName.empty() &&
+                       entry.deviceName == display.deviceName;
+            });
+
+        std::optional<DisplayId> id;
+        if (!sourceKey.empty())
         {
-            display.id = *bound;
-            touchStableKey(display.stableKey);
+            id = sourceBound;
+            // Promote a fallback-only identity once its exact source becomes
+            // known. Never reuse an ID that already owns a different source:
+            // Windows may recycle a GDI DISPLAYn name for a new source.
+            if (!id && currentByDevice != records_.end() &&
+                !hasSourceIdentity(currentByDevice->id))
+            {
+                id = currentByDevice->id;
+            }
+            if (!id && fallbackBound &&
+                !hasSourceIdentity(*fallbackBound))
+            {
+                id = fallbackBound;
+            }
         }
         else
         {
-            display.id = DisplayId{nextDisplayId_++};
-            bindStableKey(display.stableKey, display.id);
+            // A failed DisplayConfig query still describes the same active GDI
+            // device. Prefer its current record, then the retained alias.
+            if (currentByDevice != records_.end())
+                id = currentByDevice->id;
+            else
+                id = fallbackBound;
         }
+        if (!id)
+            id = DisplayId{nextDisplayId_++};
+
+        display.id = *id;
+        if (!sourceKey.empty())
+        {
+            if (sourceBound && !(*sourceBound == *id))
+                sourceBound.reset();
+            if (!sourceBound)
+                bindStableKey(sourceKey, *id, true);
+            else
+                touchStableKey(sourceKey);
+            if (!fallbackBound)
+            {
+                bindStableKey(fallbackKey, *id, false);
+            }
+            else
+            {
+                if (!(*fallbackBound == *id))
+                {
+                    const auto fallbackAlias = std::find_if(
+                        stableIds_.begin(),
+                        stableIds_.end(),
+                        [&fallbackKey](const StableIdBinding &binding) {
+                            return binding.key == fallbackKey;
+                        });
+                    if (fallbackAlias != stableIds_.end())
+                        fallbackAlias->id = *id;
+                }
+                touchStableKey(fallbackKey);
+            }
+        }
+        else
+        {
+            if (!fallbackBound)
+                bindStableKey(fallbackKey, *id, false);
+            else
+                touchStableKey(fallbackKey);
+        }
+        display.stableKey = preferredStableKey(*id);
     }
 
     DisplayTopologyDiff diff;
@@ -704,23 +1770,48 @@ std::optional<DisplayId> DisplayRegistry::findBoundId(
 {
     const auto found = std::find_if(
         stableIds_.begin(), stableIds_.end(), [&stableKey](const auto &binding) {
-            return binding.stableKey == stableKey;
+            return binding.key == stableKey;
         });
     return found == stableIds_.end() ? std::nullopt
                                      : std::optional{found->id};
 }
 
-void DisplayRegistry::bindStableKey(const std::wstring &stableKey,
-                                    DisplayId           id)
+bool DisplayRegistry::hasSourceIdentity(DisplayId id) const noexcept
 {
-    stableIds_.push_back({stableKey, id, reconcileRevision_});
+    return std::any_of(
+        stableIds_.begin(), stableIds_.end(), [id](const auto &binding) {
+            return binding.id == id && binding.sourceIdentity;
+        });
+}
+
+std::wstring DisplayRegistry::preferredStableKey(DisplayId id) const
+{
+    const auto source = std::find_if(
+        stableIds_.begin(), stableIds_.end(), [id](const auto &binding) {
+            return binding.id == id && binding.sourceIdentity;
+        });
+    if (source != stableIds_.end())
+        return source->key;
+    const auto any = std::find_if(
+        stableIds_.begin(), stableIds_.end(), [id](const auto &binding) {
+            return binding.id == id;
+        });
+    return any == stableIds_.end() ? std::wstring{} : any->key;
+}
+
+void DisplayRegistry::bindStableKey(const std::wstring &stableKey,
+                                    DisplayId           id,
+                                    bool                sourceIdentity)
+{
+    stableIds_.push_back(
+        {stableKey, id, reconcileRevision_, sourceIdentity});
 }
 
 void DisplayRegistry::touchStableKey(const std::wstring &stableKey) noexcept
 {
     const auto found = std::find_if(
         stableIds_.begin(), stableIds_.end(), [&stableKey](const auto &binding) {
-            return binding.stableKey == stableKey;
+            return binding.key == stableKey;
         });
     if (found != stableIds_.end())
         found->lastSeenRevision = reconcileRevision_;
@@ -734,15 +1825,20 @@ void DisplayRegistry::pruneInactiveStableIds(
             activeDisplays.begin(),
             activeDisplays.end(),
             [&binding](const NativeDisplayRecord &display) {
-                return display.stableKey == binding.stableKey;
+                const std::wstring fallbackKey = MakeFallbackKey(display);
+                return display.stableKey == binding.key ||
+                       fallbackKey == binding.key;
             });
     };
-    const std::size_t missingBindings = static_cast<std::size_t>(std::count_if(
-        activeDisplays.begin(),
-        activeDisplays.end(),
-        [this](const NativeDisplayRecord &display) {
-            return !findBoundId(display.stableKey).has_value();
-        }));
+    std::size_t missingBindings = 0;
+    for (const NativeDisplayRecord &display : activeDisplays)
+    {
+        if (!display.stableKey.empty() &&
+            !findBoundId(display.stableKey).has_value())
+            ++missingBindings;
+        if (!findBoundId(MakeFallbackKey(display)).has_value())
+            ++missingBindings;
+    }
 
     while (stableIds_.size() + missingBindings > kMaximumStableIdBindings)
     {

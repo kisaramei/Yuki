@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M3 实现基线，待物理显示拓扑现场签收｜最后更新：2026-08-13｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M3.1 代码与自动化完成，A/B 实机通过；修复后的复制模式及其余物理拓扑待现场签收，M3 尚未正式封板｜最后更新：2026-08-18｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -1197,7 +1197,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-状态：代码与自动化已于 2026-08-13 完成；当前负 Y 混合 DPI 实机基线通过。负 X 实际重排、物理拔插/旋转/主屏切换尚待项目所有者现场签收，未宣称 M3 全部硬件退出标准已封板。详见 `M3_HANDOFF.md`。
+状态：2026-08-13 的 M3 实现基线已完成；2026-08-18 的 M3.1 自动化与 A/B 实机验收已通过。旧版在真实复制模式中因 Shell 任务栏暂态不同步而于 2 秒安全退出；现已把可信显示/Overlay 提交与任务栏 Carrier readiness 解耦并完成自动化验证，但修复版复制模式尚未物理复测。M3 仍是条件完成，未正式封板。详见 `M3_HANDOFF.md`。
 
 - [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；历史绑定有 256 硬上限，只淘汰 inactive LRU。
 - [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
@@ -1213,12 +1213,18 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 2026-08-13 自动化封板记录：MSVC Debug/Release 与 ClangCL Debug 均 0 warning、CTest 3/3；直接测试为 168 个 core checks、567 个 Windows display checks。Release 60 秒 soak 退出码 0，invalid=0，D2D/HWND 配平，active 阶段 GDI 10→10、USER 11→11、handles 1980→1980。详情见 `M3_HANDOFF.md`。
 
+2026-08-18 M3.1 条件收尾记录：MSVC Debug、MSVC Release、ClangCL Debug 均执行 clean configure/build，严格警告与 warning-as-error 下 CTest 各 4/4；每套直接测试为 182 个 core checks、667 个 Windows display checks、88 个 display retry checks，PowerShell 5.1 实机探针合同为 18 checks。修复后 Release 60 秒 soak 退出码 0，`invalid=0`，1271 帧，0/1000/5000 循环 6/6、D2D reset 1/1；factory 2/2、target 4/4、bitmap 4/4、Overlay 2/2，GDI 11→11、USER 11→11、handles 1970→1970，任务栏 `ready`、`stale=0`、`taskbar_coherent=1`。该 soak 未改变物理显示模式，不能替代修复版 clone/热插拔现场验收。
+
 退出标准：
 
 - 当前负 Y 双屏上雪花位置、鼠标斥力和边界完全正确。
 - 每个非镜像逻辑显示目标的 Overlay 与其桌面矩形误差 0 px，无接缝双绘或空洞。
-- [ ] 副屏实际移到主屏左侧后负 X 正确（合成测试已通过，未改动项目所有者的物理布局）。
-- [ ] 实际接入/拔出/旋转/主屏切换符合第 12 节时限且不崩溃（合成 churn 已通过，物理硬件验收待项目所有者执行）。
+- [x] A：当前错位双屏基线通过；两个 Overlay 与 monitor RECT 集合 0 px 一致。
+- [x] B：副屏实际移到主屏左侧形成负 X 后通过；用户确认雪花、鼠标交互与任务栏接触正常。
+- [ ] C：程序运行期间实际拔出副屏并重新接回。
+- [ ] D：副屏旋转为竖屏并恢复方向。
+- [ ] E：副屏设为主显示器并切换回来。
+- [ ] F：修复版实际切换复制/镜像并恢复扩展；旧版已真实复现 2 秒安全退出，自动化修复已通过，物理复测待完成。
 
 ### M4：窗口场景、可见顶边与任务栏
 
