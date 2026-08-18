@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M3.1 代码与自动化完成，A/B 实机通过；修复后的复制模式及其余物理拓扑待现场签收，M3 尚未正式封板｜最后更新：2026-08-18｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M3/M3.1 已于 2026-08-18 正式封板；三套工具链、60 秒 soak 与 A–F 物理显示验收均已完成｜最后更新：2026-08-18｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -625,6 +625,16 @@ CarrierId         = ownerId + displayId + edgeRole
 
 `flakeCount` 明确表示所有活动逻辑显示目标的**全局总数**，不是每屏数量。默认 1000、硬上限 5000。各屏目标数按 `logicalWidth × logicalHeight` 的面积权重用最大余数法分配，总和必须精确等于全局配置；拓扑变化时在约 0.5 秒内平滑迁移/回收到新配额，不能先给每屏补满再回收。复制/镜像输出共享同一逻辑目标，不重复分配。
 
+#### 8.2.1 雪花视觉尺寸与密度配置（新增产品需求）
+
+该需求由项目所有者于 2026-08-18 在混合分辨率/DPI 实机验收中提出，计划随 M7 设置系统实施，**不反向阻断已封板的 M3**：
+
+- 增加全局 `flakeSizeScale`，建议用户范围 `0.50–2.00`，默认 `1.00`。基础半径继续使用 SceneUnit（Windows 为 DIP），设备像素半径仍由 `radiusScene × devicePixelsPerLogicalUnit` 得到，不直接按原始分辨率放大或缩小。
+- 将“雪花大小”与“雪花密度”拆成两个配置。`flakeCount` 继续是核心接收的全局总数；可选的“按逻辑面积保持密度”模式由共享配置/应用协调层换算并 clamp 成该全局总数，不改变 M3 的精确全局配额契约。
+- 可在高级设置中提供可选的每屏视觉修正，建议范围 `0.75–1.25`、默认 `1.00`。持久化键必须留在平台配置边界，不把 Windows 设备标识泄漏进共享核心。
+- 若一个粒子跨屏后目标屏修正倍率不同，尺寸变化必须有界且确定，不能复制粒子、改变全局数量或产生明显单帧跳变。
+- 实施时必须分别测试固定总数/面积密度、`100%/125%/150%/200%` DPI、复制/扩展、跨屏和固定 seed 回放；尺寸调整不能破坏 Carrier 接触、无 NaN/Inf 和资源预算。
+
 更新规则：
 
 - 重力、风和鼠标力都乘以 `dt`。
@@ -1197,9 +1207,9 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-状态：2026-08-13 的 M3 实现基线已完成；2026-08-18 的 M3.1 自动化与 A/B 实机验收已通过。旧版在真实复制模式中因 Shell 任务栏暂态不同步而于 2 秒安全退出；现已把可信显示/Overlay 提交与任务栏 Carrier readiness 解耦并完成自动化验证，但修复版复制模式尚未物理复测。M3 仍是条件完成，未正式封板。详见 `M3_HANDOFF.md`。
+状态：已于 2026-08-18 正式封板。M3 基线、M3.1 拓扑/任务栏加固、三套工具链、Release 60 秒 soak 和 A–F 全部物理操作均已完成。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md` 与 ADR 0002。
 
-- [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；历史绑定有 256 硬上限，只淘汰 inactive LRU。
+- [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；显示记录上限 256，stable-key 历史绑定上限 512，只淘汰 inactive LRU。
 - [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
 - [x] 每个唯一逻辑显示目标创建一个 Overlay 和 renderer target。
 - [x] 完成物理像素到 display-local DIP 转换。
@@ -1209,11 +1219,11 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 - [x] 生成 DisplayTransition 有向接缝图，覆盖错位边、局部相邻区间、空隙和镜像合并。
 - [x] 增加显示器/坐标调试 Overlay（`--m3-debug-overlay`）。
 - [x] 用当前 125% 主屏 + 150% 竖副屏作为持续实机基线；2026-08-13 现场 probe 为两个 Overlay、0 px 误差。
-- [x] 验证 DWM 扩展边界与 fallback `GetWindowRect` 在 PMv2 下的坐标口径；复制/镜像模式只生成唯一逻辑显示目标（镜像为合成测试）。
+- [x] 验证 DWM 扩展边界与 fallback `GetWindowRect` 在 PMv2 下的坐标口径；复制/镜像模式只生成唯一逻辑显示目标，合成测试与 M3.1 真实复制模式均已验证。
 
 2026-08-13 自动化封板记录：MSVC Debug/Release 与 ClangCL Debug 均 0 warning、CTest 3/3；直接测试为 168 个 core checks、567 个 Windows display checks。Release 60 秒 soak 退出码 0，invalid=0，D2D/HWND 配平，active 阶段 GDI 10→10、USER 11→11、handles 1980→1980。详情见 `M3_HANDOFF.md`。
 
-2026-08-18 M3.1 条件收尾记录：MSVC Debug、MSVC Release、ClangCL Debug 均执行 clean configure/build，严格警告与 warning-as-error 下 CTest 各 4/4；每套直接测试为 182 个 core checks、667 个 Windows display checks、88 个 display retry checks，PowerShell 5.1 实机探针合同为 18 checks。修复后 Release 60 秒 soak 退出码 0，`invalid=0`，1271 帧，0/1000/5000 循环 6/6、D2D reset 1/1；factory 2/2、target 4/4、bitmap 4/4、Overlay 2/2，GDI 11→11、USER 11→11、handles 1970→1970，任务栏 `ready`、`stale=0`、`taskbar_coherent=1`。该 soak 未改变物理显示模式，不能替代修复版 clone/热插拔现场验收。
+2026-08-18 M3.1 封板记录：MSVC Debug、MSVC Release、ClangCL Debug 均执行 clean configure/build，严格警告与 warning-as-error 下 CTest 各 4/4；每套直接测试为 182 个 core checks、667 个 Windows display checks、88 个 display retry checks，PowerShell 5.1 实机探针合同为 18 checks。修复后 Release 60 秒 soak 退出码 0，`invalid=0`，1271 帧，0/1000/5000 循环 6/6、D2D reset 1/1；factory 2/2、target 4/4、bitmap 4/4、Overlay 2/2，GDI 11→11、USER 11→11、handles 1970→1970，任务栏 `ready`、`stale=0`、`taskbar_coherent=1`。A/B 由各自当时的现场 probe/视觉基线签收；C–F 使用最终 Release 长会话 PID 13296 和新版严格 probe 验证。
 
 退出标准：
 
@@ -1221,10 +1231,10 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 - 每个非镜像逻辑显示目标的 Overlay 与其桌面矩形误差 0 px，无接缝双绘或空洞。
 - [x] A：当前错位双屏基线通过；两个 Overlay 与 monitor RECT 集合 0 px 一致。
 - [x] B：副屏实际移到主屏左侧形成负 X 后通过；用户确认雪花、鼠标交互与任务栏接触正常。
-- [ ] C：程序运行期间实际拔出副屏并重新接回。
-- [ ] D：副屏旋转为竖屏并恢复方向。
-- [ ] E：副屏设为主显示器并切换回来。
-- [ ] F：修复版实际切换复制/镜像并恢复扩展；旧版已真实复现 2 秒安全退出，自动化修复已通过，物理复测待完成。
+- [x] C：程序运行期间实际拔出副屏并重新接回；Overlay 分别在 47 ms / 141 ms 收敛，任务栏在 459 ms / 815 ms 恢复。
+- [x] D：副屏竖→横与横→竖实际旋转；Overlay 分别在 78 ms / 47 ms 收敛，任务栏在 596 ms / 293 ms 恢复。
+- [x] E：副屏设为主显示器并切回；Overlay 分别在 63 ms / 62 ms 收敛，任务栏在 391 ms / 572 ms 恢复。
+- [x] F：修复版实际扩展→复制→扩展；复制时仅 1 个逻辑目标/Overlay，Overlay 分别在 47 ms / 109 ms 收敛，任务栏在 4518 ms / 1972 ms 恢复。程序全程存活，`stale=0`，项目所有者确认视觉正常并批准独立任务栏 readiness 可超过 2 秒的验收口径。
 
 ### M4：窗口场景、可见顶边与任务栏
 
@@ -1306,6 +1316,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 - [ ] 版本化 JSON 配置、原子保存、迁移和损坏恢复。
 - [ ] 设置实时预览、确定/应用/取消/恢复默认完整语义。
+- [ ] 实现雪花全局尺寸倍率、固定总数/逻辑面积密度模式，以及可选的每屏视觉修正；默认保持 DPI-aware DIP 语义。
 - [ ] 托盘暂停、继续、设置、关于、退出。
 - [ ] Explorer 重启恢复托盘。
 - [ ] 单实例与第二次启动唤起设置。
@@ -1322,6 +1333,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 退出标准：
 
 - 重启后设置正确恢复，损坏/旧配置安全迁移。
+- 雪花尺寸、固定总数/面积密度模式与每屏修正能持久化和恢复；固定总数仍精确，DPI/跨屏/clone 回放无明显尺寸跳变、粒子复制或 NaN/Inf。
 - 设置和托盘不抢全屏应用焦点。
 - 暂停后资源占用降到预算。
 - 所有用户可见文本可本地化，人设不遮蔽错误信息。

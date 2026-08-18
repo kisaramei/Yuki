@@ -1,14 +1,14 @@
 # M3 交接记录：每屏 Overlay、多屏与 DPI
 
-> 日期：2026-08-13；M3.1 条件收尾更新：2026-08-18
-> 起始基线：`eb00b74`（M1/M2 已封板）；M3 基线：`1b2b3d8`
+> 日期：2026-08-13；M3.1 正式封板：2026-08-18
+> 起始基线：`eb00b74`（M1/M2 已封板）；M3 基线：`1b2b3d8`；M3.1 加固提交：`9c1ff68`
 > 范围：仅 M3；未进入 M4/M5
 
 ## 1. 状态结论
 
-M3 与 M3.1 的代码实现和可自动化验收已经完成：每个唯一逻辑显示目标拥有独立 Overlay 与 Direct2D renderer，核心统一使用 display-local SceneUnit（Windows 为 DIP），显示器 DPI、负坐标、接缝、镜像去重、热插拔 diff、DisplayConfig 原子快照和任务栏 Region 均有测试。A 当前错位双屏与 B 真实负 X 已由项目所有者确认正常；最新版当前双屏也通过 0 px 窗口矩形探针和 Release 60 秒 soak。
+M3 与 M3.1 已于 2026-08-18 **正式封板**。每个唯一逻辑显示目标拥有独立 Overlay 与 Direct2D renderer，核心统一使用 display-local SceneUnit（Windows 为 DIP），显示器 DPI、负坐标、接缝、镜像去重、热插拔 diff、DisplayConfig 原子快照和任务栏 Region 均有自动测试。三套工具链、Release 60 秒 soak 和 A–F 实际显示操作全部完成。
 
-M3 仍是**条件完成，未正式封板**。C 实际拔插/接回、D 旋转、E 主屏切换和 F 修复后的复制/镜像仍需项目所有者改变物理显示配置。旧版 F 已真实复现：DisplayRegistry 正确得到一个逻辑目标，但 Explorer 在切换期间暂时隐藏副任务栏，任务栏 continuity 错误阻断可信显示提交，程序在原始 2 秒 deadline 后按设计退出。M3.1 已修复并完成自动化验证，但没有把这次修复后的物理 F 伪装为通过。
+旧版 F 曾真实复现 2 秒后安全退出；M3.1 将可信显示/Overlay 拓扑与 Explorer 任务栏 readiness 解耦后，修复版已实际完成“扩展→复制→扩展”且全程存活。项目所有者于 2026-08-18 批准最终验收口径：2 秒硬门限约束 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 单独记录，要求安全 `pending`、`stale=0`、程序持续存活并最终恢复，不承诺 2 秒。本次 clone 的任务栏实测为 4518 ms，已作为明示已知限制接受。
 
 ## 2. 架构与坐标边界
 
@@ -26,11 +26,11 @@ EnumDisplayMonitors / DisplayConfig / GetDpiForMonitor
 
 - `DisplayRegistry` 使用 `rcMonitor`、effective DPI 和 DisplayConfig source key，生成会话内稳定 `DisplayId`。相同桌面矩形的 clone/mirror 输出只保留一个逻辑目标。
 - Windows 平台边界保留桌面物理像素；进入核心时统一执行 `local = (desktopPx - monitorOriginPx) / (dpi / 96)`。矩形与接缝采用半开区间。
-- 当前实机副屏原点 `(2560,-185)` 会转换为该屏 `(0,0)` DIP，旧单巨窗导致的约 185 px 偏移不再进入核心。
+- M3 起始实机基线的副屏原点 `(2560,-185)` 会转换为该屏 `(0,0)` DIP，旧单巨窗导致的约 185 px 偏移不再进入核心。
 - 每屏 Overlay 是 owned popup，包含 `WS_EX_LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE`，只消费本屏 `RenderFrame`。隐藏 controller 继续承载 timer、托盘和设置窗口。
 - Per-Monitor V2 由 manifest 主路径启用；仅在实际 context 尚未生效时调用进程 setter fallback，最后以真实 DPI context 断言。
-- 显示拓扑刷新是事务式的：新窗口创建/旧窗口移动逐个验证 `GetWindowRect == rcMonitor` 后才提交；失败保留 last-known-good，并以 250 ms 起、最大 2 秒的退避重试。无法恢复的 partial 状态会终止，不继续运行错误拓扑。
-- DPI 枚举失败、空枚举或全无效数据不会清空已知拓扑。稳定 ID 历史硬限制为 256，保护 active binding，仅淘汰最久未使用的 inactive binding。
+- 显示拓扑刷新是事务式的：新窗口创建/旧窗口移动逐个验证 `GetWindowRect == rcMonitor` 后才提交；失败保留 last-known-good，并以 100 ms 起、单次最多 500 ms、总 deadline 2 秒的退避重试。无法恢复的 partial 状态会终止，不继续运行错误拓扑。
+- DPI 枚举失败、空枚举或全无效数据不会清空已知拓扑。显示记录硬上限为 256，stable-key 历史绑定硬上限为 512；保护 active binding，仅淘汰最久未使用的 inactive binding。
 - M3.1 每次刷新只读取一份 DisplayConfig snapshot，按唯一桌面 RECT 归一化 hardware/virtual clone；source key、fallback alias、mixed-validity 与失败恢复都采用整批原子语义。不同 source 共享一个 clone RECT 时只产生一个逻辑目标，扩展→复制→扩展的稳定绑定由测试覆盖。
 - `WM_DISPLAYCHANGE`、显示相关 `WM_SETTINGCHANGE` 与 Overlay `WM_DPICHANGED` 合并到一条刷新状态机。尝试节拍约为 0/100/300/700/1200/1700 ms，最多 6 次，最初请求起算的 2 秒 deadline 不被重复消息延长；显示枚举或 Overlay 事务持续失败仍安全退出。
 - 显示拓扑 readiness 与 Shell 任务栏 Carrier readiness 已解耦。可信 DisplayRegistry + exact Overlay 是显示提交门；任务栏批次若暂态失败，整批丢弃并发布当前非任务栏障碍物加 0 个旧任务栏 Carrier，绝不继承上一拓扑的承载面。500 ms 周期采样可原子恢复当前批次。
@@ -93,11 +93,22 @@ owner、popup/ex-style、可见性、no-activate、PMv2: PASS
 taskbar state: ready；observed/carriers: 2/2；stale: 0
 ```
 
-已完成的物理项目：
+物理项目最终结果：A/B 使用各自当时的现场 probe/视觉基线签收；C–F 使用同一最终 Release 长会话 PID 13296 和新版严格 probe。
 
-- A 当前错位双屏：PASS。
-- B 副屏移到主屏左侧形成真实负 X：PASS。现场 RECT 为主屏 `(0,0)-(2560,1440)`、副屏 `(-1080,-324)-(0,1596)`，Overlay/monitor 2/2、0 px。副任务栏 outer `(-1080,1524)-(0,1596)`，window region 的有效 Carrier 为 `(-1080,1536)-(0,1596)`；项目所有者确认雪花接触正常。
-- F 旧版复制模式：FAIL。PID 3528 的 DisplayRegistry 已正确归一化为一个逻辑显示目标，但 Shell taskbar continuity 在 2 秒内持续 pending，旧实现随后按设计退出。M3.1 已修代码和自动测试；新版物理复测仍待完成。
+| 项目 | Overlay 收敛 | 任务栏 ready | 实测结果 |
+|---|---:|---:|---|
+| A 当前错位双屏 | 基线 | 基线 | PASS，2 monitor / 2 Overlay，0 px |
+| B 真实负 X | 现场基线 | 现场基线 | PASS，项目所有者确认雪花、鼠标与任务栏接触正常 |
+| C 拔出副屏 | 47 ms | 459 ms | PASS，1/1，0 px |
+| C 重新接回 | 141 ms | 815 ms | PASS，2/2，0 px |
+| D 副屏竖→横 | 78 ms | 596 ms | PASS，横屏 RECT `(2560,-335)-(4480,745)` |
+| D 副屏横→竖 | 47 ms | 293 ms | PASS，恢复 `(2560,-335)-(3640,1585)` |
+| E 副屏设为主屏 | 63 ms | 391 ms | PASS，原主屏进入负 X，2/2，0 px |
+| E 恢复原主屏 | 62 ms | 572 ms | PASS，2/2，0 px |
+| F 扩展→复制 | 47 ms | 4518 ms | PASS，1 个唯一逻辑目标/Overlay，程序存活、`stale=0`、视觉正常；任务栏延迟为已批准限制 |
+| F 复制→扩展 | 109 ms | 1972 ms | PASS，2/2，0 px，视觉正常 |
+
+B 负 X 现场 RECT 为主屏 `(0,0)-(2560,1440)`、副屏 `(-1080,-324)-(0,1596)`；副任务栏 outer `(-1080,1524)-(0,1596)`，window region 的有效 Carrier 为 `(-1080,1536)-(0,1596)`。最终长会话 PID 13296 在所有操作后通过 `WM_CLOSE` 正常退出：`result=0`、`failure_seen=0`，factory/target/bitmap/Overlay 均为 4/4，`resources_balanced=1`、`taskbar_state=ready`、`stale=0`。
 
 最终 Release：
 
@@ -117,7 +128,14 @@ taskbar state: ready；observed/carriers: 2/2；stale: 0
 - `topology_retry_pending=0`、`system_stable=1`、`log_write_failed=0`。
 - taskbar 为 `ready`，observed/carriers 2/2，`stale=0`、`error_carrier=0`、`taskbar_coherent=1`。
 
-60 秒是项目所有者此前批准的短时门槛，不代表 30 分钟或长期驻留验证。soak 自身没有改变物理显示拓扑；它不能替代下面的硬件操作验收。
+60 秒是项目所有者此前批准的短时门槛，不代表 30 分钟或长期驻留验证。soak 自身没有改变物理显示拓扑；它不等同于、也未被用来替代上述另行完成的 A–F 硬件操作验收。
+
+最新 Release 产物：
+
+- 路径：`E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe`
+- 大小：320000 bytes
+- 时间：2026-08-18 20:26:27 +08:00
+- SHA-256：`C30C2EEE0907982D6D5B850674AE2C6B12A9AE95F10918DCBFA57241E86FC099`
 
 ## 6. 修改范围
 
@@ -140,18 +158,15 @@ taskbar state: ready；observed/carriers: 2/2；stale: 0
 - `CMakeLists.txt`、`CMakePresets.json`、`PROJECT_PLAN.md`。
 - `snow.h` 仅修正 `Resource.h` 的大小写，使 ClangCL `/WX` 可复现构建。
 
-## 7. 未完成现场项与已知风险
+## 7. 已知限制与后续需求
 
-以下未伪装为通过：
+1. 复制模式中 Explorer 任务栏实测耗时 4518 ms 才从安全 `pending` 恢复为 `ready`；显示/Overlay 在 47 ms 已收敛，期间无陈旧 Carrier、无退出且视觉正常。该 Shell 异步延迟由项目所有者批准接受，但必须继续在诊断中显式记录。
+2. 复制→扩展的任务栏恢复为 1972 ms，距 2 秒仅 28 ms；该数值不再是封板硬门，但是值得保留的现场性能基线。
+3. 睡眠/唤醒、锁屏、显示器电源恢复和 8 小时驻留尚未做专项验证，属于 M8 长期可靠性范围，不回滚 M3 封板。
+4. 项目所有者新增“雪花尺寸倍率、独立密度配置、可选每屏视觉修正”需求，已写入 `PROJECT_PLAN.md` 第 8.2.1 节和 M7 checklist；尚未实施，不属于 M3 封板内容。
 
-1. C：未在修复版运行期间实际拔出副屏并重新接回。
-2. D/E：未完成修复版旋转方向、恢复方向、切换主屏及切回的完整探针记录。
-3. F：旧版已经真实切换 Windows 复制模式并复现安全退出；M3.1 修复版只有 virtual-clone 自动测试与零 stale Carrier 状态机测试，尚无一次真实“扩展→复制→扩展” PASS。默认 probe 可以在 Overlay 已安全收敛而 taskbar 仍 `pending` 时通过；正式 F 还应使用 `-RequireTaskbarReady`，分别记录 `OverlayConvergenceMilliseconds` 与 `TaskbarReadyMilliseconds`。
-4. 睡眠/唤醒、锁屏和显示器电源恢复尚未做专项 soak；若在硬件验收中暴露，可在 M3 补丁中处理，不应借机进入 M4/M5。
-5. 本轮可以提交已自动验证的 M3.1 修复，但不得把 M3 状态改成正式封板；只有 C/D/E/F 全部实测通过后才能签收全部物理退出标准。
-
-## 8. 下一会话现场签收提示词
+## 8. 下一会话提示词
 
 ```text
-接手 E:\PROJECT\Yuki。先阅读 docs/PROJECT_PLAN.md、M1_HANDOFF.md、M2_HANDOFF.md、M3_HANDOFF.md，并确认 M3.1 条件提交后的工作区状态。只做剩余 M3 物理显示验收，不进入 M4/M5：运行最新 Release 与 tests/windows/M3LiveProbe.ps1，完成 C 拔出/接回、D 横竖旋转/恢复、E 主屏切换/恢复、F 扩展→复制→扩展。每次要求 OverlayConvergenceMilliseconds ≤ 2000、Overlay 与唯一 monitor RECT 0 px 一致、进程存活、粒子不复制；任务栏项目另加 -RequireTaskbarReady 并记录 TaskbarReadyMilliseconds。全部通过后才把 PROJECT_PLAN 与 M3_HANDOFF 改为正式封板；失败只修 M3。
+接手 E:\PROJECT\Yuki。先完整阅读 docs/PROJECT_PLAN.md、docs/M1_HANDOFF.md、docs/M2_HANDOFF.md、docs/M3_HANDOFF.md 和 docs/adr/0002-per-display-overlay-and-scene-units.md，核对 M3.1 封板提交与干净工作区。M1–M3 已封板，不要重做显示拓扑或提前实施 M5 高度场。下一主里程碑是 M4 窗口场景、可见顶边与稳定身份；在开始前先按 PROJECT_PLAN 的 M4 退出标准建立最小夹具。新增雪花尺寸/密度/每屏修正需求已排入 M7，未经明确调整里程碑不得夹带实施。
 ```
