@@ -75,9 +75,14 @@
       "configuration": "Debug",
       "targets": [
         "yuki_core_tests",
+        "yuki_scene_tracker_window_tests",
         "yuki_windows",
         "yuki_windows_tests",
-        "yuki_windows_display_retry_tests"
+        "yuki_windows_display_retry_tests",
+        "yuki_windows_scene_tests",
+        "yuki_windows_scene_fixture_tests",
+        "yuki_windows_scene_adapter_tests",
+        "scene_probe"
       ],
       "jobs": 0
     }

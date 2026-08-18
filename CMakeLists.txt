@@ -60,6 +60,7 @@ target_sources(
       core/include/yuki/render/RenderFrame.h
       core/include/yuki/scene/SceneTracker.h
       core/include/yuki/scene/SceneTypes.h
+      core/include/yuki/scene/WindowScene.h
       core/include/yuki/simulation/DeterministicRng.h
       core/include/yuki/simulation/FixedStepScheduler.h
       core/include/yuki/simulation/SnowSimulation.h
@@ -84,6 +85,7 @@ if(WIN32)
       platform/windows/Yuki.manifest
       platform/windows/DisplayRegistry.cpp
       platform/windows/LegacySceneAdapter.cpp
+      platform/windows/WindowSceneProvider.cpp
       platform/windows/D2DParticleRenderer.cpp
   )
 
@@ -110,6 +112,38 @@ if(WIN32)
       shcore
   )
   yuki_enable_strict_warnings(yuki_windows)
+
+  add_executable(
+    scene_probe
+      tools/windows/SceneProbe.cpp
+      platform/windows/DisplayRegistry.cpp
+      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/WindowSceneProvider.cpp
+  )
+  target_compile_features(scene_probe PRIVATE cxx_std_20)
+  target_compile_definitions(
+    scene_probe
+    PRIVATE
+      NOMINMAX
+      UNICODE
+      _UNICODE
+  )
+  target_include_directories(
+    scene_probe
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+  )
+  target_link_libraries(
+    scene_probe
+    PRIVATE
+      yuki_core
+      dwmapi
+      gdi32
+      ole32
+      shcore
+      user32
+  )
+  yuki_enable_strict_warnings(scene_probe)
 endif()
 
 if(BUILD_TESTING)
@@ -120,6 +154,28 @@ if(BUILD_TESTING)
 
   add_test(NAME yuki_core_tests COMMAND yuki_core_tests)
   set_tests_properties(yuki_core_tests PROPERTIES LABELS "core")
+
+  add_executable(
+    yuki_scene_tracker_window_tests
+    tests/core/SceneTrackerWindowTests.cpp
+  )
+  target_compile_features(
+    yuki_scene_tracker_window_tests
+    PRIVATE cxx_std_20
+  )
+  target_link_libraries(
+    yuki_scene_tracker_window_tests
+    PRIVATE yuki_core
+  )
+  yuki_enable_strict_warnings(yuki_scene_tracker_window_tests)
+  add_test(
+    NAME yuki_scene_tracker_window_tests
+    COMMAND yuki_scene_tracker_window_tests
+  )
+  set_tests_properties(
+    yuki_scene_tracker_window_tests
+    PROPERTIES LABELS "core;scene"
+  )
 
   add_test(
     NAME yuki_core_public_headers_are_platform_neutral
@@ -186,6 +242,122 @@ if(BUILD_TESTING)
     set_tests_properties(
       yuki_windows_display_retry_tests
       PROPERTIES LABELS "windows;display"
+    )
+
+    add_executable(
+      yuki_windows_scene_tests
+      tests/windows/WindowSceneProviderTests.cpp
+      platform/windows/WindowSceneProvider.cpp
+    )
+    target_compile_features(yuki_windows_scene_tests PRIVATE cxx_std_20)
+    target_compile_definitions(
+      yuki_windows_scene_tests
+      PRIVATE
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    target_include_directories(
+      yuki_windows_scene_tests
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    )
+    target_link_libraries(
+      yuki_windows_scene_tests
+      PRIVATE
+        yuki_core
+        user32
+        dwmapi
+        gdi32
+        ole32
+    )
+    yuki_enable_strict_warnings(yuki_windows_scene_tests)
+    add_test(NAME yuki_windows_scene_tests COMMAND yuki_windows_scene_tests)
+    set_tests_properties(
+      yuki_windows_scene_tests
+      PROPERTIES LABELS "windows;scene"
+    )
+
+    add_executable(
+      yuki_windows_scene_fixture_tests
+      tests/windows/WindowSceneFixtureTests.cpp
+      platform/windows/WindowSceneProvider.cpp
+      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/DisplayRegistry.cpp
+    )
+    target_compile_features(
+      yuki_windows_scene_fixture_tests
+      PRIVATE cxx_std_20
+    )
+    target_compile_definitions(
+      yuki_windows_scene_fixture_tests
+      PRIVATE
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    target_include_directories(
+      yuki_windows_scene_fixture_tests
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    )
+    target_link_libraries(
+      yuki_windows_scene_fixture_tests
+      PRIVATE
+        yuki_core
+        user32
+        dwmapi
+        gdi32
+        ole32
+        shcore
+    )
+    yuki_enable_strict_warnings(yuki_windows_scene_fixture_tests)
+    add_test(
+      NAME yuki_windows_scene_fixture_tests
+      COMMAND yuki_windows_scene_fixture_tests
+    )
+    set_tests_properties(
+      yuki_windows_scene_fixture_tests
+      PROPERTIES LABELS "windows;scene;fixture"
+    )
+
+    add_executable(
+      yuki_windows_scene_adapter_tests
+      tests/windows/LegacySceneAdapterTests.cpp
+      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/DisplayRegistry.cpp
+    )
+    target_compile_features(
+      yuki_windows_scene_adapter_tests
+      PRIVATE cxx_std_20
+    )
+    target_compile_definitions(
+      yuki_windows_scene_adapter_tests
+      PRIVATE
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    target_include_directories(
+      yuki_windows_scene_adapter_tests
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    )
+    target_link_libraries(
+      yuki_windows_scene_adapter_tests
+      PRIVATE
+        yuki_core
+        user32
+        shcore
+    )
+    yuki_enable_strict_warnings(yuki_windows_scene_adapter_tests)
+    add_test(
+      NAME yuki_windows_scene_adapter_tests
+      COMMAND yuki_windows_scene_adapter_tests
+    )
+    set_tests_properties(
+      yuki_windows_scene_adapter_tests
+      PROPERTIES LABELS "windows;scene;adapter"
     )
   endif()
 endif()

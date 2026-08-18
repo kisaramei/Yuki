@@ -4,9 +4,11 @@
 > 起始基线：`eb00b74`（M1/M2 已封板）；M3 基线：`1b2b3d8`；M3.1 加固提交：`9c1ff68`；M3.2 验收基线 HEAD：`395814c`
 > 范围：仅 M3；未进入 M4/M5
 
+> 后续状态：M4 已于 2026-08-19 完成；本文件保留为 M3 历史交接，当前边界与验收见 `M4_HANDOFF.md`。
+
 ## 1. 状态结论
 
-M3.1 的 A–F 物理验收基线已经完成；M3.2/M3.2.1 已通过三套工具链、独立 Release 60 秒 soak 与专项状态机验收，并随 checkpoint 纳入版本控制，**M3.2.1 已正式封板，M4 可开始但尚未实现**。每个唯一逻辑显示目标拥有独立 Overlay 与 Direct2D renderer，核心统一使用 display-local SceneUnit（Windows 为 DIP），显示器 DPI、负坐标、接缝、镜像去重、热插拔 diff、DisplayConfig 原子快照、任务栏 Region 和 in-flight follow-up 均有自动测试。本轮没有伪造或重跑 A–F 物理记录。
+M3.1 的 A–F 物理验收基线已经完成；M3.2/M3.2.1 已通过三套工具链、独立 Release 60 秒 soak 与专项状态机验收，并随 checkpoint 纳入版本控制，**M3.2.1 已正式封板**。每个唯一逻辑显示目标拥有独立 Overlay 与 Direct2D renderer，核心统一使用 display-local SceneUnit（Windows 为 DIP），显示器 DPI、负坐标、接缝、镜像去重、热插拔 diff、DisplayConfig 原子快照、任务栏 Region 和 in-flight follow-up 均有自动测试。本轮没有伪造或重跑 A–F 物理记录。M4 的后续实现与验收不反写本节历史，见 `M4_HANDOFF.md`。
 
 旧版 F 曾真实复现 2 秒后安全退出；M3.1 将可信显示/Overlay 拓扑与 Explorer 任务栏 readiness 解耦后，修复版已实际完成“扩展→复制→扩展”且全程存活。项目所有者于 2026-08-18 批准最终验收口径：2 秒硬门限约束 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 单独记录，要求安全 `pending`、`stale=0`、程序持续存活并最终恢复，不承诺 2 秒。本次 clone 的任务栏实测为 4518 ms，已作为明示已知限制接受。
 
@@ -174,5 +176,5 @@ B 负 X 现场 RECT 为主屏 `(0,0)-(2560,1440)`、副屏 `(-1080,-324)-(0,1596
 ## 8. 下一会话提示词
 
 ```text
-接手 E:\PROJECT\Yuki。M3.2.1 已正式封板，M4 可开始但尚未实现。先阅读 PROJECT_PLAN 的 M4 章节、M3_HANDOFF 的边界摘要和必要 ADR；不要重做 M3 显示拓扑、提前实施 M5 高度场，或夹带已排入 M7 的雪花尺寸/密度/每屏修正需求。
+接手 E:\PROJECT\Yuki。M3.2.1 已正式封板；本提示是历史交接，当前状态先阅读 M4_HANDOFF。不要重做 M3 显示拓扑、提前实施 M5 高度场，或夹带已排入 M7 的雪花尺寸/密度/每屏修正需求。
 ```

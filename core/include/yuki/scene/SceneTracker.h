@@ -2,6 +2,8 @@
 
 #include "yuki/scene/SceneTypes.h"
 
+#include <vector>
+
 namespace yuki
 {
 
@@ -18,6 +20,22 @@ class SceneTracker
     void reset() noexcept;
 
   private:
+    struct WindowTombstone
+    {
+        WindowId id;
+        std::int64_t expiresAtNanoseconds = 0;
+    };
+
+    void reconcileWindows(const DesktopSnapshot &snapshot,
+                          TrackedScene &scene);
+    void resetPointerHistory() noexcept;
+
+    static constexpr std::size_t kMaximumTrackedWindows = 4096;
+    static constexpr std::int64_t kWindowTombstoneLifetimeNanoseconds =
+        5'000'000'000LL;
+
+    std::vector<WindowStateSnapshot> previousWindowStates_;
+    std::vector<WindowTombstone> windowTombstones_;
     bool         hasPointerHistory_ = false;
     DisplayId    previousPointerDisplayId_;
     Vec2         previousPointer_;

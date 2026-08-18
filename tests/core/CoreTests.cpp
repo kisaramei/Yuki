@@ -2,6 +2,7 @@
 #include "yuki/geometry/Types.h"
 #include "yuki/render/RenderFrame.h"
 #include "yuki/scene/SceneTracker.h"
+#include "yuki/scene/WindowScene.h"
 #include "yuki/simulation/DeterministicRng.h"
 #include "yuki/simulation/FixedStepScheduler.h"
 #include "yuki/simulation/SnowSimulation.h"
@@ -92,6 +93,50 @@ constexpr float kExpectedLandedRenderCenterInsetRatio = 0.20f;
             {width, height},
             {width * scale, height * scale},
             {scale, scale}};
+}
+
+[[nodiscard]] yuki::WindowSceneInput makeWindowSceneInput(
+    std::uint64_t id,
+    yuki::Rect frameLocal,
+    std::uint32_t zOrder,
+    yuki::DisplayId displayId = {1})
+{
+    yuki::WindowSceneInput window;
+    window.id                 = {id};
+    window.displayId          = displayId;
+    window.frameLocal         = frameLocal;
+    window.coverageLocal      = frameLocal;
+    window.hasPhysicalTopEdge = true;
+    window.ownerTopRange01    = {0.0f, 1.0f};
+    window.zOrder             = zOrder;
+    window.role               = yuki::WindowRole::application;
+    return window;
+}
+
+[[nodiscard]] const yuki::DisplayWindowScene *findWindowDisplay(
+    const yuki::WindowSceneSnapshot &snapshot,
+    yuki::DisplayId displayId)
+{
+    const auto found = std::find_if(
+        snapshot.displays.begin(),
+        snapshot.displays.end(),
+        [displayId](const yuki::DisplayWindowScene &display) {
+            return display.id == displayId;
+        });
+    return found == snapshot.displays.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] const yuki::WindowFragment *findWindowFragment(
+    const yuki::DisplayWindowScene &display,
+    yuki::WindowId windowId)
+{
+    const auto found = std::find_if(
+        display.fragments.begin(),
+        display.fragments.end(),
+        [windowId](const yuki::WindowFragment &fragment) {
+            return fragment.id == windowId;
+        });
+    return found == display.fragments.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] bool framesEqual(const yuki::RenderFrame &lhs,
@@ -1435,6 +1480,462 @@ void testCarrierTangentGeometry(TestContext &test)
                "a carrier top near zero keeps tangent particle state finite");
 }
 
+void testWindowSceneIntervals(TestContext &test)
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<yuki::Range> normalized =
+        yuki::NormalizeTopEdgeRanges({{5.0f, 7.0f},
+                                      {1.0f, 3.0f},
+                                      {3.0f, 5.0f},
+                                      {2.0f, 4.0f},
+                                      {9.0f, 9.0f},
+                                      {nan, 10.0f}});
+    test.check(normalized == std::vector<yuki::Range>{{1.0f, 7.0f}},
+               "visible-top ranges sort, deduplicate, and merge adjacency");
+
+    const std::vector<yuki::Range> split = yuki::SubtractTopEdgeRanges(
+        {{0.0f, 10.0f}},
+        {{8.0f, 12.0f}, {2.0f, 4.0f}, {4.0f, 6.0f}});
+    test.check(split == std::vector<yuki::Range>{{0.0f, 2.0f},
+                                                 {6.0f, 8.0f}},
+               "covered top ranges subtract into normalized disjoint spans");
+    test.check(yuki::SubtractTopEdgeRanges({{0.0f, 10.0f}},
+                                            {{10.0f, 20.0f}}) ==
+                   std::vector<yuki::Range>{{0.0f, 10.0f}},
+               "a shared half-open endpoint does not remove either span");
+    test.check(yuki::SubtractTopEdgeRanges({{0.0f, 10.0f}},
+                                            {{0.0f, 10.0f}})
+                   .empty(),
+               "complete half-open coverage removes the full top edge");
+}
+
+void testWindowSceneOcclusion(TestContext &test)
+{
+    const std::vector<yuki::DisplaySceneInput> displays = {
+        {{1}, {100.0f, 100.0f}}};
+
+    const auto single = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(10, {10.0f, 20.0f, 90.0f, 80.0f}, 0)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *singleDisplay =
+        findWindowDisplay(single, {1});
+    const yuki::WindowFragment *singleWindow =
+        singleDisplay == nullptr ? nullptr
+                                 : findWindowFragment(*singleDisplay, {10});
+    test.check(singleWindow != nullptr &&
+                   single.activeWindowIds ==
+                       std::vector<yuki::WindowId>{{10}} &&
+                   singleWindow->frameLocal ==
+                       yuki::Rect{10.0f, 20.0f, 90.0f, 80.0f} &&
+                   singleWindow->coverageLocal ==
+                       yuki::Rect{10.0f, 20.0f, 90.0f, 80.0f} &&
+                   singleWindow->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 90.0f}, 20.0f}},
+               "one window exposes one exact display-local top edge");
+
+    const auto partial = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(20, {30.0f, 10.0f, 60.0f, 50.0f}, 0),
+         makeWindowSceneInput(21, {10.0f, 20.0f, 90.0f, 80.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *partialDisplay =
+        findWindowDisplay(partial, {1});
+    const yuki::WindowFragment *partialBack =
+        partialDisplay == nullptr ? nullptr
+                                  : findWindowFragment(*partialDisplay, {21});
+    test.check(partialDisplay != nullptr &&
+                   partialDisplay->fragments.size() == 2U &&
+                   partialDisplay->fragments[0].id == yuki::WindowId{20} &&
+                   partialBack != nullptr &&
+                   partialBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 30.0f}, 20.0f},
+                           {{60.0f, 90.0f}, 20.0f}},
+               "a higher Z window splits a lower top edge front-to-back");
+
+    const auto complete = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(30, {0.0f, 10.0f, 100.0f, 60.0f}, 0),
+         makeWindowSceneInput(31, {10.0f, 20.0f, 90.0f, 80.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *completeDisplay =
+        findWindowDisplay(complete, {1});
+    const yuki::WindowFragment *completeBack =
+        completeDisplay == nullptr ? nullptr
+                                   : findWindowFragment(*completeDisplay, {31});
+    test.check(completeBack != nullptr &&
+                   completeBack->visibleTopSpans.empty(),
+               "a fully occluded lower window emits no visible top edge");
+
+    const auto threeLayers = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(43, {10.0f, 30.0f, 90.0f, 90.0f}, 3),
+         makeWindowSceneInput(41, {20.0f, 0.0f, 30.0f, 60.0f}, 0),
+         makeWindowSceneInput(42, {50.0f, 10.0f, 70.0f, 60.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *threeDisplay =
+        findWindowDisplay(threeLayers, {1});
+    const yuki::WindowFragment *threeBack =
+        threeDisplay == nullptr ? nullptr
+                                : findWindowFragment(*threeDisplay, {43});
+    test.check(threeBack != nullptr &&
+                   threeBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 20.0f}, 30.0f},
+                           {{30.0f, 50.0f}, 30.0f},
+                           {{70.0f, 90.0f}, 30.0f}},
+               "three Z layers can leave multiple deterministic top spans");
+
+    yuki::WindowSceneInput nonCarrying =
+        makeWindowSceneInput(50, {30.0f, 10.0f, 60.0f, 50.0f}, 0);
+    nonCarrying.canCarrySnow = false;
+    const auto nonCarryingOccluder = yuki::BuildWindowScene(
+        displays,
+        {nonCarrying,
+         makeWindowSceneInput(51, {10.0f, 20.0f, 90.0f, 80.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *nonCarryingDisplay =
+        findWindowDisplay(nonCarryingOccluder, {1});
+    const yuki::WindowFragment *nonCarryingBack =
+        nonCarryingDisplay == nullptr
+            ? nullptr
+            : findWindowFragment(*nonCarryingDisplay, {51});
+    test.check(nonCarryingBack != nullptr &&
+                   nonCarryingBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 30.0f}, 20.0f},
+                           {{60.0f, 90.0f}, 20.0f}},
+               "a non-carrying window still occludes lower snow carriers");
+
+    yuki::WindowSceneInput transparent = nonCarrying;
+    transparent.id                     = {52};
+    transparent.occludesSnow           = false;
+    const auto nonOccluding = yuki::BuildWindowScene(
+        displays,
+        {transparent,
+         makeWindowSceneInput(53, {10.0f, 20.0f, 90.0f, 80.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *nonOccludingDisplay =
+        findWindowDisplay(nonOccluding, {1});
+    const yuki::WindowFragment *nonOccludingBack =
+        nonOccludingDisplay == nullptr
+            ? nullptr
+            : findWindowFragment(*nonOccludingDisplay, {53});
+    test.check(nonOccludingBack != nullptr &&
+                   nonOccludingBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 90.0f}, 20.0f}},
+               "a non-occluding higher window leaves the lower edge visible");
+
+    const auto verticalBoundary = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(60, {20.0f, 0.0f, 80.0f, 20.0f}, 0),
+         makeWindowSceneInput(61, {10.0f, 20.0f, 90.0f, 80.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *boundaryDisplay =
+        findWindowDisplay(verticalBoundary, {1});
+    const yuki::WindowFragment *boundaryBack =
+        boundaryDisplay == nullptr
+            ? nullptr
+            : findWindowFragment(*boundaryDisplay, {61});
+    test.check(boundaryBack != nullptr &&
+                   boundaryBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 20.0f}, 20.0f},
+                           {{20.0f, 80.0f}, 0.0f},
+                           {{80.0f, 90.0f}, 20.0f}},
+               "an occluder bottom touching a top edge leaves a zero-height half-open span");
+
+    const auto lowerOcclusion = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(62, {30.0f, 40.0f, 60.0f, 80.0f}, 0),
+         makeWindowSceneInput(63, {10.0f, 10.0f, 90.0f, 90.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *lowerOcclusionDisplay =
+        findWindowDisplay(lowerOcclusion, {1});
+    const yuki::WindowFragment *lowerOcclusionBack =
+        lowerOcclusionDisplay == nullptr
+            ? nullptr
+            : findWindowFragment(*lowerOcclusionDisplay, {63});
+    test.check(lowerOcclusionBack != nullptr &&
+                   lowerOcclusionBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 90.0f}, 10.0f}},
+               "a higher-Z window below the surface does not limit upward growth");
+
+    const auto aboveOcclusion = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(64, {30.0f, 10.0f, 60.0f, 40.0f}, 0),
+         makeWindowSceneInput(65, {10.0f, 50.0f, 90.0f, 90.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *aboveDisplay =
+        findWindowDisplay(aboveOcclusion, {1});
+    const yuki::WindowFragment *aboveBack =
+        aboveDisplay == nullptr ? nullptr
+                                : findWindowFragment(*aboveDisplay, {65});
+    test.check(aboveBack != nullptr &&
+                   aboveBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 30.0f}, 50.0f},
+                           {{30.0f, 60.0f}, 10.0f},
+                           {{60.0f, 90.0f}, 50.0f}},
+               "a higher-Z window above a surface limits upward height by the gap");
+
+    const auto coveringDirection = yuki::BuildWindowScene(
+        displays,
+        {makeWindowSceneInput(66, {30.0f, 40.0f, 60.0f, 80.0f}, 0),
+         makeWindowSceneInput(67, {10.0f, 50.0f, 90.0f, 90.0f}, 1)},
+        yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *coveringDirectionDisplay =
+        findWindowDisplay(coveringDirection, {1});
+    const yuki::WindowFragment *coveringDirectionBack =
+        coveringDirectionDisplay == nullptr
+            ? nullptr
+            : findWindowFragment(*coveringDirectionDisplay, {67});
+    test.check(coveringDirectionBack != nullptr &&
+                   coveringDirectionBack->visibleTopSpans ==
+                       std::vector<yuki::VisibleTopSpan>{
+                           {{10.0f, 30.0f}, 50.0f},
+                           {{60.0f, 90.0f}, 50.0f}},
+               "a higher-Z window containing the surface Y removes that top span");
+}
+
+void testWindowSceneDisplaysAndModes(TestContext &test)
+{
+    const yuki::DisplaySceneInput left{{1}, {1280.0f, 720.0f}};
+    const yuki::DisplaySceneInput right{{2}, {2048.0f, 1152.0f}};
+    yuki::WindowSceneInput leftPart = makeWindowSceneInput(
+        70, {1180.0f, 100.0f, 1446.6666f, 400.0f}, 0, {1});
+    leftPart.coverageLocal = {1180.0f, 100.0f, 1280.0f, 400.0f};
+    leftPart.ownerTopRange01 = {0.0f, 0.375f};
+    yuki::WindowSceneInput rightPart = makeWindowSceneInput(
+        70, {-120.0f, 120.0f, 200.0f, 480.0f}, 0, {2});
+    rightPart.coverageLocal = {0.0f, 120.0f, 200.0f, 480.0f};
+    rightPart.ownerTopRange01 = {0.375f, 1.0f};
+    const auto mixed = yuki::BuildWindowScene(
+        {left, right}, {leftPart, rightPart}, yuki::SnapshotHealth::healthy);
+    const yuki::DisplayWindowScene *leftScene =
+        findWindowDisplay(mixed, {1});
+    const yuki::DisplayWindowScene *rightScene =
+        findWindowDisplay(mixed, {2});
+    const yuki::WindowFragment *leftFragment =
+        leftScene == nullptr ? nullptr : findWindowFragment(*leftScene, {70});
+    const yuki::WindowFragment *rightFragment =
+        rightScene == nullptr ? nullptr
+                              : findWindowFragment(*rightScene, {70});
+    test.check(leftFragment != nullptr && rightFragment != nullptr &&
+                   leftFragment->frameLocal == leftPart.frameLocal &&
+                   leftFragment->coverageLocal == leftPart.coverageLocal &&
+                   rightFragment->frameLocal == rightPart.frameLocal &&
+                   rightFragment->coverageLocal == rightPart.coverageLocal &&
+                   leftFragment->ownerTopRange01 ==
+                       yuki::Range{0.0f, 0.375f} &&
+                   rightFragment->ownerTopRange01 ==
+                       yuki::Range{0.375f, 1.0f},
+               "core preserves platform-projected local fragments and owner provenance");
+    test.check(leftFragment != nullptr && rightFragment != nullptr &&
+                   leftFragment->visibleTopSpans.size() == 1U &&
+                   rightFragment->visibleTopSpans.size() == 1U &&
+                   leftFragment->visibleTopSpans[0].horizontal ==
+                       yuki::Range{1180.0f, 1280.0f} &&
+                   rightFragment->visibleTopSpans[0].horizontal ==
+                       yuki::Range{0.0f, 200.0f},
+               "cross-display owner fragments retain independent local half-open spans");
+
+    const yuki::DisplaySceneInput unit{{4}, {1000.0f, 1000.0f}};
+    const yuki::DisplaySceneInput scaled150{{5}, {720.0f, 1280.0f}};
+    const auto orientations = yuki::BuildWindowScene(
+        {unit, right, scaled150}, {}, yuki::SnapshotHealth::healthy);
+    test.check(orientations.displays.size() == 3U &&
+                   orientations.displays[0].mode ==
+                       yuki::DisplaySceneMode::normal &&
+                   orientations.displays[1].mode ==
+                       yuki::DisplaySceneMode::normal &&
+                   orientations.displays[2].mode ==
+                       yuki::DisplaySceneMode::normal,
+               "100/125/150% landscape and portrait viewports are valid empty scenes");
+
+    yuki::WindowSceneInput classified =
+        makeWindowSceneInput(80, {10.0f, 10.0f, 40.0f, 40.0f}, 0);
+    classified.role     = yuki::WindowRole::tool;
+    classified.accuracy = yuki::GeometryAccuracy::approximate;
+    classified.approximationReason =
+        yuki::ApproximationReason::layered |
+        yuki::ApproximationReason::transparent |
+        yuki::ApproximationReason::toolWindow |
+        yuki::ApproximationReason::dwmBoundsUnavailable |
+        yuki::ApproximationReason::classificationHeuristic |
+        yuki::ApproximationReason::identityUnverified;
+    const auto classifiedScene = yuki::BuildWindowScene(
+        {{{1}, {100.0f, 100.0f}}},
+        {classified},
+        yuki::SnapshotHealth::degraded);
+    const yuki::WindowFragment &classifiedFragment =
+        classifiedScene.displays[0].fragments[0];
+    test.check(classifiedScene.health == yuki::SnapshotHealth::degraded &&
+                   classifiedFragment.role == yuki::WindowRole::tool &&
+                   classifiedFragment.accuracy ==
+                       yuki::GeometryAccuracy::approximate &&
+                   yuki::hasApproximationReason(
+                       classifiedFragment.approximationReason,
+                       yuki::ApproximationReason::layered) &&
+                   yuki::hasApproximationReason(
+                       classifiedFragment.approximationReason,
+                       yuki::ApproximationReason::identityUnverified),
+               "classification role, accuracy, and approximation reasons survive the seam");
+
+    yuki::WindowSceneInput hidden = classified;
+    hidden.id                     = {81};
+    hidden.workspaceHidden        = true;
+    const auto filtered = yuki::BuildWindowScene(
+        {{{1}, {100.0f, 100.0f}}},
+        {hidden},
+        yuki::SnapshotHealth::healthy,
+        yuki::WorkspaceVisibilityCapability::available);
+    test.check(filtered.displays[0].fragments.empty() &&
+                   filtered.activeWindowIds.empty() &&
+                   filtered.workspaceHiddenWindowIds ==
+                       std::vector<yuki::WindowId>{{81}} &&
+                   filtered.workspaceVisibilityCapability ==
+                       yuki::WorkspaceVisibilityCapability::available,
+               "a workspace-hidden ID remains explicit but cannot enter fragments");
+
+    const std::vector<yuki::DisplaySceneInput> modeDisplays = {
+        {{10}, {100.0f, 100.0f}, yuki::TaskbarSnapshotHealth::pending},
+        {{11}, {100.0f, 100.0f}, yuki::TaskbarSnapshotHealth::recovered}};
+    yuki::WindowSceneInput fullscreen =
+        makeWindowSceneInput(90,
+                             {0.0f, 0.0f, 100.0f, 100.0f},
+                             0,
+                             {10});
+    fullscreen.foreground = true;
+    const auto modes = yuki::BuildWindowScene(
+        modeDisplays, {fullscreen}, yuki::SnapshotHealth::healthy);
+    test.check(modes.displays[0].mode ==
+                       yuki::DisplaySceneMode::fullscreenGround &&
+                   modes.displays[0].fragments[0].visibleTopSpans.empty() &&
+                   modes.displays[1].mode == yuki::DisplaySceneMode::normal &&
+                   modes.displays[0].taskbarHealth ==
+                       yuki::TaskbarSnapshotHealth::pending &&
+                   modes.displays[1].taskbarHealth ==
+                       yuki::TaskbarSnapshotHealth::recovered,
+               "fullscreen-ground affects only the physically covered display");
+
+    yuki::WindowSceneInput toleranceAccepted =
+        makeWindowSceneInput(92,
+                             {1.0f, 0.0f, 100.0f, 100.0f},
+                             0,
+                             {10});
+    const auto acceptedMode = yuki::BuildWindowScene(
+        modeDisplays,
+        {toleranceAccepted},
+        yuki::SnapshotHealth::healthy);
+    test.check(acceptedMode.displays[0].mode ==
+                   yuki::DisplaySceneMode::fullscreenGround,
+               "fullscreen accepts a two-DIP edge tolerance at 99 percent coverage");
+
+    yuki::WindowSceneInput spanningFullscreen = makeWindowSceneInput(
+        97, {-40.0f, -20.0f, 140.0f, 120.0f}, 0, {10});
+    spanningFullscreen.coverageLocal = {0.0f, 0.0f, 100.0f, 100.0f};
+    spanningFullscreen.hasPhysicalTopEdge = false;
+    spanningFullscreen.ownerTopRange01 = {0.25f, 0.75f};
+    const auto spanningMode = yuki::BuildWindowScene(
+        modeDisplays,
+        {spanningFullscreen},
+        yuki::SnapshotHealth::healthy);
+    test.check(spanningMode.displays[0].mode ==
+                       yuki::DisplaySceneMode::fullscreenGround &&
+                   spanningMode.displays[0]
+                       .fragments[0]
+                       .visibleTopSpans.empty(),
+               "an oversized cross-display frame can fullscreen one covered display without inventing a top edge");
+
+    yuki::WindowSceneInput insufficientCoverage = toleranceAccepted;
+    insufficientCoverage.id                     = {93};
+    insufficientCoverage.frameLocal.left = 1.1f;
+    insufficientCoverage.coverageLocal.left = 1.1f;
+    const auto coverageRejected = yuki::BuildWindowScene(
+        modeDisplays,
+        {insufficientCoverage},
+        yuki::SnapshotHealth::healthy);
+    test.check(coverageRejected.displays[0].mode ==
+                   yuki::DisplaySceneMode::normal,
+               "fullscreen rejects less than 99 percent display coverage");
+
+    yuki::WindowSceneInput edgeMismatch = toleranceAccepted;
+    edgeMismatch.id                     = {94};
+    edgeMismatch.frameLocal.left = 2.1f;
+    const auto edgeRejected = yuki::BuildWindowScene(
+        modeDisplays, {edgeMismatch}, yuki::SnapshotHealth::healthy);
+    test.check(edgeRejected.displays[0].mode ==
+                   yuki::DisplaySceneMode::normal,
+               "fullscreen rejects a frame edge error beyond two DIP");
+
+    yuki::WindowSceneInput higherSmall =
+        makeWindowSceneInput(95,
+                             {10.0f, 10.0f, 30.0f, 30.0f},
+                             0,
+                             {10});
+    yuki::WindowSceneInput lowerForeground = fullscreen;
+    lowerForeground.id                     = {96};
+    lowerForeground.zOrder                 = 1;
+    lowerForeground.foreground             = true;
+    const auto strictZ = yuki::BuildWindowScene(
+        modeDisplays,
+        {lowerForeground, higherSmall},
+        yuki::SnapshotHealth::healthy);
+    test.check(strictZ.displays[0].mode == yuki::DisplaySceneMode::normal &&
+                   strictZ.displays[0].fragments[0].id ==
+                       yuki::WindowId{95},
+               "foreground metadata cannot jump over the true frontmost mode candidate");
+
+    yuki::WindowSceneInput ignoredFullscreen = fullscreen;
+    ignoredFullscreen.id                     = {91};
+    ignoredFullscreen.participatesInWindowMode = false;
+    const auto ignoredMode = yuki::BuildWindowScene(
+        modeDisplays,
+        {ignoredFullscreen},
+        yuki::SnapshotHealth::healthy);
+    test.check(ignoredMode.displays[0].mode ==
+                   yuki::DisplaySceneMode::normal,
+               "a non-participating role cannot trigger fullscreen mode");
+
+    const auto failure = yuki::BuildWindowScene(
+        modeDisplays, {fullscreen}, yuki::SnapshotHealth::failed);
+    test.check(failure.displays.size() == 2U &&
+                   failure.displays[0].mode ==
+                       yuki::DisplaySceneMode::groundFallback &&
+                   failure.displays[1].mode ==
+                       yuki::DisplaySceneMode::groundFallback &&
+                   failure.displays[0].fragments.empty() &&
+                   failure.displays[1].fragments.empty() &&
+                   failure.activeWindowIds.empty() &&
+                   failure.workspaceHiddenWindowIds.empty() &&
+                   failure.displays[0].taskbarHealth ==
+                       yuki::TaskbarSnapshotHealth::pending &&
+                   failure.displays[1].taskbarHealth ==
+                       yuki::TaskbarSnapshotHealth::recovered,
+               "capture failure discards stale windows and selects ground fallback per display");
+
+    std::vector<yuki::WindowSceneInput> ordered = {
+        makeWindowSceneInput(102, {30.0f, 10.0f, 60.0f, 50.0f}, 2),
+        makeWindowSceneInput(101, {10.0f, 20.0f, 90.0f, 80.0f}, 1)};
+    std::vector<yuki::WindowSceneInput> reversed = ordered;
+    std::reverse(reversed.begin(), reversed.end());
+    const auto replayOne = yuki::BuildWindowScene(
+        {{{1}, {100.0f, 100.0f}}},
+        ordered,
+        yuki::SnapshotHealth::healthy);
+    const auto replayTwo = yuki::BuildWindowScene(
+        {{{1}, {100.0f, 100.0f}}},
+        reversed,
+        yuki::SnapshotHealth::healthy);
+    test.check(replayOne == replayTwo,
+               "explicit Z order gives deterministic output independent of enumeration storage order");
+}
+
 void testReplay(TestContext &test)
 {
     auto scene = makeScene();
@@ -1505,6 +2006,9 @@ int main()
     testForces(test);
     testCollisionLifecycleAndRespawn(test);
     testCarrierTangentGeometry(test);
+    testWindowSceneIntervals(test);
+    testWindowSceneOcclusion(test);
+    testWindowSceneDisplaysAndModes(test);
     testReplay(test);
     return test.finish();
 }

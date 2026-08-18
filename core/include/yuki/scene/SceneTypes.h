@@ -16,6 +16,17 @@ struct DisplayId
                                      const DisplayId &) = default;
 };
 
+// A platform provider owns the lifetime rules behind this value. A native
+// handle alone is not stable because operating systems may reuse it after a
+// window is destroyed.
+struct WindowId
+{
+    std::uint64_t value = 0;
+
+    friend constexpr bool operator==(const WindowId &,
+                                     const WindowId &) = default;
+};
+
 struct CarrierId
 {
     std::uint64_t value = 0;
@@ -76,16 +87,27 @@ struct CarrierSurface
     bool      canCarrySnow = true;
 };
 
-// This name lets a platform provider describe its one-to-one M2 conversion
-// without introducing a second representation. Visibility splitting belongs
-// to M4 and is intentionally absent here.
-using WindowFragmentSnapshot = CarrierSurface;
-
 struct PointerSample
 {
     bool      valid = false;
     DisplayId displayId;
     Vec2      position;
+};
+
+enum class WindowPresence : std::uint8_t
+{
+    active,
+    workspaceHidden,
+    retired,
+};
+
+struct WindowStateSnapshot
+{
+    WindowId id;
+    WindowPresence presence = WindowPresence::active;
+
+    friend constexpr bool operator==(const WindowStateSnapshot &,
+                                     const WindowStateSnapshot &) = default;
 };
 
 struct DesktopSnapshot
@@ -99,6 +121,10 @@ struct DesktopSnapshot
     // The M2 legacy provider supplies carriers front-to-back. SceneTracker
     // preserves that order one-to-one.
     std::vector<CarrierSurface>  carriers;
+    // False means the platform failed to produce an atomic window
+    // observation; consumers must retain their last-known identity state.
+    bool                         windowObservationValid = false;
+    std::vector<WindowStateSnapshot> windowStates;
     PointerSample                pointer;
 };
 
@@ -118,6 +144,8 @@ struct TrackedScene
     std::vector<DisplaySnapshot> displays;
     std::vector<DisplayTransition> displayTransitions;
     std::vector<CarrierSurface>  carriers;
+    bool                         windowObservationValid = false;
+    std::vector<WindowStateSnapshot> windowStates;
     PointerState                 pointer;
 };
 

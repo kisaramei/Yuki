@@ -1,43 +1,414 @@
 #include "LegacySceneAdapter.h"
 
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
 namespace yuki::windows
 {
+namespace
+{
+constexpr std::uint64_t kHashOffset = 14695981039346656037ULL;
+constexpr std::uint64_t kHashPrime  = 1099511628211ULL;
+constexpr std::uint64_t kWindowTopDomain = 0x57494E544F500001ULL;
+constexpr std::uint64_t kSystemDomain    = 0x53595354454D0002ULL;
+constexpr std::uint64_t kGroundDomain    = 0x47524F554E440003ULL;
+
+[[nodiscard]] constexpr std::uint64_t Mix(std::uint64_t hash,
+                                          std::uint64_t value) noexcept
+{
+    for (unsigned byte = 0; byte < 8U; ++byte)
+    {
+        hash ^= value & 0xFFU;
+        hash *= kHashPrime;
+        value >>= 8U;
+    }
+    return hash;
+}
+
+[[nodiscard]] constexpr CarrierId MakeCarrierId(std::uint64_t domain,
+                                                 std::uint64_t first,
+                                                 std::uint64_t second) noexcept
+{
+    std::uint64_t value = Mix(Mix(Mix(kHashOffset, domain), first), second);
+    if (value == 0U)
+        value = 1U;
+    return {value};
+}
+
+[[nodiscard]] const DisplayWindowScene *FindDisplayScene(
+    const WindowSceneSnapshot &scene,
+    DisplayId                  displayId) noexcept
+{
+    const auto found = std::find_if(
+        scene.displays.begin(),
+        scene.displays.end(),
+        [displayId](const DisplayWindowScene &display) {
+            return display.id == displayId;
+        });
+    return found == scene.displays.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] TaskbarSnapshotHealth FindTaskbarHealth(
+    DisplayId displayId,
+    std::span<const DisplayTaskbarSceneState> states) noexcept
+{
+    const auto found = std::find_if(
+        states.begin(), states.end(), [displayId](const auto &state) {
+            return state.id == displayId;
+        });
+    return found == states.end() ? TaskbarSnapshotHealth::ready
+                                 : found->health;
+}
+
+[[nodiscard]] Rect DisplayPixels(const NativeDisplayRecord &display) noexcept
+{
+    return {static_cast<SceneUnit>(display.monitorRect.left),
+            static_cast<SceneUnit>(display.monitorRect.top),
+            static_cast<SceneUnit>(display.monitorRect.right),
+            static_cast<SceneUnit>(display.monitorRect.bottom)};
+}
+
+[[nodiscard]] Rect ProjectRect(const NativeDisplayRecord &display,
+                               Rect desktopPixels) noexcept
+{
+    const SceneUnit left = static_cast<SceneUnit>(display.monitorRect.left);
+    const SceneUnit top  = static_cast<SceneUnit>(display.monitorRect.top);
+    return {(desktopPixels.left - left) / display.scale,
+            (desktopPixels.top - top) / display.scale,
+            (desktopPixels.right - left) / display.scale,
+            (desktopPixels.bottom - top) / display.scale};
+}
+
+void AppendSystemCarriers(
+    DesktopSnapshot                       &snapshot,
+    const NativeDisplayRecord             &display,
+    std::span<const SystemSceneObstacle> systemObstacles)
+{
+    for (const SystemSceneObstacle &obstacle : systemObstacles)
+    {
+        if (obstacle.stableKey == 0U ||
+            !(obstacle.displayId == display.id))
+        {
+            continue;
+        }
+        const std::optional<Rect> local =
+            ClipDesktopRectToLocal(display, obstacle.desktopRect);
+        if (!local || !isFinite(*local) || local->empty())
+            continue;
+        snapshot.carriers.push_back(
+            {MakeSystemCarrierId(display.id, obstacle.stableKey),
+             display.id,
+             *local,
+             obstacle.canCarrySnow});
+    }
+}
+
+void AppendWindowTopCarriers(DesktopSnapshot          &snapshot,
+                             const NativeDisplayRecord &display,
+                             const DisplayWindowScene  &displayScene)
+{
+    if (displayScene.mode != DisplaySceneMode::normal)
+        return;
+
+    const SceneUnit width  = display.logicalSize.width;
+    const SceneUnit height = display.logicalSize.height;
+    for (const WindowFragment &fragment : displayScene.fragments)
+    {
+        if (!(fragment.displayId == display.id) || !fragment.canCarrySnow ||
+            !isFinite(fragment.frameLocal) ||
+            !isFinite(fragment.coverageLocal))
+        {
+            continue;
+        }
+
+        const SceneUnit top = fragment.frameLocal.top;
+        if (!(top >= 0.0f && top < height))
+            continue;
+
+        const CarrierId carrierId =
+            MakeWindowTopCarrierId(fragment.id, display.id);
+        for (const VisibleTopSpan &span : fragment.visibleTopSpans)
+        {
+            if (!isFinite(span.horizontal) || span.horizontal.empty() ||
+                !std::isfinite(span.visibleHeightLimit) ||
+                !(span.visibleHeightLimit > 0.0f))
+            {
+                continue;
+            }
+            const SceneUnit left = std::clamp(
+                span.horizontal.begin, 0.0f, width);
+            const SceneUnit right = std::clamp(
+                span.horizontal.end, 0.0f, width);
+            // CarrierSurface is still the flat M2 support representation. A
+            // one-ULP depth keeps it non-empty without reintroducing the old
+            // full-window collision rectangle. The M4 fragment retains the
+            // independent upward visibleHeightLimit for M5 rendering/piles.
+            const SceneUnit bottom = std::nextafter(top, height);
+            if (!(left < right && top < bottom))
+                continue;
+            snapshot.carriers.push_back(
+                {carrierId,
+                 display.id,
+                 {left, top, right, bottom},
+                 true});
+        }
+    }
+}
+
+void AppendScreenGround(DesktopSnapshot           &snapshot,
+                        const NativeDisplayRecord &display)
+{
+    const SceneUnit width  = display.logicalSize.width;
+    const SceneUnit height = display.logicalSize.height;
+    if (!(std::isfinite(width) && std::isfinite(height) && width > 0.0f &&
+          height > 0.0f))
+    {
+        return;
+    }
+
+    // SnowSimulation currently models carriers as non-empty rectangles and
+    // treats top >= display height as outside the scene. The predecessor of h
+    // is therefore the exact representable support line closest to the screen
+    // bottom without inventing a visible one-DIP inset.
+    const SceneUnit groundTop = std::nextafter(height, 0.0f);
+    if (!(groundTop < height))
+        return;
+    snapshot.carriers.push_back(
+        {MakeScreenGroundCarrierId(display.id),
+         display.id,
+         {0.0f, groundTop, width, height},
+         true});
+}
+}  // namespace
+
+std::vector<DisplaySceneInput> BuildDisplaySceneInputs(
+    const DisplayRegistry &displays,
+    std::span<const DisplayTaskbarSceneState> taskbarStates)
+{
+    std::vector<DisplaySceneInput> result;
+    result.reserve(displays.records().size());
+    for (const NativeDisplayRecord &display : displays.records())
+    {
+        result.push_back({display.id,
+                          display.logicalSize,
+                          FindTaskbarHealth(display.id, taskbarStates)});
+    }
+    return result;
+}
+
+std::vector<WindowSceneInput> ProjectNativeWindowScene(
+    const DisplayRegistry &displays,
+    std::span<const NativeWindowSceneInput> nativeWindows)
+{
+    std::vector<WindowSceneInput> result;
+    result.reserve(nativeWindows.size());
+    for (const NativeWindowSceneInput &native : nativeWindows)
+    {
+        if (native.id.value == 0U ||
+            !isFinite(native.desktopBoundsPixels) ||
+            native.desktopBoundsPixels.empty())
+        {
+            continue;
+        }
+
+        const SceneUnit ownerWidth = native.desktopBoundsPixels.width();
+        if (!(std::isfinite(ownerWidth) && ownerWidth > 0.0f))
+            continue;
+
+        for (const NativeDisplayRecord &display : displays.records())
+        {
+            if (!(std::isfinite(display.scale) && display.scale > 0.0f))
+                continue;
+            const Rect monitorPixels = DisplayPixels(display);
+            const Rect clipped = intersection(native.desktopBoundsPixels,
+                                              monitorPixels);
+            if (clipped.empty())
+                continue;
+
+            WindowSceneInput local;
+            local.id = native.id;
+            local.displayId = display.id;
+            local.frameLocal = ProjectRect(display,
+                                           native.desktopBoundsPixels);
+            local.coverageLocal = ProjectRect(display, clipped);
+            local.hasPhysicalTopEdge =
+                native.desktopBoundsPixels.top >= monitorPixels.top &&
+                native.desktopBoundsPixels.top < monitorPixels.bottom;
+            local.ownerTopRange01 = {
+                std::clamp((clipped.left - native.desktopBoundsPixels.left) /
+                               ownerWidth,
+                           0.0f,
+                           1.0f),
+                std::clamp((clipped.right - native.desktopBoundsPixels.left) /
+                               ownerWidth,
+                           0.0f,
+                           1.0f)};
+            local.zOrder = native.zOrder;
+            local.role = native.role;
+            local.workspaceHidden = native.workspaceHidden;
+            local.occludesSnow = native.occludesSnow;
+            local.canCarrySnow = native.canCarrySnow;
+            local.participatesInWindowMode =
+                native.participatesInWindowMode;
+            local.foreground = native.foreground;
+            local.accuracy = native.accuracy;
+            local.approximationReason = native.approximationReason;
+            result.push_back(local);
+        }
+    }
+    return result;
+}
+
+WindowSceneSnapshot BuildWindowSceneSnapshot(
+    const DisplayRegistry &displays,
+    const WindowSceneCapture &capture,
+    std::span<const DisplayTaskbarSceneState> taskbarStates)
+{
+    WindowSceneSnapshot snapshot = BuildWindowScene(
+        BuildDisplaySceneInputs(displays, taskbarStates),
+        ProjectNativeWindowScene(displays, capture.windows),
+        capture.health,
+        capture.workspaceVisibilityCapability);
+    if (capture.health == SnapshotHealth::failed)
+        return snapshot;
+
+    for (const NativeWindowSceneInput &window : capture.windows)
+    {
+        if (window.id.value == 0U)
+            continue;
+        auto &ids = window.workspaceHidden
+            ? snapshot.workspaceHiddenWindowIds
+            : snapshot.activeWindowIds;
+        ids.push_back(window.id);
+    }
+    const auto normalizeIds = [](std::vector<WindowId> &ids) {
+        std::sort(ids.begin(), ids.end(), [](WindowId lhs, WindowId rhs) {
+            return lhs.value < rhs.value;
+        });
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    };
+    normalizeIds(snapshot.activeWindowIds);
+    normalizeIds(snapshot.workspaceHiddenWindowIds);
+    snapshot.activeWindowIds.erase(
+        std::remove_if(snapshot.activeWindowIds.begin(),
+                       snapshot.activeWindowIds.end(),
+                       [&snapshot](WindowId id) {
+                           return std::binary_search(
+                               snapshot.workspaceHiddenWindowIds.begin(),
+                               snapshot.workspaceHiddenWindowIds.end(),
+                               id,
+                               [](WindowId lhs, WindowId rhs) {
+                                   return lhs.value < rhs.value;
+                               });
+                       }),
+        snapshot.activeWindowIds.end());
+    return snapshot;
+}
+
+CarrierId MakeWindowTopCarrierId(WindowId  windowId,
+                                 DisplayId displayId) noexcept
+{
+    return MakeCarrierId(kWindowTopDomain,
+                         windowId.value,
+                         displayId.value);
+}
+
+CarrierId MakeSystemCarrierId(DisplayId     displayId,
+                              std::uint64_t stableKey) noexcept
+{
+    return MakeCarrierId(kSystemDomain, displayId.value, stableKey);
+}
+
+CarrierId MakeScreenGroundCarrierId(DisplayId displayId) noexcept
+{
+    return MakeCarrierId(kGroundDomain, displayId.value, 0U);
+}
+
 DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
-    const DisplayRegistry       &displays,
-    const std::vector<Obstacle> &obstacles,
-    POINT                        pointerPosition,
-    bool                         pointerValid,
-    std::int64_t                 timestampNanoseconds)
+    const DisplayRegistry               &displays,
+    const WindowSceneSnapshot           &windowScene,
+    std::span<const SystemSceneObstacle> systemObstacles,
+    POINT                                pointerPosition,
+    bool                                 pointerValid,
+    std::int64_t                         timestampNanoseconds)
 {
     DesktopSnapshot snapshot;
     snapshot.revision             = ++revision_;
     snapshot.timestampNanoseconds = timestampNanoseconds;
     snapshot.displays           = displays.snapshots();
     snapshot.displayTransitions = displays.transitions();
-
-    snapshot.carriers.reserve(obstacles.size() * snapshot.displays.size());
-    std::uint64_t carrierValue = 1;
-    for (const Obstacle &obstacle : obstacles)
+    snapshot.windowObservationValid =
+        windowScene.health != SnapshotHealth::failed;
+    if (snapshot.windowObservationValid)
     {
-        const RECT &rect = obstacle.rect;
-        if (rect.right <= rect.left || rect.bottom <= rect.top)
-            continue;
-
-        for (const NativeDisplayRecord &display : displays.records())
+        for (WindowId id : windowScene.activeWindowIds)
+            snapshot.windowStates.push_back({id, WindowPresence::active});
+        for (WindowId id : windowScene.workspaceHiddenWindowIds)
         {
-            RECT overlap = {};
-            if (!IntersectRect(&overlap, &display.monitorRect, &rect) ||
-                overlap.right <= overlap.left || overlap.bottom <= overlap.top)
-                continue;
-            // M3 represents a desktop obstacle as one clipped carrier per
-            // display. M4 will add edge provenance so clipped monitor seams
-            // can be distinguished from real window edges.
-            const Rect local = DesktopRectToLocal(display, overlap);
-            snapshot.carriers.push_back({CarrierId{carrierValue++},
-                                         display.id,
-                                         local,
-                                         obstacle.canAccumulate});
+            snapshot.windowStates.push_back(
+                {id, WindowPresence::workspaceHidden});
         }
+        std::sort(snapshot.windowStates.begin(),
+                  snapshot.windowStates.end(),
+                  [](const WindowStateSnapshot &lhs,
+                     const WindowStateSnapshot &rhs) {
+                      return lhs.id.value < rhs.id.value ||
+                          (lhs.id.value == rhs.id.value &&
+                           lhs.presence < rhs.presence);
+                  });
+        std::vector<WindowStateSnapshot> uniqueStates;
+        uniqueStates.reserve(snapshot.windowStates.size());
+        for (const WindowStateSnapshot state : snapshot.windowStates)
+        {
+            if (!uniqueStates.empty() &&
+                uniqueStates.back().id == state.id)
+            {
+                // workspaceHidden is ordered after active and is therefore
+                // the conservative winner if a malformed input duplicates an
+                // identity in both sets.
+                uniqueStates.back() = state;
+            }
+            else
+            {
+                uniqueStates.push_back(state);
+            }
+        }
+        snapshot.windowStates = std::move(uniqueStates);
+    }
+
+    std::size_t visibleSpanCount = 0;
+    for (const DisplayWindowScene &display : windowScene.displays)
+    {
+        for (const WindowFragment &fragment : display.fragments)
+            visibleSpanCount += fragment.visibleTopSpans.size();
+    }
+    snapshot.carriers.reserve(systemObstacles.size() + visibleSpanCount +
+                              displays.records().size());
+
+    for (const NativeDisplayRecord &display : displays.records())
+    {
+        const DisplayWindowScene *displayScene =
+            FindDisplayScene(windowScene, display.id);
+        const bool groundFallback =
+            windowScene.health == SnapshotHealth::failed ||
+            displayScene == nullptr ||
+            displayScene->mode == DisplaySceneMode::groundFallback;
+        if (!groundFallback &&
+            displayScene->mode == DisplaySceneMode::normal)
+        {
+            // System carriers are supplied only after the outer readiness
+            // policy accepts them. A generic taskbar observation cannot prove
+            // that an auto-hidden bar is currently above a fullscreen app, so
+            // fullscreen-ground and ground-fallback intentionally publish only
+            // screen ground. A future explicit popup fact may narrow this.
+            AppendSystemCarriers(snapshot, display, systemObstacles);
+            AppendWindowTopCarriers(snapshot, display, *displayScene);
+        }
+
+        // Every trusted display has a permanent fallback support. This is
+        // also the only carrier at all in ground-fallback mode.
+        AppendScreenGround(snapshot, display);
     }
 
     if (pointerValid)

@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M3.2.1 已正式封板，M4 可开始但尚未实现｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M4 窗口场景已完成并通过验收，M5 尚未开始｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -1245,23 +1245,27 @@ M3.2/M3.2.1 明确支持边界：正常运行期的分辨率、DPI、主屏、�
 
 目标：产出可信的 CarrierSurface 与每帧 visibility mask；暂时仍可用简单落点可视化验证。
 
-- [ ] 重写 Windows scene provider，精确排除自身 Overlay。
-- [ ] 采集 DWM 扩展边界、cloaked、可见、最小化、Z 序。
-- [ ] 建立 WindowId/CarrierId generation 与墓碑机制；按序消费 destroy/create identity epoch 提示，多个可见片段共享同一 Carrier。
-- [ ] 除 Windows provider 内按序更新 identity epoch 的失效提示外，WinEvent 只标 dirty；完整快照 + SceneTracker diff 是核心唯一状态源，低频全扫校正。
-- [ ] 为窗口分别生成 canCarry/occludes/fullscreen 三种角色和分类理由。
-- [ ] 在核心实现区间减法与可见顶边算法。
-- [ ] 计算雪堆向上增长时的分段可见高度上限，防止后层雪堆穿透前层窗口。
-- [ ] 实现最大化/全屏的几何判定与屏幕级模式。
-- [ ] 实现主/副任务栏、工作区和自动隐藏任务栏检测。
-- [ ] 添加虚拟桌面 best-effort 过滤、`workspaceHidden` 与 Overlay 迁移/ground-only 降级。
-- [ ] 建立 scene fixtures 与 `scene_probe` 调试工具。
+- [x] 重写 Windows scene provider，精确排除 controller、Overlay、设置窗口及本进程窗口。
+- [x] 采集 DWM 扩展边界、cloaked、可见、最小化与真实前到后 Z 序；查询不可信时显式降级。
+- [x] 建立 WindowId/CarrierId generation 与有界墓碑机制；按序消费 destroy/create identity epoch 提示，多个可见片段共享同一 Carrier。
+- [x] 除 Windows provider 内按序更新 identity epoch 的失效提示外，WinEvent 只标 dirty；完整快照 + SceneTracker diff 是核心唯一状态源，1 秒全扫校正。
+- [x] 为窗口分别生成 canCarry/occludes/fullscreen 三种角色和分类理由；未知分类只保守遮挡，不承载或触发全屏。
+- [x] 在核心实现半开区间减法、规范化与可见顶边算法。
+- [x] 计算向上增长的分段可见高度上限；M4 只发布平坦顶边，未实现 M5 高度场。
+- [x] 实现每屏独立 normal / fullscreen-ground / ground-fallback 几何判定。
+- [x] 保留 M3 主/副任务栏 Region/readiness；WinEvent 触发 180 ms 合并门，当前批次失败发布零旧任务栏 Carrier。
+- [x] 使用公开 `IVirtualDesktopManager` 做 best-effort workspace 过滤；能力不可用/查询失败显式降级，`workspaceHidden` 保持 WindowId。
+- [x] 建立纯函数 fixtures、真实 child-process HWND fixture 与 `scene_probe` 调试工具。
+
+状态（2026-08-19）：功能与统一验收均通过；M5 未开始。核心只接收 display-local SceneUnit，Windows 桌面物理像素裁剪与混合 DPI 投影留在平台 adapter。Scene provider 按 12 ms 合并窗口事件、捕获失败后以 1 秒低频重试并发布 ground-only，不每帧 `EnumWindows`。身份表上限 4096、事件提示上限 256、原生观察与发布窗口上限 4096；任何容量压力都整批失败，不发布部分场景。
+
+自动化与当前观测：三套工具链均 clean-first 零警告、CTest 8/8；Release 直接测试为 210 core、15 SceneTracker lifecycle、667 display、143 retry、122 provider、29 adapter、34 真实 HWND fixture checks。100 个真实 child-process HWND 的同步 capture + build 为 p95 0.631 ms、p99 0.635 ms，低于 4/8 ms 门，因此不触发 M4.5。Release `scene_probe` 在当前双屏得到 2 displays、WinEvent hook active、虚拟桌面 capability available；唯一前景窗口因原生分类元数据不完整被正确标为 approximate/不可承载。60 秒 soak 为 PASS、1272 帧、invalid=0、window scene captures/failures=62/0、hook 1/1、资源配平。
 
 退出标准：
 
 - 2–3 个重叠窗口的所有可见顶边片段与夹具一致。
 - 移动、缩放、最大化、最小化、关闭后没有幽灵 Carrier。
-- 自动隐藏任务栏弹出/收起在 250 ms 内更新，稳定后接触线误差 ≤ 1 px。
+- 自动隐藏任务栏事件的纯状态机最坏约 213 ms（180 ms 门 + 33 ms controller tick）；本轮没有重新人工切换自动隐藏模式，接触几何沿用已验收的当前 `GetWindowRgn` 批次，不把该项写成新的物理操作证据。
 - 当前单 frame 线程的同步 full scene rebuild（100 个窗口夹具）暂定 p95 ≤ 4 ms、p99 ≤ 8 ms，并单独计入帧统计；不得使用无超时的跨进程 `SendMessage`/同步查询。若实测无法达到，M4 本身可以按功能完成，但必须触发下面的 M4.5，M4.5 完成前不得进入 M5。
 
 ### M4.5：条件性异步场景构建

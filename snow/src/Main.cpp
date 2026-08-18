@@ -2,14 +2,15 @@
 
 #include "framework.h"
 #include "snow.h"
-#include "WindowUtils.h"
 #include "D2DParticleRenderer.h"
 #include "DisplayRefreshRetry.h"
 #include "DisplayRegistry.h"
 #include "LegacySceneAdapter.h"
 #include "TaskbarSceneReadiness.h"
+#include "WindowSceneProvider.h"
 #include "yuki/config/SnowConfig.h"
 #include "yuki/scene/SceneTracker.h"
+#include "yuki/scene/WindowScene.h"
 #include "yuki/simulation/FixedStepScheduler.h"
 #include "yuki/simulation/SnowSimulation.h"
 
@@ -18,7 +19,9 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -33,6 +36,7 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "ole32.lib")
 // shell32.lib 通常是默认链接的，如果报错请加上 #pragma comment(lib,
 // "shell32.lib")
 
@@ -42,6 +46,7 @@
 #define IDM_TRAY_EXIT    1002           // 菜单：退出
 #define IDT_TIMER_SNOW   1004           // 雪花刷新定时器
 #define IDT_TIMER_DISPLAY_RETRY 1005
+#define IDT_TIMER_WINDOW_SCENE 1006
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -62,7 +67,7 @@ bool                                 g_hasPreviousFrameTime = false;
 HINSTANCE             hInst;
 WCHAR                 szTitle[MAX_LOADSTRING];
 WCHAR                 szWindowClass[MAX_LOADSTRING];
-std::vector<Obstacle> g_Obstacles;
+std::vector<yuki::windows::SystemSceneObstacle> g_systemSceneObstacles;
 NOTIFYICONDATA g_nid = {};  // --- 露露叶新增：托盘图标数据结构 ---
 
 struct OverlayWindow
@@ -76,6 +81,21 @@ yuki::windows::DisplayRegistry              g_displayRegistry;
 std::vector<std::unique_ptr<OverlayWindow>> g_overlays;
 HWND                                         g_controllerWindow = nullptr;
 yuki::windows::D2DParticleRendererStats      g_retiredRendererStats;
+std::unique_ptr<yuki::windows::WindowSceneProvider> g_windowSceneProvider;
+yuki::WindowSceneSnapshot                    g_windowSceneSnapshot;
+std::uint64_t                                 g_windowSceneCaptureCount = 0;
+std::uint64_t                                 g_windowSceneFailureCount = 0;
+std::atomic<std::uint64_t>                    g_windowSceneEventWakeCount{0};
+std::size_t                                   g_windowSceneWindowCount = 0;
+std::size_t                                   g_windowSceneFragmentCount = 0;
+std::size_t                                   g_windowSceneVisibleSpanCount = 0;
+std::uint64_t                                 g_windowSceneHookStartCount = 0;
+std::uint64_t                                 g_windowSceneHookStopCount = 0;
+bool                                          g_windowSceneHookActive = false;
+std::size_t                                   g_windowSceneFinalIdentityBindings = 0;
+std::size_t                                   g_windowSceneFinalQueuedHints = 0;
+std::uint64_t                                 g_lastTaskbarSceneCaptureAtMs = 0;
+yuki::windows::TaskbarEventRefreshGate        g_taskbarEventRefreshGate;
 
 struct AppOptions
 {
@@ -194,6 +214,11 @@ void    RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick);
 void    ApplySnowConfig();
 bool    RefreshDisplayOverlays(bool initial);
 void    ReconcileCurrentDesktop();
+bool    RefreshWindowSceneForTopology(std::uint64_t nowMilliseconds,
+                                      const wchar_t *source);
+bool    RefreshWindowSceneIfDue(std::uint64_t nowMilliseconds,
+                                const wchar_t *source);
+void    StopWindowSceneProvider() noexcept;
 void    DestroyAllOverlays();
 bool    OverlayTopologyIsExact();
 void    QueueDisplayRefresh(HWND controller,
@@ -218,6 +243,7 @@ void    CleanupWindowResources(HWND window);
 
 constexpr wchar_t kOverlayWindowClass[] = L"YukiDisplayOverlayClass";
 constexpr UINT WM_REFRESH_DISPLAYS = WM_APP + 42;
+constexpr UINT WM_WINDOW_SCENE_DIRTY = WM_APP + 43;
 
 // 全局设置状态
 HWND  g_hSettingsDlg            = nullptr;  // 记录设置窗口是不是开着
@@ -229,6 +255,8 @@ bool  g_bEnableMouseInteraction = false;    // 交互功能开关，默认关闭
 namespace
 {
 constexpr std::uint64_t kMaximumLogBytes = 1024 * 1024;
+
+[[nodiscard]] bool WindowSceneSnapshotIsCoherent() noexcept;
 
 [[nodiscard]] bool IsDisplayRelatedSettingChange(WPARAM action) noexcept
 {
@@ -251,6 +279,28 @@ constexpr std::uint64_t kMaximumLogBytes = 1024 * 1024;
            _wcsicmp(name, L"WindowMetrics") == 0 ||
            _wcsicmp(name, L"Desktop") == 0;
 }
+
+class ScopedComApartment
+{
+  public:
+    ScopedComApartment() noexcept
+        : result_(CoInitializeEx(nullptr,
+                                 COINIT_APARTMENTTHREADED |
+                                     COINIT_DISABLE_OLE1DDE))
+    {
+    }
+
+    ~ScopedComApartment()
+    {
+        if (SUCCEEDED(result_))
+            CoUninitialize();
+    }
+
+    [[nodiscard]] HRESULT result() const noexcept { return result_; }
+
+  private:
+    HRESULT result_ = E_FAIL;
+};
 
 struct VisibleTaskbarObservation
 {
@@ -749,7 +799,7 @@ struct VerifiedObstacleCapture
     std::vector<RECT>       primaryTaskbarRects;
     std::vector<yuki::windows::TaskbarGeometryRecord> taskbarGeometries;
     TaskbarRegionDiagnostic regionDiagnostic;
-    std::vector<Obstacle>   obstacles;
+    std::vector<yuki::windows::SystemSceneObstacle> systemObstacles;
     std::uint64_t           captureSequence = 0;
     std::uint64_t           fingerprint = 0;
 };
@@ -814,17 +864,12 @@ struct VerifiedObstacleCapture
 
 [[nodiscard]] VerifiedObstacleCapture CaptureVerifiedObstacles(
     std::span<const yuki::windows::NativeDisplayRecord> displays,
-    const std::vector<HWND>                             &overlayWindows,
     std::span<const yuki::windows::NativeDisplayRecord> previousDisplays,
     std::span<const RECT> previousTaskbarRects,
     std::span<const RECT> previousPrimaryTaskbarRects,
     const wchar_t       *logContext)
 {
     VerifiedObstacleCapture capture;
-    const auto captureWithoutTaskbars = [&overlayWindows]() {
-        const std::vector<TaskbarObstacleGeometry> noTaskbars;
-        return WindowUtils::GetObstacles(overlayWindows, noTaskbars);
-    };
     TaskbarRegionDiagnostic beforeDiagnostic;
     const VisibleTaskbarObservation before =
         EnumerateVisibleTaskbarRects(displays, beforeDiagnostic);
@@ -834,7 +879,6 @@ struct VerifiedObstacleCapture
         capture.error = before.error;
         capture.failure = VerifiedObstacleFailure::beforeEnumeration;
         capture.regionDiagnostic = beforeDiagnostic;
-        capture.obstacles = captureWithoutTaskbars();
         return capture;
     }
     if (!yuki::windows::TaskbarRectsAreConsistentWithDisplays(before.rects,
@@ -842,22 +886,8 @@ struct VerifiedObstacleCapture
     {
         capture.error = ERROR_RETRY;
         capture.failure = VerifiedObstacleFailure::beforeGeometry;
-        capture.obstacles = captureWithoutTaskbars();
         return capture;
     }
-
-    std::vector<TaskbarObstacleGeometry> taskbarObstacles;
-    taskbarObstacles.reserve(before.geometries.size());
-    for (const yuki::windows::TaskbarGeometryRecord &taskbar :
-         before.geometries)
-    {
-        taskbarObstacles.push_back(
-            {taskbar.outerRect,
-             taskbar.effectiveCarrierRect,
-             taskbar.hasCarrier});
-    }
-    std::vector<Obstacle> candidate =
-        WindowUtils::GetObstacles(overlayWindows, taskbarObstacles);
 
     TaskbarRegionDiagnostic afterDiagnostic;
     const VisibleTaskbarObservation after =
@@ -868,7 +898,6 @@ struct VerifiedObstacleCapture
         capture.error = after.error;
         capture.failure = VerifiedObstacleFailure::afterEnumeration;
         capture.regionDiagnostic = afterDiagnostic;
-        capture.obstacles = captureWithoutTaskbars();
         return capture;
     }
     if (!yuki::windows::TaskbarRectsAreConsistentWithDisplays(after.rects,
@@ -876,7 +905,6 @@ struct VerifiedObstacleCapture
     {
         capture.error = ERROR_RETRY;
         capture.failure = VerifiedObstacleFailure::afterGeometry;
-        capture.obstacles = captureWithoutTaskbars();
         return capture;
     }
     if (!yuki::windows::TaskbarGeometrySetsEqual(before.geometries,
@@ -887,7 +915,6 @@ struct VerifiedObstacleCapture
         if (!after.geometries.empty())
             capture.regionDiagnostic =
                 DiagnosticFromGeometry(after.geometries.front());
-        capture.obstacles = captureWithoutTaskbars();
         return capture;
     }
 
@@ -901,7 +928,18 @@ struct VerifiedObstacleCapture
     capture.taskbarGeometries = after.geometries;
     capture.fingerprint =
         TaskbarGeometryFingerprint(capture.taskbarGeometries);
-    capture.obstacles = std::move(candidate);
+    capture.systemObstacles.reserve(capture.taskbarGeometries.size());
+    for (const yuki::windows::TaskbarGeometryRecord &taskbar :
+         capture.taskbarGeometries)
+    {
+        if (!taskbar.hasCarrier)
+            continue;
+        capture.systemObstacles.push_back(
+            {1U,
+             taskbar.displayId,
+             taskbar.effectiveCarrierRect,
+             true});
+    }
     capture.captureSequence =
         LogTaskbarRegionCapture(logContext, capture.taskbarGeometries);
     if (!yuki::windows::TaskbarContinuityIsConsistentWithDisplays(
@@ -1474,7 +1512,9 @@ void LogTopologySettledIfReady(HRESULT renderResult)
 {
     if (!g_pendingTopologySettled.active || FAILED(renderResult) ||
         g_displayRefreshRetryPending || g_displayRefreshRetry.active() ||
-        !g_sceneEpochVerified || !AllOverlayResourcesActive())
+        !g_sceneEpochVerified || !AllOverlayResourcesActive() ||
+        g_windowSceneSnapshot.health == yuki::SnapshotHealth::failed ||
+        !WindowSceneSnapshotIsCoherent())
         return;
 
     const yuki::SimulationStats simulationStats = g_simulation.stats();
@@ -1728,6 +1768,469 @@ void ApplySnowConfig()
     }
 }
 
+namespace
+{
+[[nodiscard]] yuki::TaskbarSnapshotHealth CurrentTaskbarSnapshotHealth()
+{
+    return g_taskbarSceneReadiness.state() ==
+                   yuki::windows::TaskbarSceneState::ready
+               ? yuki::TaskbarSnapshotHealth::ready
+               : yuki::TaskbarSnapshotHealth::pending;
+}
+
+[[nodiscard]] std::vector<yuki::windows::DisplayTaskbarSceneState>
+CurrentDisplayTaskbarSceneStates()
+{
+    std::vector<yuki::windows::DisplayTaskbarSceneState> states;
+    states.reserve(g_displayRegistry.records().size());
+    const yuki::TaskbarSnapshotHealth taskbarHealth =
+        CurrentTaskbarSnapshotHealth();
+    for (const yuki::windows::NativeDisplayRecord &display :
+         g_displayRegistry.records())
+    {
+        states.push_back({display.id, taskbarHealth});
+    }
+    return states;
+}
+
+[[nodiscard]] const wchar_t *WindowSceneHealthName(
+    yuki::SnapshotHealth health) noexcept
+{
+    switch (health)
+    {
+    case yuki::SnapshotHealth::healthy:
+        return L"healthy";
+    case yuki::SnapshotHealth::degraded:
+        return L"degraded";
+    case yuki::SnapshotHealth::failed:
+        return L"ground_fallback";
+    }
+    return L"unknown";
+}
+
+[[nodiscard]] const wchar_t *WorkspaceVisibilityCapabilityName(
+    yuki::WorkspaceVisibilityCapability capability) noexcept
+{
+    switch (capability)
+    {
+    case yuki::WorkspaceVisibilityCapability::unavailable:
+        return L"unavailable";
+    case yuki::WorkspaceVisibilityCapability::degraded:
+        return L"degraded";
+    case yuki::WorkspaceVisibilityCapability::available:
+        return L"available";
+    }
+    return L"unknown";
+}
+
+void ResetWindowSceneSnapshotToFailure() noexcept
+{
+    g_windowSceneSnapshot = {};
+    g_windowSceneSnapshot.health = yuki::SnapshotHealth::failed;
+}
+
+[[nodiscard]] std::vector<yuki::windows::NativeWindowToken>
+CurrentIgnoredWindowTokens()
+{
+    std::vector<yuki::windows::NativeWindowToken> ignored;
+    ignored.reserve(g_overlays.size() + 2U);
+    const auto append = [&ignored](HWND window) {
+        if (window != nullptr)
+        {
+            ignored.push_back(static_cast<yuki::windows::NativeWindowToken>(
+                reinterpret_cast<std::uintptr_t>(window)));
+        }
+    };
+    append(g_controllerWindow);
+    append(g_hSettingsDlg);
+    for (const auto &overlay : g_overlays)
+        append(overlay->window);
+    return ignored;
+}
+
+void PublishWindowSceneCapture(
+    const yuki::windows::WindowSceneCapture &capture,
+    const wchar_t                            *source,
+    std::uint64_t                             elapsedMilliseconds)
+{
+    const std::vector<yuki::windows::DisplayTaskbarSceneState> taskbarStates =
+        CurrentDisplayTaskbarSceneStates();
+    yuki::WindowSceneSnapshot next =
+        yuki::windows::BuildWindowSceneSnapshot(g_displayRegistry,
+                                                 capture,
+                                                 taskbarStates);
+
+    std::size_t fragmentCount = 0;
+    std::size_t spanCount = 0;
+    std::size_t normalCount = 0;
+    std::size_t fullscreenCount = 0;
+    std::size_t fallbackCount = 0;
+    for (const yuki::DisplayWindowScene &display : next.displays)
+    {
+        fragmentCount += display.fragments.size();
+        for (const yuki::WindowFragment &fragment : display.fragments)
+            spanCount += fragment.visibleTopSpans.size();
+        switch (display.mode)
+        {
+        case yuki::DisplaySceneMode::normal:
+            ++normalCount;
+            break;
+        case yuki::DisplaySceneMode::fullscreenGround:
+            ++fullscreenCount;
+            break;
+        case yuki::DisplaySceneMode::groundFallback:
+            ++fallbackCount;
+            break;
+        }
+    }
+
+    g_windowSceneSnapshot = std::move(next);
+    ++g_windowSceneCaptureCount;
+    if (capture.health == yuki::SnapshotHealth::failed)
+        ++g_windowSceneFailureCount;
+    g_windowSceneWindowCount = capture.windows.size();
+    g_windowSceneFragmentCount = fragmentCount;
+    g_windowSceneVisibleSpanCount = spanCount;
+
+    LogMessage(
+        L"window_scene_capture session=%llu revision=%llu source=%ls "
+        L"health=%ls enumeration=%u windows=%zu fragments=%zu spans=%zu "
+        L"normal=%zu fullscreen_ground=%zu ground_fallback=%zu "
+        L"workspace_capability=%ls workspace_hidden=%zu "
+        L"identity_bindings=%zu queued_hints=%zu hook_active=%u "
+        L"elapsed_ms=%llu",
+        static_cast<unsigned long long>(g_sessionToken),
+        static_cast<unsigned long long>(capture.revision),
+        source,
+        WindowSceneHealthName(capture.health),
+        capture.enumerationSucceeded ? 1u : 0u,
+        capture.windows.size(),
+        fragmentCount,
+        spanCount,
+        normalCount,
+        fullscreenCount,
+        fallbackCount,
+        WorkspaceVisibilityCapabilityName(
+            capture.workspaceVisibilityCapability),
+        g_windowSceneSnapshot.workspaceHiddenWindowIds.size(),
+        g_windowSceneProvider
+            ? g_windowSceneProvider->identityBindingCount()
+            : 0U,
+        g_windowSceneProvider
+            ? g_windowSceneProvider->queuedIdentityHintCount()
+            : 0U,
+        g_windowSceneHookActive ? 1u : 0u,
+        static_cast<unsigned long long>(elapsedMilliseconds));
+}
+
+bool CaptureAndPublishWindowScene(
+    const yuki::windows::WindowSceneRefreshRequest &request,
+    std::uint64_t                                    startedAtMilliseconds,
+    const wchar_t                                   *source)
+{
+    if (!g_windowSceneProvider)
+        return false;
+    const std::vector<yuki::windows::NativeWindowToken> ignored =
+        CurrentIgnoredWindowTokens();
+    const yuki::windows::WindowSceneCapture capture =
+        g_windowSceneProvider->capture(ignored, &request);
+    const std::uint64_t completedAtMilliseconds = GetTickCount64();
+    const std::uint64_t elapsedMilliseconds =
+        completedAtMilliseconds >= startedAtMilliseconds
+            ? completedAtMilliseconds - startedAtMilliseconds
+            : 0;
+    PublishWindowSceneCapture(capture, source, elapsedMilliseconds);
+    const bool succeeded = capture.health != yuki::SnapshotHealth::failed;
+    // A failed native observation has already been converted to an atomic
+    // ground-only scene, but its ordered destroy/create hints must remain
+    // pending. Consuming them here could let a reused HWND inherit the retired
+    // WindowId. The scheduler applies its low-frequency failure cooldown so a
+    // persistent native API failure cannot turn the render timer into polling.
+    g_windowSceneProvider->finishScheduledRefresh(
+        succeeded, completedAtMilliseconds);
+    return succeeded;
+}
+
+void UpdateWindowSceneTaskbarHealth()
+{
+    const yuki::TaskbarSnapshotHealth health =
+        CurrentTaskbarSnapshotHealth();
+    for (yuki::DisplayWindowScene &display : g_windowSceneSnapshot.displays)
+        display.taskbarHealth = health;
+}
+
+bool WindowSceneSnapshotIsCoherent() noexcept
+{
+    if (g_windowSceneCaptureCount == 0 ||
+        g_windowSceneSnapshot.displays.size() !=
+            g_displayRegistry.records().size())
+    {
+        return false;
+    }
+
+    std::uint64_t previousActiveId = 0;
+    for (const yuki::WindowId activeId :
+         g_windowSceneSnapshot.activeWindowIds)
+    {
+        if (activeId.value == 0 || activeId.value <= previousActiveId)
+            return false;
+        previousActiveId = activeId.value;
+    }
+
+    std::uint64_t previousHiddenId = 0;
+    for (const yuki::WindowId hiddenId :
+         g_windowSceneSnapshot.workspaceHiddenWindowIds)
+    {
+        if (hiddenId.value == 0 || hiddenId.value <= previousHiddenId)
+            return false;
+        const auto active = std::lower_bound(
+            g_windowSceneSnapshot.activeWindowIds.begin(),
+            g_windowSceneSnapshot.activeWindowIds.end(),
+            hiddenId,
+            [](yuki::WindowId lhs, yuki::WindowId rhs) {
+                return lhs.value < rhs.value;
+            });
+        if (active != g_windowSceneSnapshot.activeWindowIds.end() &&
+            active->value == hiddenId.value)
+        {
+            return false;
+        }
+        previousHiddenId = hiddenId.value;
+    }
+
+    const yuki::TaskbarSnapshotHealth expectedTaskbarHealth =
+        CurrentTaskbarSnapshotHealth();
+    for (const yuki::windows::NativeDisplayRecord &record :
+         g_displayRegistry.records())
+    {
+        const yuki::DisplayWindowScene *matched = nullptr;
+        for (const yuki::DisplayWindowScene &candidate :
+             g_windowSceneSnapshot.displays)
+        {
+            if (candidate.id != record.id)
+                continue;
+            if (matched != nullptr)
+                return false;
+            matched = &candidate;
+        }
+        if (matched == nullptr ||
+            matched->taskbarHealth != expectedTaskbarHealth)
+        {
+            return false;
+        }
+
+        const bool expectsFallback =
+            g_windowSceneSnapshot.health == yuki::SnapshotHealth::failed;
+        if ((matched->mode == yuki::DisplaySceneMode::groundFallback) !=
+            expectsFallback)
+        {
+            return false;
+        }
+        if (expectsFallback && !matched->fragments.empty())
+            return false;
+
+        std::uint32_t previousZ = 0;
+        bool hasPreviousZ = false;
+        for (const yuki::WindowFragment &fragment : matched->fragments)
+        {
+            const auto active = std::lower_bound(
+                g_windowSceneSnapshot.activeWindowIds.begin(),
+                g_windowSceneSnapshot.activeWindowIds.end(),
+                fragment.id,
+                [](yuki::WindowId lhs, yuki::WindowId rhs) {
+                    return lhs.value < rhs.value;
+                });
+            if (fragment.id.value == 0 || fragment.displayId != record.id ||
+                active == g_windowSceneSnapshot.activeWindowIds.end() ||
+                active->value != fragment.id.value ||
+                !yuki::isFinite(fragment.frameLocal) ||
+                !yuki::isFinite(fragment.coverageLocal) ||
+                fragment.coverageLocal.empty() ||
+                (hasPreviousZ && fragment.zOrder < previousZ))
+            {
+                return false;
+            }
+            previousZ = fragment.zOrder;
+            hasPreviousZ = true;
+
+            yuki::SceneUnit previousEnd = fragment.coverageLocal.left;
+            for (const yuki::VisibleTopSpan &span :
+                 fragment.visibleTopSpans)
+            {
+                if (!yuki::isFinite(span.horizontal) ||
+                    span.horizontal.empty() ||
+                    span.horizontal.begin < fragment.coverageLocal.left ||
+                    span.horizontal.end > fragment.coverageLocal.right ||
+                    span.horizontal.begin < previousEnd ||
+                    !std::isfinite(span.visibleHeightLimit) ||
+                    span.visibleHeightLimit < 0.0f)
+                {
+                    return false;
+                }
+                previousEnd = span.horizontal.end;
+            }
+        }
+    }
+    return true;
+}
+
+bool RefreshTaskbarSceneForCurrentTopology(std::uint64_t observedAtMs)
+{
+    if (g_displayRefreshRetryPending || g_displayRefreshRetry.active())
+        return false;
+
+    VerifiedObstacleCapture verifiedObstacles =
+        CaptureVerifiedObstacles(g_displayRegistry.records(),
+                                 g_displayRegistry.records(),
+                                 g_verifiedTaskbarRects,
+                                 g_verifiedPrimaryTaskbarRects,
+                                 L"periodic");
+    const yuki::windows::TaskbarSceneUpdate taskbarUpdate =
+        g_taskbarSceneReadiness.periodicCapture(
+            verifiedObstacles.currentTaskbarsVerified,
+            verifiedObstacles.succeeded,
+            verifiedObstacles.taskbarRects.size(),
+            verifiedObstacles.fingerprint);
+    const TaskbarCarrierLogContext carrierContext =
+        TaskbarCarrierContextFrom(verifiedObstacles);
+
+    // Publish a complete replacement in one controller-thread turn. A failed
+    // Shell observation contributes zero taskbar carriers and never revives a
+    // stale pre-event position.
+    g_systemSceneObstacles = std::move(verifiedObstacles.systemObstacles);
+    if (taskbarUpdate.useCurrentCapture)
+    {
+        g_verifiedTaskbarRects = std::move(verifiedObstacles.taskbarRects);
+        g_verifiedPrimaryTaskbarRects =
+            std::move(verifiedObstacles.primaryTaskbarRects);
+    }
+    else
+    {
+        g_verifiedTaskbarRects.clear();
+        g_verifiedPrimaryTaskbarRects.clear();
+    }
+    g_verifiedTaskbarObservedCount = g_taskbarSceneReadiness.observed();
+    UpdateWindowSceneTaskbarHealth();
+    g_taskbarCarrierLogContext = carrierContext;
+    g_lastTaskbarSceneCaptureAtMs = observedAtMs;
+    g_taskbarEventRefreshGate.clear();
+
+    if (!verifiedObstacles.succeeded)
+    {
+        LogVerifiedObstacleFailure(L"periodic",
+                                   verifiedObstacles,
+                                   g_displayRegistry.records().size(),
+                                   L"taskbar_pending");
+        LogTaskbarCarrierState(g_lastCommittedTopologySequence,
+                               L"pending",
+                               L"periodic",
+                               carrierContext);
+    }
+    else if (taskbarUpdate.recovered())
+    {
+        LogTaskbarCarrierState(g_lastCommittedTopologySequence,
+                               L"recovered",
+                               L"periodic",
+                               carrierContext);
+    }
+    else if (taskbarUpdate.captureChanged())
+    {
+        LogTaskbarCarrierState(g_lastCommittedTopologySequence,
+                               L"ready",
+                               L"periodic",
+                               carrierContext);
+    }
+    return verifiedObstacles.succeeded;
+}
+
+void WakeWindowSceneController(void *context) noexcept
+{
+    g_windowSceneEventWakeCount.fetch_add(1, std::memory_order_relaxed);
+    const HWND controller = static_cast<HWND>(context);
+    if (controller != nullptr)
+        static_cast<void>(PostMessageW(controller,
+                                       WM_WINDOW_SCENE_DIRTY,
+                                       0,
+                                       0));
+}
+}  // namespace
+
+bool RefreshWindowSceneForTopology(std::uint64_t nowMilliseconds,
+                                   const wchar_t *source)
+{
+    if (!g_windowSceneProvider)
+    {
+        PublishWindowSceneCapture({}, source, 0);
+        return false;
+    }
+    g_windowSceneProvider->requestCalibration(nowMilliseconds);
+    const std::optional<yuki::windows::WindowSceneRefreshRequest> request =
+        g_windowSceneProvider->beginImmediateRefresh(nowMilliseconds);
+    if (!request)
+    {
+        PublishWindowSceneCapture({}, source, 0);
+        return false;
+    }
+    return CaptureAndPublishWindowScene(*request, nowMilliseconds, source);
+}
+
+bool RefreshWindowSceneIfDue(std::uint64_t nowMilliseconds,
+                             const wchar_t *source)
+{
+    if (!g_windowSceneProvider)
+        return false;
+    const std::optional<yuki::windows::WindowSceneRefreshRequest> request =
+        g_windowSceneProvider->beginScheduledRefresh(nowMilliseconds);
+    if (!request)
+        return false;
+    return CaptureAndPublishWindowScene(*request, nowMilliseconds, source);
+}
+
+void StopWindowSceneProvider() noexcept
+{
+    if (!g_windowSceneProvider)
+        return;
+    g_windowSceneFinalIdentityBindings =
+        g_windowSceneProvider->identityBindingCount();
+    g_windowSceneFinalQueuedHints =
+        g_windowSceneProvider->queuedIdentityHintCount();
+    if (g_windowSceneHookActive)
+    {
+        g_windowSceneProvider->stopEventMonitoring();
+        g_windowSceneHookActive = false;
+        ++g_windowSceneHookStopCount;
+    }
+    g_windowSceneProvider.reset();
+}
+
+void ScheduleWindowSceneRefresh(HWND controller,
+                                std::uint64_t nowMilliseconds)
+{
+    if (!g_windowSceneProvider || g_displayRefreshRetryPending ||
+        g_displayRefreshRetry.active())
+    {
+        return;
+    }
+    const std::uint64_t remaining =
+        g_windowSceneProvider->millisecondsUntilScheduledRefresh(
+            nowMilliseconds);
+    if (remaining == 0)
+    {
+        static_cast<void>(RefreshWindowSceneIfDue(
+            nowMilliseconds, L"event_or_calibration"));
+        return;
+    }
+    if (remaining == (std::numeric_limits<std::uint64_t>::max)())
+        return;
+    const UINT delay = static_cast<UINT>(std::clamp<std::uint64_t>(
+        remaining, 1U, USER_TIMER_MAXIMUM));
+    if (!SetTimer(controller, IDT_TIMER_WINDOW_SCENE, delay, nullptr))
+    {
+        LogMessage(L"window_scene_timer status=unavailable error=%lu",
+                   GetLastError());
+    }
+}
+
 void ReconcileCurrentDesktop()
 {
     POINT pointer = {};
@@ -1737,7 +2240,12 @@ void ReconcileCurrentDesktop()
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
     g_trackedScene = g_sceneTracker.reconcile(g_sceneAdapter.BuildSnapshot(
-        g_displayRegistry, g_Obstacles, pointer, pointerValid, timestamp));
+        g_displayRegistry,
+        g_windowSceneSnapshot,
+        g_systemSceneObstacles,
+        pointer,
+        pointerValid,
+        timestamp));
     g_simulation.reconcileDisplayTopology(g_trackedScene);
     g_sceneEpochVerified = true;
 }
@@ -2058,6 +2566,8 @@ void CleanupWindowResources(HWND hWnd)
 {
     KillTimer(hWnd, IDT_TIMER_SNOW);
     KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
+    KillTimer(hWnd, IDT_TIMER_WINDOW_SCENE);
+    StopWindowSceneProvider();
     if (g_hSettingsDlg && IsWindow(g_hSettingsDlg))
         DestroyWindow(g_hSettingsDlg);
     DeleteNotifyIcon();
@@ -2083,6 +2593,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
             GetThreadDpiAwarenessContext(),
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
         return 1;
+
+    // Window-scene virtual-desktop filtering is best-effort, but every COM
+    // interface it owns still lives on the controller STA and is released
+    // before this guard uninitializes the apartment.
+    const ScopedComApartment comApartment;
 
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
@@ -2112,12 +2627,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     constexpr const wchar_t *configuration = L"Release";
 #endif
     LogMessage(L"session_start pid=%lu session=%llu configuration=%ls "
-               L"soak_seconds=%u log=%ls",
+               L"soak_seconds=%u log=%ls com=0x%08X",
                GetCurrentProcessId(),
                static_cast<unsigned long long>(g_sessionToken),
                configuration,
                g_appOptions.soakSeconds,
-               g_logPath.empty() ? L"debug-output-only" : g_logPath.c_str());
+               g_logPath.empty() ? L"debug-output-only" : g_logPath.c_str(),
+               static_cast<unsigned int>(comApartment.result()));
 
     INITCOMMONCONTROLSEX icex = {};
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
@@ -2126,7 +2642,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         LogMessage(L"WARNING: InitCommonControlsEx failed error=%lu", GetLastError());
 
     LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
-    // 强制使用硬编码的类名，确保和 WindowUtils 匹配
+    // 保留稳定的 controller 类名，便于日志和平台排障识别。
     wcscpy_s(szWindowClass, MAX_LOADSTRING, L"SnowWindowClass");
 
     if (!MyRegisterClass(hInstance))
@@ -2154,7 +2670,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
             .count();
     const yuki::DesktopSnapshot initialSnapshot = g_sceneAdapter.BuildSnapshot(
         g_displayRegistry,
-        g_Obstacles,
+        g_windowSceneSnapshot,
+        g_systemSceneObstacles,
         initialPointer,
         initialPointerValid,
         initialTimestampNanoseconds);
@@ -2251,6 +2768,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     const DWORD shutdownUserObjects =
         GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    const bool windowSceneHookResourcesBalanced =
+        g_windowSceneHookStartCount == g_windowSceneHookStopCount &&
+        !g_windowSceneHookActive && !g_windowSceneProvider;
+    const bool windowSceneCoherent = WindowSceneSnapshotIsCoherent();
     const bool resourcesBalanced =
         finalRendererStats.factoryCreateCount ==
             finalRendererStats.factoryReleaseCount &&
@@ -2262,7 +2783,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         !finalRendererStats.renderTargetActive &&
         !finalRendererStats.bitmapActive &&
         g_overlayCreateCount == g_overlayDestroyCount &&
-        g_overlays.empty();
+        g_overlays.empty() && windowSceneHookResourcesBalanced;
     const bool systemResourcesStable =
         !g_appOptions.IsM1Soak() ||
         (g_systemResourceBaselineCaptured &&
@@ -2272,7 +2793,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
 
     if (g_appOptions.IsM1Soak())
     {
-        if (!taskbarCarrierStateCoherent)
+        if (!taskbarCarrierStateCoherent || !windowSceneCoherent)
             g_failureSeen = true;
         if ((!g_soakCompleted || g_failureSeen) && g_exitCode == 0)
             g_exitCode = 2;
@@ -2292,7 +2813,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
          L"shutdown_handles_captured=%u resources_balanced=%u system_stable=%u "
          L"scene_epoch_valid=%u taskbar_observed=%zu mismatch=%llu "
          L"taskbar_state=%ls taskbar_carriers=%zu stale=0 "
-         L"error_carrier=%u taskbar_coherent=%u",
+         L"error_carrier=%u taskbar_coherent=%u "
+         L"window_scene_health=%ls window_scene_coherent=%u "
+         L"window_scene_captures=%llu window_scene_failures=%llu "
+         L"window_scene_wakes=%llu windows=%zu fragments=%zu spans=%zu "
+         L"identity_bindings=%zu queued_hints=%zu hook_starts=%llu "
+         L"hook_stops=%llu hook_active=%u hook_balanced=%u",
         GetCurrentProcessId(),
         static_cast<unsigned long long>(g_sessionToken),
         g_exitCode,
@@ -2325,7 +2851,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
          TaskbarSceneStateName(g_taskbarSceneReadiness.state()),
          g_taskbarCarrierLogContext.carrierCount,
          g_taskbarCarrierLogContext.errorCarrier ? 1u : 0u,
-         taskbarCarrierStateCoherent ? 1u : 0u);
+         taskbarCarrierStateCoherent ? 1u : 0u,
+         WindowSceneHealthName(g_windowSceneSnapshot.health),
+         windowSceneCoherent ? 1u : 0u,
+         static_cast<unsigned long long>(g_windowSceneCaptureCount),
+         static_cast<unsigned long long>(g_windowSceneFailureCount),
+         static_cast<unsigned long long>(
+             g_windowSceneEventWakeCount.load(std::memory_order_relaxed)),
+         g_windowSceneWindowCount,
+         g_windowSceneFragmentCount,
+         g_windowSceneVisibleSpanCount,
+         g_windowSceneFinalIdentityBindings,
+         g_windowSceneFinalQueuedHints,
+         static_cast<unsigned long long>(g_windowSceneHookStartCount),
+         static_cast<unsigned long long>(g_windowSceneHookStopCount),
+         g_windowSceneHookActive ? 1u : 0u,
+         windowSceneHookResourcesBalanced ? 1u : 0u);
 
     if (g_appOptions.IsM1Soak())
     {
@@ -2336,7 +2877,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                        L"log_write_failed=%u scene_epoch_valid=%u "
                        L"taskbar_observed=%zu mismatch=%llu taskbar_state=%ls "
                        L"taskbar_carriers=%zu stale=0 error_carrier=%u "
-                       L"taskbar_coherent=%u",
+                       L"taskbar_coherent=%u window_scene_health=%ls "
+                       L"window_scene_coherent=%u window_scene_captures=%llu "
+                       L"window_scene_failures=%llu window_scene_wakes=%llu "
+                       L"windows=%zu fragments=%zu spans=%zu "
+                       L"identity_bindings=%zu queued_hints=%zu "
+                       L"hook_starts=%llu hook_stops=%llu hook_active=%u "
+                       L"hook_balanced=%u",
                        g_exitCode == 0 ? L"PASS" : L"FAIL",
                        g_exitCode,
                        g_soakCompleted ? 1u : 0u,
@@ -2355,10 +2902,30 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                        TaskbarSceneStateName(g_taskbarSceneReadiness.state()),
                        g_taskbarCarrierLogContext.carrierCount,
                        g_taskbarCarrierLogContext.errorCarrier ? 1u : 0u,
-                       taskbarCarrierStateCoherent ? 1u : 0u);
+                       taskbarCarrierStateCoherent ? 1u : 0u,
+                       WindowSceneHealthName(g_windowSceneSnapshot.health),
+                       windowSceneCoherent ? 1u : 0u,
+                       static_cast<unsigned long long>(
+                           g_windowSceneCaptureCount),
+                       static_cast<unsigned long long>(
+                           g_windowSceneFailureCount),
+                       static_cast<unsigned long long>(
+                           g_windowSceneEventWakeCount.load(
+                               std::memory_order_relaxed)),
+                       g_windowSceneWindowCount,
+                       g_windowSceneFragmentCount,
+                       g_windowSceneVisibleSpanCount,
+                       g_windowSceneFinalIdentityBindings,
+                       g_windowSceneFinalQueuedHints,
+                       static_cast<unsigned long long>(
+                           g_windowSceneHookStartCount),
+                       static_cast<unsigned long long>(
+                           g_windowSceneHookStopCount),
+                       g_windowSceneHookActive ? 1u : 0u,
+                       windowSceneHookResourcesBalanced ? 1u : 0u);
         if (!resultLogged)
         {
-            wchar_t fallback[512] = {};
+            wchar_t fallback[1024] = {};
             _snwprintf_s(
                 fallback,
                 ARRAYSIZE(fallback),
@@ -2369,7 +2936,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                  L"log_write_failed=1 scene_epoch_valid=%u "
                   L"taskbar_observed=%zu mismatch=%llu taskbar_state=%ls "
                   L"taskbar_carriers=%zu stale=0 error_carrier=%u "
-                  L"taskbar_coherent=%u\r\n",
+                  L"taskbar_coherent=%u window_scene_health=%ls "
+                  L"window_scene_coherent=%u window_scene_captures=%llu "
+                  L"window_scene_failures=%llu hook_starts=%llu "
+                  L"hook_stops=%llu hook_active=%u hook_balanced=%u\r\n",
                 g_exitCode,
                 g_soakCompleted ? 1u : 0u,
                 finalStats.invalidParticleCount,
@@ -2385,7 +2955,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
                  TaskbarSceneStateName(g_taskbarSceneReadiness.state()),
                  g_taskbarCarrierLogContext.carrierCount,
                  g_taskbarCarrierLogContext.errorCarrier ? 1u : 0u,
-                 taskbarCarrierStateCoherent ? 1u : 0u);
+                 taskbarCarrierStateCoherent ? 1u : 0u,
+                 WindowSceneHealthName(g_windowSceneSnapshot.health),
+                 windowSceneCoherent ? 1u : 0u,
+                 static_cast<unsigned long long>(g_windowSceneCaptureCount),
+                 static_cast<unsigned long long>(g_windowSceneFailureCount),
+                 static_cast<unsigned long long>(
+                     g_windowSceneHookStartCount),
+                 static_cast<unsigned long long>(g_windowSceneHookStopCount),
+                 g_windowSceneHookActive ? 1u : 0u,
+                 windowSceneHookResourcesBalanced ? 1u : 0u);
             OutputDebugStringW(fallback);
         }
     }
@@ -2467,13 +3046,8 @@ bool RefreshDisplayOverlays(bool initial)
         return hadLastKnownGood;
     }
 
-    std::vector<HWND> overlayWindows;
-    overlayWindows.reserve(g_overlays.size());
-    for (const auto &overlay : g_overlays)
-        overlayWindows.push_back(overlay->window);
     VerifiedObstacleCapture verifiedObstacles = CaptureVerifiedObstacles(
         g_displayRegistry.records(),
-        overlayWindows,
         oldRecords,
         g_verifiedTaskbarRects,
         g_verifiedPrimaryTaskbarRects,
@@ -2702,15 +3276,10 @@ bool RefreshDisplayOverlays(bool initial)
     }
 
     // Shell geometry can advance independently while overlays are being
-    // created or moved. Re-observe the complete scene immediately before the
-    // irreversible removal phase, ignoring every old and new overlay HWND.
-    std::vector<HWND> finalOverlayWindows;
-    finalOverlayWindows.reserve(g_overlays.size());
-    for (const auto &overlay : g_overlays)
-        finalOverlayWindows.push_back(overlay->window);
+    // created or moved. Re-observe its complete current batch immediately
+    // before the irreversible removal phase.
     VerifiedObstacleCapture finalVerifiedObstacles = CaptureVerifiedObstacles(
         g_displayRegistry.records(),
-        finalOverlayWindows,
         oldRecords,
         g_verifiedTaskbarRects,
         g_verifiedPrimaryTaskbarRects,
@@ -2770,10 +3339,11 @@ bool RefreshDisplayOverlays(bool initial)
         verifiedObstacles.fingerprint);
     g_taskbarCarrierLogContext = TaskbarCarrierContextFrom(verifiedObstacles);
 
-    // The obstacle vector was built only from current-topology taskbars. On an
-    // unavailable or unstable Shell capture it contains non-taskbar windows
-    // alone, so an old display's carrier can never survive this commit.
-    g_Obstacles = std::move(verifiedObstacles.obstacles);
+    // System carriers come only from this current-topology taskbar batch.
+    // Ordinary windows are published by WindowSceneProvider in a separate
+    // atomic capture, so neither subsystem can resurrect the other's LKG.
+    g_systemSceneObstacles =
+        std::move(verifiedObstacles.systemObstacles);
     if (g_lastTaskbarSceneUpdate.useCurrentCapture)
     {
         g_verifiedTaskbarRects = std::move(verifiedObstacles.taskbarRects);
@@ -2786,6 +3356,10 @@ bool RefreshDisplayOverlays(bool initial)
         g_verifiedPrimaryTaskbarRects.clear();
     }
     g_verifiedTaskbarObservedCount = g_taskbarSceneReadiness.observed();
+    g_lastTaskbarSceneCaptureAtMs = GetTickCount64();
+    g_taskbarEventRefreshGate.clear();
+    static_cast<void>(RefreshWindowSceneForTopology(
+        GetTickCount64(), initial ? L"initial_topology" : L"display_topology"));
     g_displayRefreshRetryPending = false;
     return true;
 }
@@ -2812,6 +3386,15 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
         return FALSE;
 
     g_controllerWindow = hWnd;
+    g_windowSceneProvider =
+        std::make_unique<yuki::windows::WindowSceneProvider>();
+    g_windowSceneHookActive = g_windowSceneProvider->startEventMonitoring(
+        &WakeWindowSceneController, hWnd);
+    if (g_windowSceneHookActive)
+        ++g_windowSceneHookStartCount;
+    LogMessage(L"window_scene_hook status=%ls starts=%llu",
+               g_windowSceneHookActive ? L"active" : L"periodic_fallback",
+               static_cast<unsigned long long>(g_windowSceneHookStartCount));
     const ULONGLONG initialRefreshStartedAt = GetTickCount64();
     const ULONGLONG initialRefreshDeadline =
         initialRefreshStartedAt +
@@ -2826,7 +3409,8 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
         if (GetTickCount64() >= initialRefreshDeadline)
             break;
         g_displayRegistry = yuki::windows::DisplayRegistry{};
-        g_Obstacles.clear();
+        g_systemSceneObstacles.clear();
+        ResetWindowSceneSnapshotToFailure();
         g_verifiedTaskbarRects.clear();
         g_verifiedPrimaryTaskbarRects.clear();
         g_verifiedTaskbarObservedCount = 0;
@@ -2848,7 +3432,8 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
                            GetTickCount64() - initialRefreshStartedAt));
             DestroyAllOverlays();
             g_displayRegistry = yuki::windows::DisplayRegistry{};
-            g_Obstacles.clear();
+            g_systemSceneObstacles.clear();
+            ResetWindowSceneSnapshotToFailure();
             g_verifiedTaskbarRects.clear();
             g_verifiedPrimaryTaskbarRects.clear();
             g_verifiedTaskbarObservedCount = 0;
@@ -2907,7 +3492,6 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    static ULONGLONG lastObstacleUpdate = 0;
     static ULONGLONG lastCursorErrorLog = 0;
     static ULONGLONG lastRenderErrorLog = 0;
     static unsigned  consecutiveRenderFailures = 0;
@@ -2930,6 +3514,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                 L"WM_SETTINGCHANGE");
         }
         break;
+
+    case WM_WINDOW_SCENE_DIRTY:
+    {
+        const std::uint64_t now = GetTickCount64();
+        g_taskbarEventRefreshGate.request(now);
+        ScheduleWindowSceneRefresh(hWnd, now);
+        break;
+    }
 
     case WM_REFRESH_DISPLAYS: {
         const ULONGLONG attemptStartedAt = GetTickCount64();
@@ -3168,6 +3760,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             }
             break;
         }
+        if (wParam == IDT_TIMER_WINDOW_SCENE)
+        {
+            KillTimer(hWnd, IDT_TIMER_WINDOW_SCENE);
+            ScheduleWindowSceneRefresh(hWnd, GetTickCount64());
+            break;
+        }
         if (wParam == IDT_TIMER_SNOW)
         {
             LARGE_INTEGER workStart = {};
@@ -3177,77 +3775,25 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             const ULONGLONG tick = GetTickCount64();
             bool displayRefreshInFlight =
                 g_displayRefreshRetryPending || g_displayRefreshRetry.active();
-            if (!displayRefreshInFlight && tick - lastObstacleUpdate > 500)
+            if (!displayRefreshInFlight && g_windowSceneProvider &&
+                g_windowSceneProvider->millisecondsUntilScheduledRefresh(
+                    tick) == 0)
             {
-                std::vector<HWND> overlayWindows;
-                overlayWindows.reserve(g_overlays.size());
-                for (const auto &overlay : g_overlays)
-                    overlayWindows.push_back(overlay->window);
-                VerifiedObstacleCapture verifiedObstacles =
-                    CaptureVerifiedObstacles(g_displayRegistry.records(),
-                                             overlayWindows,
-                                             g_displayRegistry.records(),
-                                             g_verifiedTaskbarRects,
-                                             g_verifiedPrimaryTaskbarRects,
-                                             L"periodic");
-                const yuki::windows::TaskbarSceneUpdate taskbarUpdate =
-                    g_taskbarSceneReadiness.periodicCapture(
-                        verifiedObstacles.currentTaskbarsVerified,
-                        verifiedObstacles.succeeded,
-                        verifiedObstacles.taskbarRects.size(),
-                        verifiedObstacles.fingerprint);
-                const TaskbarCarrierLogContext carrierContext =
-                    TaskbarCarrierContextFrom(verifiedObstacles);
-
-                // Publish a complete replacement in one controller-thread
-                // turn. A failed Shell observation contributes zero taskbar
-                // carriers but does not invalidate the trusted display scene.
-                g_Obstacles = std::move(verifiedObstacles.obstacles);
-                if (taskbarUpdate.useCurrentCapture)
-                {
-                    g_verifiedTaskbarRects =
-                        std::move(verifiedObstacles.taskbarRects);
-                    g_verifiedPrimaryTaskbarRects =
-                        std::move(verifiedObstacles.primaryTaskbarRects);
-                }
-                else
-                {
-                    g_verifiedTaskbarRects.clear();
-                    g_verifiedPrimaryTaskbarRects.clear();
-                }
-                g_verifiedTaskbarObservedCount =
-                    g_taskbarSceneReadiness.observed();
-                g_taskbarCarrierLogContext = carrierContext;
-                lastObstacleUpdate = tick;
-
-                if (!verifiedObstacles.succeeded)
-                {
-                    LogVerifiedObstacleFailure(L"periodic",
-                                               verifiedObstacles,
-                                               g_displayRegistry.records().size(),
-                                               L"taskbar_pending");
-                    LogTaskbarCarrierState(
-                        g_lastCommittedTopologySequence,
-                        L"pending",
-                        L"periodic",
-                        carrierContext);
-                }
-                else if (taskbarUpdate.recovered())
-                {
-                    LogTaskbarCarrierState(
-                        g_lastCommittedTopologySequence,
-                        L"recovered",
-                        L"periodic",
-                        carrierContext);
-                }
-                else if (taskbarUpdate.captureChanged())
-                {
-                    LogTaskbarCarrierState(
-                        g_lastCommittedTopologySequence,
-                        L"ready",
-                        L"periodic",
-                        carrierContext);
-                }
+                static_cast<void>(RefreshWindowSceneIfDue(
+                    tick, L"periodic_or_event"));
+            }
+            if (!displayRefreshInFlight &&
+                g_taskbarEventRefreshGate.takeIfDue(tick))
+            {
+                // WinEvent storms share a single delayed Shell observation.
+                // The 180 ms gate plus the 33 ms controller tick stays below
+                // the 250 ms M4 target without taskbar scans at drag rate.
+                static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
+            }
+            if (!displayRefreshInFlight &&
+                tick - g_lastTaskbarSceneCaptureAtMs > 500)
+            {
+                static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
             }
 
             const ULONGLONG elapsedMs = tick - g_runStartMs;
@@ -3312,7 +3858,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     .count();
             const yuki::DesktopSnapshot snapshot =
                 g_sceneAdapter.BuildSnapshot(g_displayRegistry,
-                                             g_Obstacles,
+                                             g_windowSceneSnapshot,
+                                             g_systemSceneObstacles,
                                              mousePosition,
                                              pointerSampleValid,
                                              timestampNanoseconds);
@@ -3428,6 +3975,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
                 const yuki::SimulationStats finalCycleStats =
                     g_simulation.stats();
+                const bool windowSceneCoherent =
+                    WindowSceneSnapshotIsCoherent();
+                const bool windowSceneOperational =
+                    windowSceneCoherent && g_windowSceneProvider &&
+                    g_windowSceneSnapshot.health !=
+                        yuki::SnapshotHealth::failed &&
+                    g_windowSceneHookActive &&
+                    g_windowSceneProvider->eventMonitoringActive() &&
+                    g_windowSceneHookStartCount == 1 &&
+                    g_windowSceneHookStopCount == 0;
                 const bool finalCountMatches =
                     finalCycleStats.particleCount ==
                     static_cast<std::size_t>(g_expectedSoakParticleCount);
@@ -3437,7 +3994,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     !g_resourceResetPending &&
                     !g_displayRefreshRetryPending &&
                     !g_displayRefreshRetry.active() &&
-                    g_sceneEpochVerified;
+                    g_sceneEpochVerified && windowSceneOperational;
                 const std::size_t expectedCycles =
                     soakDeadlineMs >= 5000
                         ? static_cast<std::size_t>(
@@ -3476,7 +4033,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (finalCycleStats.invalidParticleCount != 0 ||
                     !finalCountMatches || !finalRenderHealthy ||
                     !coverageComplete || !g_systemResourcesStable ||
-                    !taskbarCarrierStateCoherent)
+                    !taskbarCarrierStateCoherent || !windowSceneOperational)
                     g_failureSeen = true;
                 g_soakCompleted = true;
                 g_exitCode = g_failureSeen ? 2 : 0;
@@ -3490,7 +4047,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                             L"active_handles=%lu/%lu scene_epoch_valid=%u "
                              L"taskbar_observed=%zu mismatch=%llu "
                              L"taskbar_state=%ls taskbar_carriers=%zu stale=0 "
-                             L"error_carrier=%u taskbar_coherent=%u status=%ls",
+                             L"error_carrier=%u taskbar_coherent=%u "
+                             L"window_scene_health=%ls window_scene_coherent=%u "
+                             L"window_scene_captures=%llu "
+                             L"window_scene_failures=%llu window_scene_wakes=%llu "
+                             L"windows=%zu fragments=%zu spans=%zu "
+                             L"identity_bindings=%zu queued_hints=%zu "
+                             L"hook_starts=%llu hook_stops=%llu hook_active=%u "
+                             L"status=%ls",
                            static_cast<unsigned long long>(elapsedMs),
                            finalCycleStats.invalidParticleCount,
                            g_expectedSoakParticleCount,
@@ -3521,6 +4085,30 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                              g_taskbarCarrierLogContext.carrierCount,
                              g_taskbarCarrierLogContext.errorCarrier ? 1u : 0u,
                              taskbarCarrierStateCoherent ? 1u : 0u,
+                             WindowSceneHealthName(
+                                 g_windowSceneSnapshot.health),
+                             windowSceneCoherent ? 1u : 0u,
+                             static_cast<unsigned long long>(
+                                 g_windowSceneCaptureCount),
+                             static_cast<unsigned long long>(
+                                 g_windowSceneFailureCount),
+                             static_cast<unsigned long long>(
+                                 g_windowSceneEventWakeCount.load(
+                                     std::memory_order_relaxed)),
+                             g_windowSceneWindowCount,
+                             g_windowSceneFragmentCount,
+                             g_windowSceneVisibleSpanCount,
+                             g_windowSceneProvider
+                                 ? g_windowSceneProvider->identityBindingCount()
+                                 : 0U,
+                             g_windowSceneProvider
+                                 ? g_windowSceneProvider->queuedIdentityHintCount()
+                                 : 0U,
+                             static_cast<unsigned long long>(
+                                 g_windowSceneHookStartCount),
+                             static_cast<unsigned long long>(
+                                 g_windowSceneHookStopCount),
+                             g_windowSceneHookActive ? 1u : 0u,
                              g_failureSeen ? L"FAIL" : L"PASS");
                 DestroyWindow(hWnd);
             }
