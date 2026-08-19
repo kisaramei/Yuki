@@ -387,6 +387,28 @@ class UniqueRegion
     }
 }
 
+[[nodiscard]] std::optional<DWORD> TrustedShellTaskbarProcess(
+    HWND window,
+    bool primary) noexcept
+{
+    const HWND desktopShell = GetShellWindow();
+    if (window == nullptr || desktopShell == nullptr)
+        return std::nullopt;
+    if (primary && FindWindowW(L"Shell_TrayWnd", nullptr) != window)
+        return std::nullopt;
+
+    DWORD taskbarProcess = 0;
+    DWORD shellProcess = 0;
+    if (GetWindowThreadProcessId(window, &taskbarProcess) == 0 ||
+        GetWindowThreadProcessId(desktopShell, &shellProcess) == 0)
+    {
+        return std::nullopt;
+    }
+    if (taskbarProcess == 0 || taskbarProcess != shellProcess)
+        return std::nullopt;
+    return shellProcess;
+}
+
 void SetTaskbarRegionFailure(
     VisibleTaskbarEnumerationContext            &context,
     bool                                         primary,
@@ -512,20 +534,25 @@ void SetTaskbarRegionFailure(
             monitorWidth * monitorHeight * 0.99;
 }
 
-[[nodiscard]] bool IsRegisteredAutoHideTaskbar(
+[[nodiscard]] yuki::windows::TaskbarAutoHideRegistrationState
+QueryTaskbarAutoHideRegistration(
     HWND taskbar,
     const yuki::windows::NativeDisplayRecord &display,
     yuki::windows::TaskbarDockEdge edge) noexcept
 {
+    using State = yuki::windows::TaskbarAutoHideRegistrationState;
     const UINT appBarEdge = AppBarEdgeFromTaskbarEdge(edge);
-    if (appBarEdge == (std::numeric_limits<UINT>::max)())
-        return false;
+    if (taskbar == nullptr || appBarEdge ==
+                                  (std::numeric_limits<UINT>::max)())
+    {
+        return State::unknown;
+    }
 
     APPBARDATA stateData{};
     stateData.cbSize = static_cast<DWORD>(sizeof(stateData));
     stateData.hWnd = taskbar;
     if ((SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) == 0U)
-        return false;
+        return State::fixed;
 
     APPBARDATA ownerData{};
     ownerData.cbSize = static_cast<DWORD>(sizeof(ownerData));
@@ -533,14 +560,23 @@ void SetTaskbarRegionFailure(
     ownerData.rc = display.monitorRect;
     const HWND owner = reinterpret_cast<HWND>(
         SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &ownerData));
-    return owner == taskbar;
+    return owner == taskbar ? State::registeredAutoHide : State::unknown;
 }
 
-[[nodiscard]] bool ProveTaskbarPopupAboveFullscreen(
+struct NativeTaskbarSnowSurfaceEvidence
+{
+    yuki::windows::TaskbarSnowSurfaceState snowSurfaceState =
+        yuki::windows::TaskbarSnowSurfaceState::unavailable;
+    bool explicitlyVisibleAboveFullscreen = false;
+};
+
+[[nodiscard]] NativeTaskbarSnowSurfaceEvidence
+EvaluateNativeTaskbarSnowSurface(
     HWND taskbar,
     const yuki::windows::TaskbarGeometryRecord &geometry,
     std::span<const yuki::windows::NativeDisplayRecord> displays) noexcept
 {
+    NativeTaskbarSnowSurfaceEvidence result;
     const yuki::windows::NativeDisplayRecord *display =
         FindTaskbarDisplay(displays, geometry.displayId);
     const HWND foreground = GetForegroundWindow();
@@ -548,15 +584,29 @@ void SetTaskbarRegionFailure(
         display != nullptr
         ? yuki::windows::EvaluateTaskbarFullscreenExposure(geometry, *display)
         : yuki::windows::TaskbarFullscreenExposureResult{};
+    const yuki::windows::TaskbarAutoHideRegistrationState autoHideState =
+        display != nullptr
+        ? QueryTaskbarAutoHideRegistration(taskbar, *display, geometry.edge)
+        : yuki::windows::TaskbarAutoHideRegistrationState::unknown;
+    const bool autoHideRegistered =
+        autoHideState == yuki::windows::
+            TaskbarAutoHideRegistrationState::registeredAutoHide;
+    result.snowSurfaceState = yuki::windows::ClassifyTaskbarSnowSurface(
+        autoHideState,
+        geometry.hasCarrier,
+        exposure.fullyExposed());
     const yuki::windows::TaskbarFullscreenPopupEvidence evidence{
-        display != nullptr &&
-            IsRegisteredAutoHideTaskbar(taskbar, *display, geometry.edge),
+        autoHideRegistered,
         IsWindowVisible(taskbar) != FALSE,
         geometry.hasCarrier,
         exposure.fullyExposed(),
         display != nullptr && ForegroundCoversDisplay(foreground, *display),
         IsWindowAboveInNativeZOrder(taskbar, foreground)};
-    return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(evidence);
+    result.explicitlyVisibleAboveFullscreen =
+        result.snowSurfaceState ==
+            yuki::windows::TaskbarSnowSurfaceState::autoHideFullyExposed &&
+        yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(evidence);
+    return result;
 }
 
 BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
@@ -579,6 +629,20 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
     if (!primary && !secondary)
     {
         return TRUE;
+    }
+    const std::optional<DWORD> shellProcessBefore =
+        TrustedShellTaskbarProcess(window, primary);
+    if (!shellProcessBefore.has_value())
+    {
+        SetTaskbarRegionFailure(
+            context,
+            primary,
+            ERROR_RETRY,
+            yuki::windows::TaskbarRegionKind::error,
+            yuki::windows::TaskbarCarrierStatus::regionError,
+            {},
+            {});
+        return FALSE;
     }
 
     RECT outerBefore = {};
@@ -611,22 +675,24 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
         return FALSE;
     }
 
-    SetLastError(ERROR_SUCCESS);
     const int nativeRegionKind = GetWindowRgn(window, region.get());
-    DWORD regionError =
-        nativeRegionKind == ERROR ? GetLastError() : ERROR_SUCCESS;
-    if (nativeRegionKind == ERROR && regionError == ERROR_SUCCESS)
-        regionError = ERROR_INVALID_DATA;
-    const yuki::windows::TaskbarRegionKind regionKind =
+    const yuki::windows::TaskbarRegionKind rawRegionKind =
         TaskbarRegionKindFromNative(nativeRegionKind);
-    RECT localRegion = {};
+    std::optional<RECT> nativeSimpleBounds;
+    DWORD regionError = ERROR_SUCCESS;
     if (nativeRegionKind == SIMPLEREGION)
     {
+        RECT localRegion{};
         const int boxKind = GetRgnBox(region.get(), &localRegion);
-        if (boxKind != SIMPLEREGION)
-        {
+        if (boxKind == SIMPLEREGION)
+            nativeSimpleBounds = localRegion;
+        else
             regionError = ERROR_INVALID_DATA;
-        }
+    }
+    else if (nativeRegionKind != ERROR && nativeRegionKind != NULLREGION &&
+             nativeRegionKind != COMPLEXREGION)
+    {
+        regionError = ERROR_INVALID_DATA;
     }
     DWORD deleteError = ERROR_SUCCESS;
     if (!region.close(deleteError) && regionError == ERROR_SUCCESS)
@@ -640,10 +706,10 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
             context,
             primary,
             error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error,
-            regionKind,
+            rawRegionKind,
             yuki::windows::TaskbarCarrierStatus::regionError,
             outerBefore,
-            localRegion);
+            nativeSimpleBounds.value_or(RECT{}));
         return FALSE;
     }
     if (!RectsEqual(outerBefore, outerAfter))
@@ -652,10 +718,47 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
             context,
             primary,
             ERROR_RETRY,
-            regionKind,
+            rawRegionKind,
             yuki::windows::TaskbarCarrierStatus::regionError,
             outerAfter,
-            localRegion);
+            nativeSimpleBounds.value_or(RECT{}));
+        return FALSE;
+    }
+    const std::optional<DWORD> shellProcessAfter =
+        TrustedShellTaskbarProcess(window, primary);
+    if (!shellProcessAfter.has_value() ||
+        shellProcessAfter != shellProcessBefore)
+    {
+        SetTaskbarRegionFailure(
+            context,
+            primary,
+            ERROR_RETRY,
+            rawRegionKind,
+            yuki::windows::TaskbarCarrierStatus::regionError,
+            outerAfter,
+            nativeSimpleBounds.value_or(RECT{}));
+        return FALSE;
+    }
+
+    const yuki::windows::TaskbarRegionResolution resolvedRegion =
+        yuki::windows::ResolveShellTaskbarRegion(
+            outerAfter,
+            nativeRegionKind,
+            nativeSimpleBounds,
+            true,
+            regionError == ERROR_SUCCESS);
+    const yuki::windows::TaskbarRegionKind regionKind = resolvedRegion.kind;
+    const RECT localRegion = resolvedRegion.localRegionRect;
+    if (!resolvedRegion.succeeded())
+    {
+        SetTaskbarRegionFailure(
+            context,
+            primary,
+            regionError == ERROR_SUCCESS ? ERROR_INVALID_DATA : regionError,
+            rawRegionKind,
+            resolvedRegion.status,
+            outerAfter,
+            nativeSimpleBounds.value_or(RECT{}));
         return FALSE;
     }
 
@@ -663,20 +766,16 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
         yuki::windows::EvaluateTaskbarCarrierGeometry(
             outerAfter,
             localRegion,
-            regionError == ERROR_SUCCESS
-                ? regionKind
-                : yuki::windows::TaskbarRegionKind::error,
+            regionKind,
             context.displays);
-    if (regionError != ERROR_SUCCESS || !carrier.succeeded())
+    if (!carrier.succeeded())
     {
         SetTaskbarRegionFailure(
             context,
             primary,
-            regionError == ERROR_SUCCESS ? ERROR_RETRY : regionError,
+            ERROR_RETRY,
             regionKind,
-            regionError == ERROR_SUCCESS
-                ? carrier.status
-                : yuki::windows::TaskbarCarrierStatus::regionError,
+            carrier.status,
             outerAfter,
             localRegion,
             carrier.effectiveRect);
@@ -696,8 +795,11 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
         carrier.edge,
         carrier.hasCarrier,
         false};
+    const NativeTaskbarSnowSurfaceEvidence snowSurface =
+        EvaluateNativeTaskbarSnowSurface(window, geometry, context.displays);
+    geometry.snowSurfaceState = snowSurface.snowSurfaceState;
     geometry.explicitlyVisibleAboveFullscreen =
-        ProveTaskbarPopupAboveFullscreen(window, geometry, context.displays);
+        snowSurface.explicitlyVisibleAboveFullscreen;
     context.geometries.push_back(geometry);
     return TRUE;
 }
@@ -803,8 +905,18 @@ enum class VerifiedObstacleFailure
         return L"simple";
     case yuki::windows::TaskbarRegionKind::complexRegion:
         return L"complex";
+    case yuki::windows::TaskbarRegionKind::implicitRectangle:
+        return L"implicit_rect";
     }
     return L"unknown";
+}
+
+[[nodiscard]] const wchar_t *TaskbarRegionSourceName(
+    yuki::windows::TaskbarRegionKind kind) noexcept
+{
+    return kind == yuki::windows::TaskbarRegionKind::implicitRectangle
+        ? L"shell_implicit_rect"
+        : L"window_region";
 }
 
 [[nodiscard]] const wchar_t *TaskbarCarrierStatusName(
@@ -848,6 +960,21 @@ enum class VerifiedObstacleFailure
     return L"unknown";
 }
 
+[[nodiscard]] const wchar_t *TaskbarSnowSurfaceStateName(
+    yuki::windows::TaskbarSnowSurfaceState state) noexcept
+{
+    switch (state)
+    {
+    case yuki::windows::TaskbarSnowSurfaceState::unavailable:
+        return L"unavailable";
+    case yuki::windows::TaskbarSnowSurfaceState::fixedVisible:
+        return L"fixed_visible";
+    case yuki::windows::TaskbarSnowSurfaceState::autoHideFullyExposed:
+        return L"autohide_exposed";
+    }
+    return L"unknown";
+}
+
 [[nodiscard]] const wchar_t *TaskbarDockEdgeName(
     yuki::windows::TaskbarDockEdge edge) noexcept
 {
@@ -880,9 +1007,9 @@ void LogTaskbarRegionGeometry(
         geometry.outerRect.bottom - geometry.outerRect.top;
     LogMessage(
         L"taskbar_region session=%llu capture=%llu index=%zu total=%zu "
-        L"stage=verified context=%ls source=window_region class=%ls "
+        L"stage=verified context=%ls source=%ls class=%ls "
         L"kind=%ls status=success error=0 carrier=%u edge=%ls "
-        L"fullscreen_popup=%u "
+        L"snow_surface=%ls fullscreen_popup=%u "
         L"outer=(%ld,%ld)-(%ld,%ld) "
         L"local=(%ld,%ld)-(%ld,%ld) "
         L"effective=(%ld,%ld)-(%ld,%ld) inset=(%ld,%ld,%ld,%ld) "
@@ -892,10 +1019,12 @@ void LogTaskbarRegionGeometry(
         index,
         total,
         context,
+        TaskbarRegionSourceName(geometry.regionKind),
         geometry.primary ? L"primary" : L"secondary",
         TaskbarRegionKindName(geometry.regionKind),
         geometry.hasCarrier ? 1u : 0u,
         TaskbarDockEdgeName(geometry.edge),
+        TaskbarSnowSurfaceStateName(geometry.snowSurfaceState),
         geometry.explicitlyVisibleAboveFullscreen ? 1u : 0u,
         geometry.outerRect.left,
         geometry.outerRect.top,
@@ -926,7 +1055,8 @@ std::uint64_t LogTaskbarRegionCapture(
         LogMessage(
             L"taskbar_region session=%llu capture=%llu index=0 total=0 "
             L"stage=verified context=%ls source=none class=none kind=none "
-            L"status=empty error=0 carrier=0 edge=none fullscreen_popup=0 "
+            L"status=empty error=0 carrier=0 edge=none "
+            L"snow_surface=unavailable fullscreen_popup=0 "
             L"outer=(0,0)-(0,0) local=(0,0)-(0,0) "
             L"effective=(0,0)-(0,0) inset=(0,0,0,0) display=0",
             static_cast<unsigned long long>(g_sessionToken),
@@ -1010,6 +1140,8 @@ struct VerifiedObstacleCapture
         hash = mix(hash, geometry.hasCarrier ? 1u : 0u);
         hash = mix(hash,
                    geometry.explicitlyVisibleAboveFullscreen ? 1u : 0u);
+        hash = mix(hash,
+                   static_cast<std::uint64_t>(geometry.snowSurfaceState));
         records.push_back(hash);
     }
     std::sort(records.begin(), records.end());
@@ -1090,7 +1222,8 @@ struct VerifiedObstacleCapture
     for (const yuki::windows::TaskbarGeometryRecord &taskbar :
          capture.taskbarGeometries)
     {
-        if (!taskbar.hasCarrier)
+        if (!yuki::windows::IsTaskbarSnowSurfaceVisible(
+                taskbar.snowSurfaceState))
             continue;
         capture.systemObstacles.push_back(
             {1U,
@@ -1161,7 +1294,7 @@ void LogVerifiedObstacleFailure(const wchar_t                 *stage,
         g_sceneEpochVerified ? 1u : 0u,
         static_cast<unsigned long long>(g_taskbarGeometryMismatchCount),
         action,
-        region.available ? L"window_region" : L"none",
+        region.available ? TaskbarRegionSourceName(region.kind) : L"none",
         region.available ? (region.primary ? L"primary" : L"secondary")
                          : L"none",
         TaskbarRegionKindName(region.kind),
@@ -1209,7 +1342,10 @@ void LogVerifiedObstacleFailure(const wchar_t                 *stage,
                                                capture.taskbarGeometries.begin(),
                                                capture.taskbarGeometries.end(),
                                                [](const auto &geometry) {
-                                                   return geometry.hasCarrier;
+                                                   return yuki::windows::
+                                                       IsTaskbarSnowSurfaceVisible(
+                                                           geometry
+                                                               .snowSurfaceState);
                                                }))
                                          : 0;
     return {capture.captureSequence,

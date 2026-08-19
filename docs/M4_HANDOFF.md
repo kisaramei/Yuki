@@ -1,62 +1,92 @@
-# M4.2 交接记录：Windows 窗口场景与稳定身份
+# M4.3 交接记录：Shell 任务栏承载面与平坦粒子生命周期
 
 > 日期：2026-08-19
-> 基线：`6d31a5ab4061343a80491515f6c20eabf3da6bc7`（M4.1 checkpoint）
-> 范围：M4.2 修正任务栏展开证明与窗口 Region 四态；M5 高度场、雪堆质量和视觉参数均未开始
+> 基线：`635d1df6cb6a88737a53b1e52fb3e423ec43ef2d`（M4.2 checkpoint）
+> 范围：修正可信 Shell implicit Region、任务栏实际承雪状态、任务栏/ground 独立支撑，以及全屏期间窗口顶边粒子的可逆抑制；M5 高度场、雪堆质量和视觉参数均未开始
 
-## 1. 结论
+## 1. 当前结论
 
-M4.2 已完成并通过统一验收。自动隐藏任务栏的 1–2 px 唤醒条或动画中间态不再冒充 fullscreen popup；`NULLREGION` 窗口也不会再遮挡、承载或触发 fullscreen。三套工具链的 configure、clean-first 构建和 CTest、直接测试、真实 HWND fixture、`scene_probe` 与 Release 60 秒 soak 全部通过，当前没有阻止 M4 正式封板的已知 P0/P1。
+M4.2 已在上述提交完成统一验收，历史证据保存在 `docs/evidence/M4_ACCEPTANCE.md`。后续实机观察暴露出三处缺口：真实展开的 Shell 任务栏可能没有显式 Region；隐藏态的 1–2 px wake strip 会被原始 `hasCarrier` 误当成可承雪面；普通 Window carrier 在 fullscreen-ground 中按设计被省略时，已落在窗口顶部的粒子会被当成真实支撑消失而释放。
 
-本轮没有重跑 M3 A–F，也没有人工改变任务栏自动隐藏设置。当前实机证据是静态双屏 `scene_probe` 与 60 秒 soak；任务栏四边展开、隐藏→展开→隐藏、Region 四态和 180 ms 合并行为属于纯函数、合成 seam 或受控真实 HWND fixture，均不冒充未执行的人工场景。
+中间版本曾把底部任务栏与 screen ground 合并为 floor continuity group，并给任务栏缺席 60 个固定步的 grace。该方案会在 popup 时把整个底边粒子群直接顶到任务栏顶部，和项目所有者确认的视觉语义相反，已被完整移除，不是 M4.3 的最终设计。
+
+最终语义是三个独立生命周期：底部原有粒子始终留在 screen ground；完整证明的 popup 使用独立 Carrier 接收新雪；popup 隐藏后，仅其自身粒子从当前位置恢复自然下落。普通窗口粒子在该屏明确抑制 Window carrier，或 live owner 的全部顶边片段因正常遮挡暂时消失时进入不可见休眠，正常模式/可见片段恢复后复原。同一稳定 Carrier 移动后若仍覆盖粒子的 x，粒子跟随新顶边；若同 owner 仍存在其他 Carrier 但旧 x 已不兼容，或发生跨屏、失配、退役，则释放而不休眠。
+
+纠正后的三工具链 clean 验收、直接测试、真实 HWND fixture、probe、Release GUI 60 秒 soak、匹配 Release popup 转换 session 和项目所有者视觉复测均已通过。项目所有者已授权由本提交创建 M4.3 checkpoint，M4 正式封板；M5 尚未开始。
 
 ## 2. 数据与坐标边界
 
-- 核心公共头只包含 `DisplayId`、`WindowId`、display-local `SceneUnit`、角色、精度、健康度、可见顶边区间和每屏模式，不含 `windows.h`、`HWND`、`RECT` 或桌面物理像素。
-- Windows provider 输出桌面物理像素观察；`LegacySceneAdapter` 按每块显示器物理矩形裁剪，再独立换算到该屏 SceneUnit/DIP。`frameLocal`、`coverageLocal`、`hasPhysicalTopEdge` 与 `ownerTopRange01` 防止裁屏边冒充真实顶边。
-- 同一窗口跨屏使用同一 `WindowId`；窗口顶边、任务栏和 screen ground 使用互不冲突且包含 `DisplayId` 的 Carrier ID 域。
-- `WindowSceneSnapshot` 分离 active、workspace-hidden 与 retired。离屏或其他工作区的窗口不被误报为销毁；只有成功快照中的缺席才产生有界 tombstone，失败观察不污染身份状态。
+- 核心公共头只包含 `DisplayId`、`WindowId`、display-local `SceneUnit`、角色、精度、健康度、可见顶边区间和每屏状态，不含 `windows.h`、`HWND`、`RECT` 或桌面物理像素。
+- Windows provider 输出桌面物理像素观察；`LegacySceneAdapter` 按每块显示器物理矩形裁剪，再独立换算到该屏 SceneUnit/DIP。
+- 同一窗口跨屏使用同一 `WindowId`；Window carrier 另携 owner identity。任务栏、窗口顶边和 screen ground 使用包含 `DisplayId` 且互不冲突的 Carrier ID 域，不存在 ground↔taskbar continuity ID。
+- 每个 `DisplaySnapshot` 只发布平台中立的 `windowCarriersSuppressed`，表达该屏因 fullscreen-ground/ground-fallback 有意省略 Window carrier；Win32 模式细节不进入模拟核心。
+- `WindowSceneSnapshot` 分离 active、workspace-hidden 与 retired。只有 owner 仍 live，且该屏有意抑制 Window carrier 或该 owner 的全部顶边片段因遮挡暂时消失时，才允许可逆休眠；销毁/退役不能伪装成遮挡。
 
 ## 3. Windows provider 与 Region 语义
 
 - `EnumWindows` 提供前到后 Z 序；DWM extended frame bounds 是主路径，`GetWindowRect` 仅作 approximate fallback。
 - hidden、minimized、cloaked、无尺寸、Progman/WorkerW、Shell taskbar、本进程和显式忽略 HWND 不进入普通窗口场景。
-- `GetWindowRgn()==ERROR` 无法可靠区分“未设置 Region”和查询错误，M4.2 延续 M4.1 的支持策略：该事实单独出现时按隐式矩形处理，不用 `GetLastError` 猜测。
-- `SIMPLEREGION` 使用 `GetRgnBox` 的 tight local box，经 PMv2 `GetWindowRect` 原点做溢出检查后映射到桌面，并与 DWM frame 求交；因此 inset 矩形只在真实 Region 顶边形成 Carrier，也不能靠更大的外框误触发 fullscreen。
-- `COMPLEXREGION` 是保守 occluder，但禁止承载和 fullscreen participation。`NULLREGION` 是已知空区域：身份仍保活，但在场景分类阶段直接排除，不遮挡、不承载、不参与 fullscreen，也不会挡住后方窗口顶边。
-- HRGN 分配/删除异常、类名或样式查询失败属于 metadata unknown：快照降级，对应窗口只保守遮挡，不能成为未经验证的 Carrier 或 fullscreen candidate。
-- `WindowId` 使用 HWND token + PID + 可得的进程创建时间；按序 destroy/create hint 防 HWND 复用。hint 队列溢出会整体失效身份历史，不猜测复用关系。
-- WinEvent 回调只记录有界 hint 并合并唤醒；所有 HWND/DWM/COM 查询和快照替换在 controller 线程执行。窗口门为 12 ms，完整校准为 1 秒；失败捕获发布 ground-only 并以 1 秒冷却重试。
+- 普通应用的 `GetWindowRgn()==ERROR` 单独出现时按没有显式 Region 的隐式矩形处理，不用 `GetLastError` 猜测；SIMPLE 使用 tight local box；COMPLEX 只作保守 occluder，禁止承载和 fullscreen；NULL 是 empty exclusion，不遮挡、不承载、不参与 fullscreen。
+- HRGN 分配/删除异常、类名或样式查询失败属于 metadata unknown：只允许保守遮挡，不能成为未经验证的 Carrier 或 fullscreen candidate。
+- Shell taskbar 的 ERROR 采用更严格的独立策略：只有已知 Shell 类、任务栏 HWND/PID 绑定、主栏精确匹配 `Shell_TrayWnd`、Shell PID 与外框前后稳定，且 HRGN 创建/必要查询/释放都成功时，才解析为完整本地外框的 `implicitRectangle`。日志为 `source=shell_implicit_rect kind=implicit_rect`；原生 SIMPLE 仍为 `source=window_region kind=simple`。
+- `WindowId` 使用 HWND token、PID、可得的进程创建时间与按序 destroy/create hint；hint 队列溢出会整体失效身份历史，不猜测复用关系。
 
-## 4. 自动隐藏任务栏与场景模式
+## 4. 任务栏 snow-surface 状态
 
-- taskbar readiness 保持 M3 的独立原子事务。窗口事件触发任务栏 180 ms 合并门；pending gate 会阻止 500 ms periodic 捕获抢跑，controller 33 ms tick 下最坏约 213 ms。失败批次贡献零旧 Carrier。
-- 原生几何纯函数按 `TaskbarDockEdge` 取标称厚度：top/bottom 使用 SIMPLE `localRegionRect` 高度，left/right 使用宽度；屏内可见厚度来自 `effectiveCarrierRect` 与所属 monitor 的物理像素交集。
-- 证明要求 exact `DisplayId`、SIMPLE Region、有效 Carrier、沿非厚度轴完整跨屏并贴合 dock 边。可见厚度不超过 2 物理 px 是唤醒条；与标称厚度相差不超过 2 px 才是 fully exposed；其他动画中间态或未知几何均为 false。公开 seam 也拒绝大于 2 px 的容差。
-- `explicitlyVisibleAboveFullscreen` 只有六项事实同时成立才为 true：auto-hide owner HWND 精确匹配、HWND visible、有效 Carrier、fully exposed、前景窗口覆盖该屏、任务栏原生 Z 序高于前景窗口。Validator 会按同一 `DisplayId` 重算 exposure，不能只手工填最终布尔值绕过。
-- 显式状态进入 before/after 原子 epoch、fingerprint、readiness 与 DisplayId 隔离。normal 发布当前已验证任务栏、普通窗口顶边和 ground；fullscreen-ground 禁止普通窗口 Carrier，只接受本屏完整证明的 popup System Carrier与 ground；ground-fallback 永远只有 ground。
+原始 `hasCarrier` 只说明采集到了可参与原子快照的裁剪几何，不再等价于“可以承雪”。`TaskbarGeometryRecord::snowSurfaceState` 明确区分：
 
-## 5. 虚拟桌面与 approximate 边界
+- `unavailable`：不发布 System carrier。包括 1–2 px wake strip、部分动画、无效或缺失几何、AppBar 查询未知、owner 不匹配。
+- `fixedVisible`：只有已证明 fixed 且几何完整展开的任务栏。
+- `autoHideFullyExposed`：只有 `ABM_GETAUTOHIDEBAREX` 返回当前任务栏精确 HWND，且几何完整展开的 auto-hide 任务栏。
 
-Windows 使用公开 `IVirtualDesktopManager` 做 best-effort 判断。API 可用时，其他工作区窗口保持同一 ID 并标记 `workspaceHidden`；单窗查询失败会降级 capability/快照并保守视为当前工作区窗口，API 不可用则 capability 为 unavailable。本轮没有人工切换虚拟桌面。
+top/bottom 用物理高度判断展开厚度，left/right 用宽度；允许最多 2 个物理像素的 DPI/取整损失。该状态进入 before/after 原子 epoch、fingerprint、readiness、日志、probe 合同与 DisplayId 隔离。
 
-最终 `scene_probe --once` 为 2 displays、2 native/projected active windows、hook active、workspace capability available、health healthy。两个普通无显式 Region 窗口均为 exact application Carrier；`unknown_noncarriers=0`。独立 probe 的 `taskbar_health=pending` 不是 popup 证明，也不替代集成 taskbar readiness。
+`normal` 发布已验证的 fixed 或 fully-exposed auto-hide System carrier、普通 Window carrier 和 screen ground。`fullscreen-ground` 禁止普通 Window carrier，只在同一屏同时证明 exact auto-hide owner、可见 Shell HWND、有效且完整展开 Carrier、全屏前景覆盖和任务栏位于其上方时发布临时 System carrier；screen ground 始终保留。`ground-fallback` 只有 ground。
 
-## 6. 验收结果
+## 5. 平坦粒子支撑语义
 
-- MSVC Debug、MSVC Release、ClangCL Debug：configure + clean-first build 均成功，warnings-as-errors 下零 warning，CTest 各 8/8。
-- 三套直接测试均为 210 core、15 SceneTracker lifecycle、704 display、143 retry、127 provider、33 adapter；真实 HWND fixture 为 Debug/ClangCL 51 checks、Release 53 checks。
-- 真实 fixture 创建 100 个跨进程顶层 HWND：97 个 implicit rectangle、1 个 inset SIMPLE、1 个 COMPLEX、1 个 NULL。它验证 SIMPLE tight box/Carrier、COMPLEX 非 Carrier、NULL 不进入发布场景且不遮后窗顶边/不触发 fullscreen，以及 DWM、Z 序、move、hide/show、destroy/recreate 和清理。Release 最终 CTest 采样为 p95 1.756 ms、p99 2.124 ms；随后直接运行采样为 p95 1.643 ms、p99 2.001 ms，均通过 4/8 ms 硬门，不触发 M4.5。
-- `M3LiveProbe.ps1 -ContractTest`：18/18；Release `scene_probe --once`：exit 0，2 displays，hook active，workspace capability available，enumeration succeeded，scene health healthy。
-- Release soak：PID 20160，session 86587071998016，60031 ms，1270 帧，max gap 141 ms，invalid=0，window captures/failures=61/0，hook start/stop=1/1，scene/taskbar coherent=1，exit 0。
-- 资源：GDI 11→11、USER 15→15、process handles 2002→1999；factory 2/2、target 4/4、bitmap 4/4、Overlay 2/2。任务栏 ready、carriers=2、stale=0；本会话大写 `ERROR/WARNING/FAIL` 为 0。
+- 粒子落地后锁定精确 `CarrierId`；任务栏、ground 和窗口顶边之间不迁移支撑。
+- screen ground 在 popup 的每一 tick 都保持原位置、参与渲染、贴合底边并按现有速率正常融化。popup 不移动、不隐藏、不冻结也不重置这批粒子；原生任务栏位于其上方时可能从视觉上遮住它们。
+- fully verified popup 提供独立 System carrier，新落雪可以在其顶部形成另一批平坦粒子，和 ground 粒子同时存在。
+- popup 隐藏使任务栏 Carrier 消失，仅任务栏绑定粒子在当前位置解除 landed 状态并自然下落。其 life、radius、opacity 和 visual identity 延续，后续再次碰撞不会回春或重新长大。
+- Window carrier 保存 `ownerWindowId`。owner 仍 active/workspaceHidden，且该屏 `windowCarriersSuppressed=true` 或整个场景已没有该 owner 的任何顶边 Carrier 时，窗口顶边粒子休眠、不可见且等待同一兼容支撑恢复；后一分支对应 normal 模式中的完全顶边遮挡，不把任意缺席都当休眠。同 ID Carrier 移动后若仍拥有该粒子的半开 x 位置，粒子跟随新顶边；若同 owner 仍有任何 Carrier 但旧 x 已不再拥有，则立即释放。跨到其他 DisplayId、几何失配、owner missing/retired 或 destroy 也走释放路径。
+- 抑制状态逐 DisplayId 处理；跨屏窗口不能因为另一屏仍有同 owner Carrier 而串用生命周期。
 
-Release 产物：`E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe`，390144 bytes，SHA-256 `383557F1B1BEA96BDDEA09876C135F3B6FB09100E2F543B208326D06D1C12CED`。完整命令与证据边界见 `docs/evidence/M4_ACCEPTANCE.md`。
+这仍是 M4 的平坦粒子行为，不是 M5 的连续高度场、质量守恒或雪堆滑落。
 
-## 7. 未执行与后续边界
+## 6. 当前自动化证据
 
-- 未重新执行 M3 A–F；未人工切换自动隐藏任务栏、虚拟桌面、Explorer；未执行 3/4 屏、4K 或长期压力矩阵。
-- 60 秒不是 30 分钟/8 小时驻留，也不替代 M8 长期资源与设备恢复验证。
-- 真实 Region 证据来自受控 child-process HWND；任务栏四边、曝光厚度、0→1→0 和 debounce 是 pure/synthetic 自动化，不冒充物理切换。
-- M4.5 当前不执行，因为 Release 100-window 性能硬门通过；后续 M8 数据仍可触发异步迁移。
-- M4 checkpoint 后可以进入 M5，但 M5 只能消费本次稳定边、可见区间、height limit 与生命周期状态，不得反向污染 M4 provider。
+三套 preset 均完成 configure、clean-first build，并在 warnings-as-errors 下零编译 warning、CTest 8/8：MSVC Debug、MSVC Release、ClangCL Debug。每套直接测试均为：
+
+- core simulation：229；
+- SceneTracker lifecycle：15；
+- Windows display/taskbar registry：727；
+- display retry：143；
+- WindowSceneProvider：127；
+- Windows LegacySceneAdapter：40；
+
+真实跨进程 HWND fixture：MSVC Debug 51 checks、p95/p99/max 3259/3429/3429 us；MSVC Release 53 checks、1455/1851/1851 us，hard gate enabled；ClangCL Debug 51 checks、3138/3252/3252 us。PowerShell `M3LiveProbe.ps1 -ContractTest` PASS 26。
+
+新增覆盖包括：wake/partial/unknown 不发布 System carrier；fixed/auto-hide 只有完整展开才发布；四边、1/2 px、≤2 px 取整容差；atomic/fingerprint/readiness 和 DisplayId 隔离；normal/fullscreen-ground/ground-fallback；ground 与 popup 独立共存；隐藏只释放 taskbar 粒子且重落不重置 life/radius；窗口 fullscreen 休眠/恢复；稳定 Carrier 移动跟随；旧 x 不兼容、跨屏和退役释放；跨屏抑制隔离。
+
+纠正源码的 Release `scene_probe.exe --once` exit 0、scene health healthy：2 displays、3 native/4 projected windows、主屏 2 个 exact application Carrier、WinEvent active、workspace capability available。该 one-shot 结果不是 popup 转换或粒子视觉证据。
+
+Release PID 4264 / session 18314294493034 在精确墙钟区间 19:24:38.359–19:25:38.448 静态运行 60.000 秒 PASS：1275 frames、max gap 141 ms、invalid=0、cycles=6、resets=1、topology retry=0/0、system stable=1；window captures/failures=70/0、wakes=22、health healthy/coherent=1、windows/fragments/spans=3/4/4、queued=0；taskbar observed=2、mismatch=0、ready/coherent=1、carriers/stale/error=0/0/0；scene epoch valid=1、hook 1/1、resources balanced=1，GDI 11→11、USER 15→15、handles 2002→1999，result=0 / `M1_SOAK_RESULT PASS`。该精确 session 区间 WARNING/ERROR/uppercase FAIL 均为 0。
+
+两个 auto-hide 任务栏在整轮中保持隐藏 2 px wake strip，`snow_surface=unavailable`，所以 carriers=0 是正确结果。该 Release 运行是静态 soak，不证明最终 popup 视觉语义。
+
+## 7. 最终视觉证据与覆盖边界
+
+- 任务栏 auto-hide 设置未被测试代码修改。
+- 最终视觉运行是 Release PID 19332 / session 83030861989803；结束字段为 result=0、failure_seen=0、resources_balanced=1、system_stable=1、scene_epoch_valid=1，taskbar ready/coherent/mismatch=0，window scene healthy/coherent、captures/failures=8001/0，hook start/stop=1/1 且 balanced。
+- 当前旋转日志保留该 session-tagged 记录 1771 条，其中 `shell_implicit_rect` 23、`autohide_exposed` 23、`unavailable` 1361、主屏 `fullscreen_popup=1` 1，tagged WARNING/ERROR 均为 0。尾部在 captures 15629、15634、15636、15642、15664、15670、15672 附近反复出现 System carrier `1→0→1→0→1`，证明隐藏/展开发布链实际切换并收敛。
+- 项目所有者在同一 Release session 中完成观察并确认“好的，我看视觉效果好像没什么问题了”：底边雪保持独立，没有随 popup 整体上移；任务栏顶部独立承雪并在隐藏后自然释放；窗口顶部没有再观察到明显回归。这是 session 状态/日志与用户现场观察的组合证据，不是像素或视频捕获。
+- 本次只明确证明主屏 explicit fullscreen popup；副屏 fullscreen popup 未执行，但作为非阻断人工覆盖保留。
+- 旧现场观察捕获过主屏 `2 px -> 60 px -> 2 px` 与副屏 `2 px -> 72 px -> 2 px`，并证明 trusted implicit Region 和主屏 fullscreen popup 的原生链路能执行。
+- Debug PID 17220 / session 73959887505620 的 60 秒 PASS、32 条 `shell_implicit_rect`、93/0 window-scene capture/failure 和资源/hook 配平都发生在纠正模拟语义之前。该受控 helper 创建的全屏窗口使日志出现 `normal=1 fullscreen_ground=1`，所以对应屏普通 Window carrier 缺席本身是 M4 模式策略，而不是 HWND 分类退化；旧模拟错误在于没有休眠/恢复这些仍存活窗口的已落粒子。该 session 只能作为原生几何诊断，不能证明纠正后的 ground 保留、popup 雪自然下落或窗口雪恢复。
+- M4.2 Release soak、100-HWND fixture、scene_probe 和旧 Explorer restart 继续属于 checkpoint `635d1df...` 的历史证据，不是纠正后 M4.3 acceptance。
+- 未执行纠正后副屏 fullscreen popup、虚拟桌面切换、Explorer restart、3/4 屏或 4K 压力矩阵；这些是非阻断人工覆盖，不冒充已完成。未重跑 M3 A–F。
+
+当前 Release 产物：`E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe`，392704 bytes，LastWriteTime `2026-08-19 19:15:17.062 +08:00`，SHA-256 `1590C75088762EF2D92D405EF37B655C31F66077DC6187DA38556951F218C703`。它已通过 Release console tests、probe 和上述 GUI soak。
+
+完整证据状态见 `docs/evidence/M4_3_ACCEPTANCE.md`。M4.3 功能验收已 PASS，并由本提交创建 checkpoint；M4 正式封板，M5 尚未开始。

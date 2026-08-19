@@ -15,7 +15,6 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kPointerInteractionRadius = 100.0f;
 constexpr float kPointerForcePerSecond = 600.0f;
 constexpr float kMeltLifePerSecond = 0.15f;
-constexpr float kSupportTolerance = 10.0f;
 constexpr float kUnsupportedNudge = 2.0f;
 constexpr float kStateTolerance = 0.0001f;
 constexpr float kTransitionInset = 0.01f;
@@ -662,7 +661,13 @@ void SnowSimulation::respawnParticle(Particle              &particle,
 
 bool SnowSimulation::particleIsValid(const Particle &particle) const noexcept
 {
-    return findDisplay(particle.displayId) != nullptr &&
+    const bool supportStateIsValid =
+        particle.landed
+            ? particle.supportCarrierId.value != 0
+            : particle.supportCarrierId.value == 0 &&
+                  particle.supportOwnerWindowId.value == 0 &&
+                  !particle.supportHidden;
+    return supportStateIsValid && findDisplay(particle.displayId) != nullptr &&
            isFinite(particle.previousPosition) && isFinite(particle.position) &&
            std::isfinite(particle.fallSpeedPerSecond) &&
            particle.fallSpeedPerSecond > 0.0f &&
@@ -675,37 +680,93 @@ bool SnowSimulation::particleIsValid(const Particle &particle) const noexcept
            particle.life > 0.0f && particle.life <= 1.0f + kStateTolerance;
 }
 
-const CarrierSurface *SnowSimulation::supportingCarrier(
+const CarrierSurface *SnowSimulation::boundSupportingCarrier(
     const Particle &particle,
     const TrackedScene &scene) const noexcept
 {
-    const float contactY = particle.position.y + particle.radius;
-    for (const auto &carrier : scene.carriers)
+    const DisplaySnapshot *display = findDisplay(particle.displayId);
+    if (display == nullptr || particle.supportCarrierId.value == 0)
+        return nullptr;
+
+    for (std::size_t index = 0; index < scene.carriers.size(); ++index)
     {
-        if (!(carrier.displayId == particle.displayId) ||
-            !isFinite(carrier.bounds) || carrier.bounds.empty())
+        const auto &carrier = scene.carriers[index];
+        if (!(carrier.id == particle.supportCarrierId))
             continue;
 
-        // Carriers are ordered front-to-back. The circular particle's support
-        // point is its bottom tangent, while horizontal ownership remains
-        // half-open so adjacent surfaces cannot both retain it.
-        if (particle.position.x < carrier.bounds.left ||
+        // One stable carrier can be split into disjoint visible spans. Select
+        // only the span that still owns this particle's half-open x position.
+        if (!(carrier.displayId == particle.displayId) ||
+            !(carrier.ownerWindowId == particle.supportOwnerWindowId) ||
+            !carrier.canCarrySnow || !isFinite(carrier.bounds) ||
+            carrier.bounds.empty() || carrier.bounds.top < 0.0f ||
+            carrier.bounds.top >= display->logicalSize.height ||
+            particle.position.x < carrier.bounds.left ||
             particle.position.x >= carrier.bounds.right)
         {
             continue;
         }
-        if (contactY < carrier.bounds.top - kStateTolerance ||
-            contactY >= carrier.bounds.bottom)
-        {
-            continue;
-        }
-        if (std::fabs(contactY - carrier.bounds.top) < kSupportTolerance)
-        {
-            return carrier.canCarrySnow ? &carrier : nullptr;
-        }
-        return nullptr;
+
+        return &carrier;
     }
     return nullptr;
+}
+
+bool SnowSimulation::windowOwnerRemainsLive(
+    WindowId ownerWindowId,
+    const TrackedScene &scene) noexcept
+{
+    if (ownerWindowId.value == 0)
+        return false;
+
+    for (const WindowStateSnapshot &state : scene.windowStates)
+    {
+        if (!(state.id == ownerWindowId))
+            continue;
+        return state.presence == WindowPresence::active ||
+               state.presence == WindowPresence::workspaceHidden;
+    }
+
+    // A failed atomic observation is not evidence that an already-bound
+    // native owner was destroyed. SceneTracker normally retains its previous
+    // state, and this conservative fallback covers a direct core caller too.
+    return !scene.windowObservationValid;
+}
+
+bool SnowSimulation::windowOwnerHasCarrier(
+    WindowId ownerWindowId,
+    const TrackedScene &scene) noexcept
+{
+    return ownerWindowId.value != 0 &&
+           std::any_of(scene.carriers.begin(),
+                       scene.carriers.end(),
+                       [ownerWindowId](const CarrierSurface &carrier) {
+                           return carrier.ownerWindowId == ownerWindowId;
+                       });
+}
+
+bool SnowSimulation::displaySuppressesWindowCarriers(
+    DisplayId displayId,
+    const TrackedScene &scene) noexcept
+{
+    const auto found = std::find_if(
+        scene.displays.begin(),
+        scene.displays.end(),
+        [displayId](const DisplaySnapshot &display) {
+            return display.id == displayId;
+        });
+    return found != scene.displays.end() &&
+           found->windowCarriersSuppressed;
+}
+
+void SnowSimulation::releaseSupport(Particle &particle) noexcept
+{
+    particle.landed = false;
+    particle.supportCarrierId = {};
+    particle.supportOwnerWindowId = {};
+    particle.supportHidden = false;
+    particle.position.y += kUnsupportedNudge;
+    particle.previousPosition = particle.position;
 }
 
 void SnowSimulation::applyAirborneStep(Particle              &particle,
@@ -754,6 +815,8 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
         particle.previousPosition, proposedPosition, display.logicalSize);
     float earliestHit = std::numeric_limits<float>::infinity();
     Vec2 hitPosition = proposedPosition;
+    CarrierId hitCarrierId;
+    WindowId hitOwnerWindowId;
 
     const float verticalTravel =
         proposedPosition.y - particle.previousPosition.y;
@@ -764,7 +827,7 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
              ++carrierIndex)
         {
             const auto &carrier = scene.carriers[carrierIndex];
-            if (!carrier.canCarrySnow ||
+            if (carrier.id.value == 0 || !carrier.canCarrySnow ||
                 !(carrier.displayId == particle.displayId) ||
                 !isFinite(carrier.bounds) || carrier.bounds.empty())
                 continue;
@@ -811,6 +874,8 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
 
             earliestHit = hitFraction;
             hitPosition = candidatePoint;
+            hitCarrierId = carrier.id;
+            hitOwnerWindowId = carrier.ownerWindowId;
         }
     }
 
@@ -821,7 +886,9 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
                              hitPosition.y - particle.radius};
         particle.previousPosition = particle.position;
         particle.landed = true;
-        particle.life = 1.0f;
+        particle.supportCarrierId = hitCarrierId;
+        particle.supportOwnerWindowId = hitOwnerWindowId;
+        particle.supportHidden = false;
         return;
     }
 
@@ -929,14 +996,33 @@ void SnowSimulation::step(const TrackedScene &scene)
 
         if (particle.landed)
         {
-            const CarrierSurface *support = supportingCarrier(particle, scene);
+            const CarrierSurface *support = boundSupportingCarrier(
+                particle, scene);
             if (support == nullptr)
             {
-                particle.landed = false;
-                particle.position.y += kUnsupportedNudge;
-                particle.previousPosition = particle.position;
+                if (windowOwnerRemainsLive(
+                        particle.supportOwnerWindowId, scene) &&
+                    (displaySuppressesWindowCarriers(
+                         particle.displayId, scene) ||
+                     !windowOwnerHasCarrier(
+                         particle.supportOwnerWindowId, scene)))
+                {
+                    // Fullscreen and complete top-edge occlusion can suppress
+                    // every span for a live owner. Keep its landed state
+                    // dormant, invisible and unmelted until the same stable
+                    // carrier returns. Minimized/destroyed owners are reported
+                    // as retired and therefore take the release path below.
+                    particle.supportHidden = true;
+                    particle.previousPosition = particle.position;
+                    continue;
+                }
+                releaseSupport(particle);
                 continue;
             }
+
+            particle.position.y = support->bounds.top - particle.radius;
+            particle.previousPosition = particle.position;
+            particle.supportHidden = false;
 
             particle.life -= kMeltLifePerSecond * kFixedStepSeconds;
             if (particle.life <= 0.0f)
@@ -972,7 +1058,8 @@ RenderFrame SnowSimulation::buildRenderFrame(DisplayId displayId) const
     for (const auto &particle : particles_)
     {
         if (!(particle.displayId == displayId) ||
-            !particleIsValid(particle) || particle.radius <= 0.1f)
+            !particleIsValid(particle) || particle.supportHidden ||
+            particle.radius <= 0.1f)
         {
             continue;
         }
@@ -985,8 +1072,7 @@ RenderFrame SnowSimulation::buildRenderFrame(DisplayId displayId) const
         }
         frame.particles.push_back({renderCenter,
                                    particle.radius,
-                                   0.8f * (particle.landed ? particle.life
-                                                           : 1.0f),
+                                   0.8f * particle.life,
                                    particle.visualVariant});
     }
     return frame;

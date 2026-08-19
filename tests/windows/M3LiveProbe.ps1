@@ -92,6 +92,17 @@ public static class YukiM3Probe
         public IntPtr Payload;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct APPBARDATA
+    {
+        public int Size;
+        public IntPtr Window;
+        public uint CallbackMessage;
+        public uint Edge;
+        public RECT Rect;
+        public IntPtr Parameter;
+    }
+
     public delegate bool WindowCallback(IntPtr window, IntPtr context);
     public delegate bool MonitorCallback(IntPtr monitor, IntPtr dc,
                                          ref RECT rect, IntPtr context);
@@ -100,6 +111,8 @@ public static class YukiM3Probe
     [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorCallback callback, IntPtr context);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string windowName);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll", SetLastError = true)] public static extern int GetWindowRgn(IntPtr window, IntPtr region);
@@ -114,6 +127,7 @@ public static class YukiM3Probe
     [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr window);
     [DllImport("user32.dll")] public static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
     [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMilliseconds, out IntPtr result);
+    [DllImport("shell32.dll")] public static extern UIntPtr SHAppBarMessage(uint message, ref APPBARDATA data);
 
     public sealed class WindowRecord
     {
@@ -147,8 +161,14 @@ public static class YukiM3Probe
             case 1: return "null";
             case 2: return "simple";
             case 3: return "complex";
+            case 4: return "implicit_rect";
             default: return "error";
             }
+        }
+
+        public string SourceName()
+        {
+            return RegionKind == 4 ? "shell_implicit_rect" : "window_region";
         }
     }
 
@@ -201,6 +221,12 @@ public static class YukiM3Probe
     public static TaskbarRecord[] Taskbars()
     {
         var records = new List<TaskbarRecord>();
+        IntPtr shellWindow = GetShellWindow();
+        uint shellProcessId = 0;
+        bool shellProcessKnown = shellWindow != IntPtr.Zero &&
+            GetWindowThreadProcessId(shellWindow, out shellProcessId) != 0 &&
+            shellProcessId != 0;
+        IntPtr primaryTaskbar = FindWindow("Shell_TrayWnd", null);
         EnumWindows((window, ignored) => {
             if (!IsWindowVisible(window)) return true;
             var name = new StringBuilder(64);
@@ -211,8 +237,15 @@ public static class YukiM3Probe
             else if (className == "Shell_SecondaryTrayWnd") role = "secondary";
             else return true;
 
-            RECT outer;
-            bool outerSucceeded = GetWindowRect(window, out outer);
+            uint taskbarProcessId = 0;
+            bool trustedShellWindow = shellProcessKnown &&
+                GetWindowThreadProcessId(window, out taskbarProcessId) != 0 &&
+                taskbarProcessId == shellProcessId &&
+                (role != "primary" || window == primaryTaskbar);
+
+            RECT outerBefore;
+            RECT outerAfter;
+            bool outerBeforeSucceeded = GetWindowRect(window, out outerBefore);
 
             RECT local = new RECT();
             int kind = 0;
@@ -221,39 +254,82 @@ public static class YukiM3Probe
             if (region == IntPtr.Zero)
             {
                 error = Marshal.GetLastWin32Error();
+                if (error == 0) error = 8;
             }
             else
             {
                 try
                 {
                     kind = GetWindowRgn(window, region);
-                    if (kind == 0)
-                    {
-                        error = Marshal.GetLastWin32Error();
-                    }
-                    else
+                    if (kind == 2)
                     {
                         int boxKind = GetRgnBox(region, out local);
-                        if (boxKind == 0)
+                        if (boxKind != 2)
                         {
                             kind = 0;
-                            error = Marshal.GetLastWin32Error();
+                            error = 13;
                         }
-                        else
-                        {
-                            kind = boxKind;
-                        }
+                    }
+                    else if (kind != 0 && kind != 1 && kind != 3)
+                    {
+                        kind = 0;
+                        error = 13;
                     }
                 }
                 finally
                 {
-                    DeleteObject(region);
+                    if (!DeleteObject(region) && error == 0) error = 31;
+                }
+            }
+
+            bool outerAfterSucceeded = GetWindowRect(window, out outerAfter);
+            IntPtr shellWindowAfter = GetShellWindow();
+            uint shellProcessIdAfter = 0;
+            bool trustedShellWindowAfter = shellWindowAfter != IntPtr.Zero &&
+                GetWindowThreadProcessId(shellWindowAfter,
+                                         out shellProcessIdAfter) != 0 &&
+                shellProcessIdAfter == shellProcessId &&
+                GetWindowThreadProcessId(window, out taskbarProcessId) != 0 &&
+                taskbarProcessId == shellProcessIdAfter &&
+                (role != "primary" ||
+                 window == FindWindow("Shell_TrayWnd", null));
+            bool outerStable = outerBeforeSucceeded && outerAfterSucceeded &&
+                outerBefore.Left == outerAfter.Left &&
+                outerBefore.Top == outerAfter.Top &&
+                outerBefore.Right == outerAfter.Right &&
+                outerBefore.Bottom == outerAfter.Bottom;
+            RECT outer = outerAfterSucceeded ? outerAfter : outerBefore;
+            trustedShellWindow = trustedShellWindow &&
+                trustedShellWindowAfter;
+            if (!trustedShellWindow && error == 0) error = 1237;
+            if (!outerStable && error == 0) error = 1237;
+
+            // GetWindowRgn reports ERROR both for a genuine failure and for a
+            // window without an explicit Region. Match production exactly:
+            // only a stable, class/PID-validated Shell taskbar may use its
+            // complete local outer rectangle as the implicit Region.
+            if (kind == 0 && error == 0 && trustedShellWindow && outerStable)
+            {
+                long width = (long)outer.Right - outer.Left;
+                long height = (long)outer.Bottom - outer.Top;
+                if (width > 0 && height > 0 &&
+                    width <= Int32.MaxValue && height <= Int32.MaxValue)
+                {
+                    local.Left = 0;
+                    local.Top = 0;
+                    local.Right = (int)width;
+                    local.Bottom = (int)height;
+                    kind = 4;
+                }
+                else
+                {
+                    error = 13;
                 }
             }
 
             RECT effective = new RECT();
             RECT insets = new RECT();
-            if (outerSucceeded)
+            if (outerStable && error == 0 && (kind == 2 || kind == 4))
             {
                 effective.Left = outer.Left + local.Left;
                 effective.Top = outer.Top + local.Top;
@@ -273,11 +349,38 @@ public static class YukiM3Probe
                 Insets = insets,
                 RegionKind = kind,
                 Error = error,
-                OuterSucceeded = outerSucceeded
+                OuterSucceeded = outerStable
             });
             return true;
         }, IntPtr.Zero);
         return records.ToArray();
+    }
+
+    // Returns "fixed" only when the global AppBar state does not advertise
+    // auto-hide. Once auto-hide is advertised, an exact per-monitor/per-edge
+    // owner match is required; mismatch and query ambiguity stay "unknown".
+    public static string TaskbarAutoHideState(long rawWindow, uint edge,
+                                               int left, int top,
+                                               int right, int bottom)
+    {
+        IntPtr window = new IntPtr(rawWindow);
+        if (window == IntPtr.Zero || edge > 3u) return "unknown";
+        var state = new APPBARDATA();
+        state.Size = Marshal.SizeOf(typeof(APPBARDATA));
+        state.Window = window;
+        ulong flags = SHAppBarMessage(4u, ref state).ToUInt64();
+        if ((flags & 1u) == 0u) return "fixed";
+
+        var owner = new APPBARDATA();
+        owner.Size = Marshal.SizeOf(typeof(APPBARDATA));
+        owner.Edge = edge;
+        owner.Rect.Left = left;
+        owner.Rect.Top = top;
+        owner.Rect.Right = right;
+        owner.Rect.Bottom = bottom;
+        IntPtr registered = new IntPtr(unchecked((long)
+            SHAppBarMessage(11u, ref owner).ToUInt64()));
+        return registered == window ? "registered" : "unknown";
     }
 
     public static bool IsResponsive(IntPtr window, uint timeoutMilliseconds)
@@ -371,6 +474,12 @@ function Convert-TaskbarCoordinatesToText {
     param([object]$Rect)
     return '{0},{1},{2},{3}' -f $Rect.Left, $Rect.Top,
         $Rect.Right, $Rect.Bottom
+}
+
+function Test-TaskbarRegionSourceKindPair {
+    param([string]$Source, [string]$Kind)
+    return ($Source -eq 'window_region' -and $Kind -eq 'simple') -or
+        ($Source -eq 'shell_implicit_rect' -and $Kind -eq 'implicit_rect')
 }
 
 function Get-TaskbarFragmentEdge {
@@ -525,9 +634,15 @@ function Resolve-LiveTaskbarRegions {
             -not [bool]$raw.outer_succeeded) {
             $localErrors.Add("$label outer rectangle query failed")
         }
-        if ($null -eq $raw -or -not $raw.ContainsKey('kind') -or
-            [string]$raw.kind -ne 'simple') {
-            $localErrors.Add("$label does not have a SIMPLE region")
+        $rawSource = if ($null -ne $raw -and $raw.ContainsKey('source')) {
+            [string]$raw.source
+        } else { '' }
+        $rawKind = if ($null -ne $raw -and $raw.ContainsKey('kind')) {
+            [string]$raw.kind
+        } else { '' }
+        if (-not (Test-TaskbarRegionSourceKindPair $rawSource $rawKind)) {
+            $localErrors.Add(
+                "$label source/kind=$rawSource/$rawKind is not an approved Shell Region observation")
         }
         $nativeError = [uint64]0
         if ($null -eq $raw -or -not $raw.ContainsKey('error') -or
@@ -579,6 +694,13 @@ function Resolve-LiveTaskbarRegions {
                     [string]$raw.inset -ne $insetText) {
                     $localErrors.Add("$label inset is inconsistent")
                 }
+                if ($rawKind -eq 'implicit_rect' -and
+                    ($local.Left -ne 0 -or $local.Top -ne 0 -or
+                     $local.Right -ne $outerWidth -or
+                     $local.Bottom -ne $outerHeight)) {
+                    $localErrors.Add(
+                        "$label implicit Region is not the complete local outer rectangle")
+                }
             }
         }
 
@@ -587,6 +709,8 @@ function Resolve-LiveTaskbarRegions {
         $effectiveText = '0,0,0,0'
         $ownerRect = ''
         $ownerPrimary = $false
+        $autoHideState = 'unknown'
+        $snowSurface = 'unavailable'
         if ($null -ne $rawEffective) {
             $candidates = [Collections.Generic.List[object]]::new()
             $positiveIntersectionCount = 0
@@ -654,6 +778,52 @@ function Resolve-LiveTaskbarRegions {
                     }
                     $ownerRect = [string]$match.Monitor.RectText
                     $ownerPrimary = [bool]$match.Monitor.Primary
+
+                    if ($raw.ContainsKey('auto_hide_state')) {
+                        $autoHideState = [string]$raw.auto_hide_state
+                    } elseif ($raw.ContainsKey('handle')) {
+                        $rawWindow = [int64]0
+                        $edgeValue = switch ($edge) {
+                            'left' { 0 }
+                            'top' { 1 }
+                            'right' { 2 }
+                            'bottom' { 3 }
+                            default { -1 }
+                        }
+                        if ($edgeValue -ge 0 -and
+                            [int64]::TryParse(
+                                [string]$raw.handle, [ref]$rawWindow)) {
+                            $autoHideState =
+                                [YukiM3Probe]::TaskbarAutoHideState(
+                                    $rawWindow, [uint32]$edgeValue,
+                                    [int]$match.Monitor.Rect.Left,
+                                    [int]$match.Monitor.Rect.Top,
+                                    [int]$match.Monitor.Rect.Right,
+                                    [int]$match.Monitor.Rect.Bottom)
+                        }
+                    }
+
+                    $nominalThickness = if ($edge -in @('top', 'bottom')) {
+                        $local.Bottom - $local.Top
+                    } else {
+                        $local.Right - $local.Left
+                    }
+                    $visibleThickness = if ($edge -in @('top', 'bottom')) {
+                        $match.Fragment.Bottom - $match.Fragment.Top
+                    } else {
+                        $match.Fragment.Right - $match.Fragment.Left
+                    }
+                    $fullyExposed = $match.HasCarrier -and
+                        $nominalThickness -gt 2 -and
+                        $visibleThickness -gt 0 -and
+                        $visibleThickness -le ($nominalThickness + 2) -and
+                        ($visibleThickness + 2) -ge $nominalThickness
+                    if ($fullyExposed -and $autoHideState -eq 'fixed') {
+                        $snowSurface = 'fixed_visible'
+                    } elseif ($fullyExposed -and
+                        $autoHideState -eq 'registered') {
+                        $snowSurface = 'autohide_exposed'
+                    }
                 }
             }
         }
@@ -679,11 +849,14 @@ function Resolve-LiveTaskbarRegions {
             kind = if ($null -ne $raw -and $raw.ContainsKey('kind')) {
                 [string]$raw.kind
             } else { '' }
+            source = $rawSource
             error = if ($null -ne $raw -and $raw.ContainsKey('error')) {
                 [string]$raw.error
             } else { '' }
             carrier = $carrier
             edge = $edge
+            auto_hide_state = $autoHideState
+            snow_surface = $snowSurface
             owner_rect = $ownerRect
             owner_primary = $ownerPrimary
             outer_succeeded = $null -ne $raw -and
@@ -708,8 +881,8 @@ function Get-TaskbarRegionRecordErrors {
     $recordMap = Convert-ToKeyValueDictionary $Record
     $recordErrors = [Collections.Generic.List[string]]::new()
     foreach ($requiredKey in @(
-        'class', 'outer', 'local', 'effective', 'inset', 'kind', 'error',
-        'carrier', 'edge')) {
+        'class', 'outer', 'local', 'effective', 'inset', 'source', 'kind', 'error',
+        'carrier', 'edge', 'snow_surface')) {
         if ($null -eq $recordMap -or
             -not $recordMap.ContainsKey($requiredKey)) {
             $recordErrors.Add("$Label missing $requiredKey")
@@ -730,9 +903,12 @@ function Get-TaskbarRegionRecordErrors {
         [string]$recordMap.class -notin @('primary', 'secondary')) {
         $recordErrors.Add("$Label class=$($recordMap.class)")
     }
-    if ($recordMap.ContainsKey('kind') -and
-        [string]$recordMap.kind -ne 'simple') {
-        $recordErrors.Add("$Label kind=$($recordMap.kind), expected=simple")
+    if ($recordMap.ContainsKey('source') -and
+        $recordMap.ContainsKey('kind') -and
+        -not (Test-TaskbarRegionSourceKindPair `
+            ([string]$recordMap.source) ([string]$recordMap.kind))) {
+        $recordErrors.Add(
+            "$Label source/kind=$($recordMap.source)/$($recordMap.kind)")
     }
     if ($recordMap.ContainsKey('error')) {
         $regionError = [uint64]0
@@ -757,6 +933,29 @@ function Get-TaskbarRegionRecordErrors {
     } else { '' }
     if ($edgeText -notin @('top', 'bottom', 'left', 'right')) {
         $recordErrors.Add("$Label edge=$edgeText")
+    }
+    $snowSurfaceText = if ($recordMap.ContainsKey('snow_surface')) {
+        [string]$recordMap.snow_surface
+    } else { '' }
+    if ($snowSurfaceText -notin @(
+            'unavailable', 'fixed_visible', 'autohide_exposed')) {
+        $recordErrors.Add("$Label snow_surface=$snowSurfaceText")
+    }
+    if ($snowSurfaceText -ne 'unavailable' -and $carrier -ne 1) {
+        $recordErrors.Add(
+            "$Label snow_surface=$snowSurfaceText has no raw carrier")
+    }
+    if ($recordMap.ContainsKey('auto_hide_state')) {
+        $autoHideState = [string]$recordMap.auto_hide_state
+        if ($autoHideState -notin @('unknown', 'fixed', 'registered')) {
+            $recordErrors.Add("$Label auto_hide_state=$autoHideState")
+        } elseif (($snowSurfaceText -eq 'fixed_visible' -and
+                   $autoHideState -ne 'fixed') -or
+                  ($snowSurfaceText -eq 'autohide_exposed' -and
+                   $autoHideState -ne 'registered')) {
+            $recordErrors.Add(
+                "$Label snow_surface=$snowSurfaceText contradicts auto_hide_state=$autoHideState")
+        }
     }
     if ($recordMap.ContainsKey('display')) {
         $display = [uint64]0
@@ -793,6 +992,13 @@ function Get-TaskbarRegionRecordErrors {
         $recordErrors.Add("$Label local region is outside its outer rectangle")
         return @($recordErrors)
     }
+    if ([string]$recordMap.kind -eq 'implicit_rect' -and
+        ($local.Left -ne 0 -or $local.Top -ne 0 -or
+         $local.Right -ne $outerWidth -or
+         $local.Bottom -ne $outerHeight)) {
+        $recordErrors.Add(
+            "$Label implicit Region is not the complete local outer rectangle")
+    }
 
     $rawEffective = [pscustomobject]@{
         Left = $outer.Left + $local.Left
@@ -825,6 +1031,24 @@ function Get-TaskbarRegionRecordErrors {
          $effective.Right -ne 0 -or $effective.Bottom -ne 0)) {
         $recordErrors.Add(
             "$Label no-carrier observation has a nonempty effective rectangle")
+    }
+    if ($snowSurfaceText -ne 'unavailable') {
+        $nominalThickness = if ($edgeText -in @('top', 'bottom')) {
+            $local.Bottom - $local.Top
+        } else {
+            $local.Right - $local.Left
+        }
+        $visibleThickness = if ($edgeText -in @('top', 'bottom')) {
+            $effective.Bottom - $effective.Top
+        } else {
+            $effective.Right - $effective.Left
+        }
+        if ($nominalThickness -le 2 -or $visibleThickness -le 0 -or
+            $visibleThickness -gt ($nominalThickness + 2) -or
+            ($visibleThickness + 2) -lt $nominalThickness) {
+            $recordErrors.Add(
+                "$Label publishes a snow surface without full exposure")
+        }
     }
     if ([string]$recordMap.inset -ne $expectedInset) {
         $recordErrors.Add("$Label inset is inconsistent")
@@ -1062,18 +1286,17 @@ function Select-TaskbarRegionVerifiedBatch {
             foreach ($requiredKey in @(
                 'source', 'class', 'outer', 'local', 'effective',
                 'inset', 'kind', 'status', 'error', 'display',
-                'carrier', 'edge')) {
+                'carrier', 'edge', 'snow_surface')) {
                 if (-not $values.ContainsKey($requiredKey)) {
                     $selectionErrors.Add("$label missing $requiredKey")
                 }
             }
             if ($values.ContainsKey('source') -and
-                [string]$values.source -ne 'window_region') {
-                $selectionErrors.Add("$label source=$($values.source)")
-            }
-            if ($values.ContainsKey('kind') -and
-                [string]$values.kind -ne 'simple') {
-                $selectionErrors.Add("$label kind=$($values.kind), expected=simple")
+                $values.ContainsKey('kind') -and
+                -not (Test-TaskbarRegionSourceKindPair `
+                    ([string]$values.source) ([string]$values.kind))) {
+                $selectionErrors.Add(
+                    "$label source/kind=$($values.source)/$($values.kind)")
             }
             if ($values.ContainsKey('status') -and
                 [string]$values.status -ne 'success') {
@@ -1112,6 +1335,9 @@ function Select-TaskbarRegionVerifiedBatch {
                 kind = if ($values.ContainsKey('kind')) {
                     [string]$values.kind
                 } else { '' }
+                source = if ($values.ContainsKey('source')) {
+                    [string]$values.source
+                } else { '' }
                 error = if ($values.ContainsKey('error')) {
                     [string]$values.error
                 } else { '' }
@@ -1120,6 +1346,9 @@ function Select-TaskbarRegionVerifiedBatch {
                 } else { '' }
                 edge = if ($values.ContainsKey('edge')) {
                     [string]$values.edge
+                } else { '' }
+                snow_surface = if ($values.ContainsKey('snow_surface')) {
+                    [string]$values.snow_surface
                 } else { '' }
                 display = if ($values.ContainsKey('display')) {
                     [string]$values.display
@@ -1137,7 +1366,7 @@ function Select-TaskbarRegionVerifiedBatch {
             foreach ($requiredKey in @(
                 'source', 'class', 'outer', 'local', 'effective',
                 'inset', 'kind', 'status', 'error', 'display',
-                'carrier', 'edge')) {
+                'carrier', 'edge', 'snow_surface')) {
                 if (-not $values.ContainsKey($requiredKey)) {
                     $selectionErrors.Add("$label empty marker missing $requiredKey")
                 }
@@ -1155,6 +1384,7 @@ function Select-TaskbarRegionVerifiedBatch {
                 display = '0'
                 carrier = '0'
                 edge = 'none'
+                snow_surface = 'unavailable'
             }.GetEnumerator()) {
                 if ($values.ContainsKey([string]$field.Key) -and
                     [string]$values[[string]$field.Key] -ne
@@ -1384,14 +1614,18 @@ function Get-TaskbarRegionContractErrors {
         $label = "taskbar_region[$lineIndex]"
         foreach ($requiredKey in @(
             'source', 'class', 'outer', 'local', 'effective',
-            'inset', 'kind', 'error', 'carrier', 'edge', 'display')) {
+            'inset', 'kind', 'error', 'carrier', 'edge', 'snow_surface',
+            'display')) {
             if (-not $values.ContainsKey($requiredKey)) {
                 $contractErrors.Add("$label missing $requiredKey")
             }
         }
         if ($values.ContainsKey('source') -and
-            [string]$values.source -ne 'window_region') {
-            $contractErrors.Add("$label source=$($values.source)")
+            $values.ContainsKey('kind') -and
+            -not (Test-TaskbarRegionSourceKindPair `
+                ([string]$values.source) ([string]$values.kind))) {
+            $contractErrors.Add(
+                "$label source/kind=$($values.source)/$($values.kind)")
         }
 
         $outer = if ($values.ContainsKey('outer')) {
@@ -1425,6 +1659,9 @@ function Get-TaskbarRegionContractErrors {
             kind = if ($values.ContainsKey('kind')) {
                 [string]$values.kind
             } else { '' }
+            source = if ($values.ContainsKey('source')) {
+                [string]$values.source
+            } else { '' }
             error = if ($values.ContainsKey('error')) {
                 [string]$values.error
             } else { '' }
@@ -1433,6 +1670,9 @@ function Get-TaskbarRegionContractErrors {
             } else { '' }
             edge = if ($values.ContainsKey('edge')) {
                 [string]$values.edge
+            } else { '' }
+            snow_surface = if ($values.ContainsKey('snow_surface')) {
+                [string]$values.snow_surface
             } else { '' }
             display = if ($values.ContainsKey('display')) {
                 [string]$values.display
@@ -1483,8 +1723,8 @@ function Get-TaskbarRegionContractErrors {
         $live = $liveByKey[$key]
         $logged = $loggedByKey[$key]
         foreach ($field in @(
-            'local', 'effective', 'inset', 'kind', 'error',
-            'carrier', 'edge')) {
+            'local', 'effective', 'inset', 'source', 'kind', 'error',
+            'carrier', 'edge', 'snow_surface')) {
             if ([string]$live[$field] -ne [string]$logged[$field]) {
                 $contractErrors.Add(
                     "taskbar_region $key $field does not match live region")
@@ -1531,8 +1771,9 @@ function Get-TaskbarCarrierRegionErrors {
     $carrierCount = [uint64]0
     foreach ($line in @($RegionLines)) {
         $row = Convert-ToKeyValueMap ([string]$line)
-        if ($row.ContainsKey('carrier') -and
-            [string]$row.carrier -eq '1') {
+        if ($row.ContainsKey('snow_surface') -and
+            [string]$row.snow_surface -in @(
+                'fixed_visible', 'autohide_exposed')) {
             ++$carrierCount
         }
     }
@@ -2270,12 +2511,14 @@ function Get-LiveSnapshot {
     $taskbars = @([YukiM3Probe]::Taskbars())
     $rawTaskbarState = @($taskbars | ForEach-Object {
         [pscustomobject]@{
+            handle = [string]$_.Handle.ToInt64()
             class = [string]$_.ClassRole
             outer = [string]$_.OuterRect
             local = [string]$_.LocalRegionRect
             raw_effective = [string]$_.EffectiveRect
             inset = [string]$_.Insets
             kind = [string]$_.KindName()
+            source = [string]$_.SourceName()
             error = [string]$_.Error
             outer_succeeded = [bool]$_.OuterSucceeded
         }
@@ -2964,7 +3207,7 @@ function Invoke-M3ProbeContractTests {
         'StrictMode null-array selection contract'
 
     $region10 =
-        '2026-08-18 12:00:00.011 taskbar_region session=42 capture=10 index=0 total=1 stage=verified context=periodic source=window_region class=primary kind=simple status=success error=0 carrier=1 edge=bottom outer=(0,100)-(100,120) local=(0,0)-(100,20) effective=(0,100)-(100,120) inset=(0,0,0,0) display=1'
+        '2026-08-18 12:00:00.011 taskbar_region session=42 capture=10 index=0 total=1 stage=verified context=periodic source=window_region class=primary kind=simple status=success error=0 carrier=1 edge=bottom snow_surface=fixed_visible outer=(0,100)-(100,120) local=(0,0)-(100,20) effective=(0,100)-(100,120) inset=(0,0,0,0) display=1'
     $region12 = $region10.Replace('capture=10', 'capture=12').Replace(
         '12:00:00.011', '12:00:00.041')
     $region = Select-TaskbarRegionVerifiedBatch `
@@ -2976,6 +3219,121 @@ function Invoke-M3ProbeContractTests {
         $recovered.State $region.Lines $region.EmptyBatch $region.Capture
     & $assert (@($carrierRegionErrors).Count -eq 0) `
         'carrier/Region aggregate contract'
+
+    $hiddenCarrierLine = $readyLine.Replace(
+        'taskbar_carriers=1', 'taskbar_carriers=0').Replace(
+        'capture=10', 'capture=14')
+    $hiddenCarrier = Select-TaskbarCarrierState `
+        @($hiddenCarrierLine) '42' 7 $since
+    $hiddenRegion = $region10.Replace('capture=10', 'capture=14').Replace(
+        'snow_surface=fixed_visible', 'snow_surface=unavailable')
+    $hiddenRegionSelection = Select-TaskbarRegionVerifiedBatch `
+        @($hiddenRegion) '42' $true 14
+    $hiddenCarrierErrors = Get-TaskbarCarrierRegionErrors `
+        $hiddenCarrier.State $hiddenRegionSelection.Lines `
+        $hiddenRegionSelection.EmptyBatch $hiddenRegionSelection.Capture
+    & $assert (@($hiddenCarrier.Errors).Count -eq 0 -and
+        @($hiddenRegionSelection.Errors).Count -eq 0 -and
+        @($hiddenCarrierErrors).Count -eq 0) `
+        'raw wake-strip carrier with unavailable snow surface aggregates to zero published carriers'
+    $oldWakeCountErrors = Get-TaskbarCarrierRegionErrors `
+        $ready.State $hiddenRegionSelection.Lines `
+        $hiddenRegionSelection.EmptyBatch $hiddenRegionSelection.Capture
+    & $assert (@($oldWakeCountErrors).Count -gt 0) `
+        'raw carrier count was incorrectly accepted as a published snow carrier count'
+
+    $implicitRegion = $region12.Replace(
+        'source=window_region', 'source=shell_implicit_rect').Replace(
+        'kind=simple', 'kind=implicit_rect')
+    $implicitSelection = Select-TaskbarRegionVerifiedBatch `
+        @($implicitRegion) '42' $true 12
+    & $assert (@($implicitSelection.Errors).Count -eq 0 -and
+        @($implicitSelection.Lines).Count -eq 1) `
+        "trusted Shell implicit Region log contract errors=$(@($implicitSelection.Errors) -join '|')"
+
+    $mismatchedRegion = $implicitRegion.Replace(
+        'source=shell_implicit_rect', 'source=window_region')
+    $mismatchedSelection = Select-TaskbarRegionVerifiedBatch `
+        @($mismatchedRegion) '42' $true 12
+    & $assert (@($mismatchedSelection.Errors).Count -gt 0) `
+        'mismatched taskbar Region source/kind pair was accepted'
+
+    $liveImplicitRaw = [pscustomobject]@{
+        class = 'primary'
+        outer = '0,100,100,120'
+        local = '0,0,100,20'
+        raw_effective = '0,100,100,120'
+        inset = '0,0,0,0'
+        source = 'shell_implicit_rect'
+        kind = 'implicit_rect'
+        error = '0'
+        auto_hide_state = 'fixed'
+        outer_succeeded = $true
+    }
+    $liveMonitor = [pscustomobject]@{
+        rect = '0,0,100,120'
+        work = '0,0,100,100'
+        primary = $true
+    }
+    $liveImplicit = Resolve-LiveTaskbarRegions `
+        @($liveImplicitRaw) @($liveMonitor)
+    & $assert (@($liveImplicit.Errors).Count -eq 0 -and
+        @($liveImplicit.Records).Count -eq 1 -and
+        [string]$liveImplicit.Records[0].source -eq 'shell_implicit_rect' -and
+        [string]$liveImplicit.Records[0].carrier -eq '1' -and
+        [string]$liveImplicit.Records[0].snow_surface -eq 'fixed_visible') `
+        "live implicit Shell rectangle did not resolve errors=$(@($liveImplicit.Errors) -join '|')"
+
+    $unknownOwnerRaw = $liveImplicitRaw | Select-Object *
+    $unknownOwnerRaw.auto_hide_state = 'unknown'
+    $unknownOwner = Resolve-LiveTaskbarRegions `
+        @($unknownOwnerRaw) @($liveMonitor)
+    $registeredExpandedRaw = $liveImplicitRaw | Select-Object *
+    $registeredExpandedRaw.auto_hide_state = 'registered'
+    $registeredExpanded = Resolve-LiveTaskbarRegions `
+        @($registeredExpandedRaw) @($liveMonitor)
+    & $assert (@($unknownOwner.Errors).Count -eq 0 -and
+        [string]$unknownOwner.Records[0].snow_surface -eq 'unavailable' -and
+        @($registeredExpanded.Errors).Count -eq 0 -and
+        [string]$registeredExpanded.Records[0].snow_surface -eq
+            'autohide_exposed') `
+        'AppBar owner uncertainty and exact expanded auto-hide ownership were not separated'
+
+    $registeredWakeRaw = [pscustomobject]@{
+        class = 'primary'
+        outer = '0,119,100,139'
+        local = '0,0,100,20'
+        raw_effective = '0,119,100,139'
+        inset = '0,0,0,0'
+        source = 'shell_implicit_rect'
+        kind = 'implicit_rect'
+        error = '0'
+        auto_hide_state = 'registered'
+        outer_succeeded = $true
+    }
+    $registeredWake = Resolve-LiveTaskbarRegions `
+        @($registeredWakeRaw) @($liveMonitor)
+    & $assert (@($registeredWake.Errors).Count -eq 0 -and
+        [string]$registeredWake.Records[0].carrier -eq '1' -and
+        [string]$registeredWake.Records[0].snow_surface -eq 'unavailable') `
+        'registered one-pixel wake strip became a published snow surface'
+
+    $badLiveImplicit = [pscustomobject]@{
+        class = 'primary'
+        outer = '0,100,100,120'
+        local = '0,1,100,20'
+        raw_effective = '0,101,100,120'
+        inset = '0,1,0,0'
+        source = 'shell_implicit_rect'
+        kind = 'implicit_rect'
+        error = '0'
+        auto_hide_state = 'fixed'
+        outer_succeeded = $true
+    }
+    $badLiveResolution = Resolve-LiveTaskbarRegions `
+        @($badLiveImplicit) @($liveMonitor)
+    & $assert (@($badLiveResolution.Errors).Count -gt 0) `
+        'inset live rectangle was accepted as an implicit Shell Region'
 
     $makeMonitor = {
         param([string[]]$Devices, [uint64]$Id,

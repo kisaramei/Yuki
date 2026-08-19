@@ -103,7 +103,8 @@ void AppendSystemCarriers(
             {MakeSystemCarrierId(display.id, obstacle.stableKey),
              display.id,
              *local,
-             obstacle.canCarrySnow});
+             obstacle.canCarrySnow,
+             {}});
     }
 }
 
@@ -154,7 +155,8 @@ void AppendWindowTopCarriers(DesktopSnapshot          &snapshot,
                 {carrierId,
                  display.id,
                  {left, top, right, bottom},
-                 true});
+                 true,
+                 fragment.id});
         }
     }
 }
@@ -397,6 +399,18 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
             windowScene.health == SnapshotHealth::failed ||
             displayScene == nullptr ||
             displayScene->mode == DisplaySceneMode::groundFallback;
+        const auto publishedDisplay = std::find_if(
+            snapshot.displays.begin(),
+            snapshot.displays.end(),
+            [&display](const DisplaySnapshot &candidate) {
+                return candidate.id == display.id;
+            });
+        if (publishedDisplay != snapshot.displays.end())
+        {
+            publishedDisplay->windowCarriersSuppressed =
+                groundFallback ||
+                displayScene->mode != DisplaySceneMode::normal;
+        }
         if (!groundFallback &&
             displayScene->mode == DisplaySceneMode::normal)
         {

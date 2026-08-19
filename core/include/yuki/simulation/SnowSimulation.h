@@ -67,6 +67,9 @@ class SnowSimulation
         float     phase              = 0.0f;
         float     life               = 1.0f;
         bool      landed             = false;
+        CarrierId supportCarrierId;
+        WindowId  supportOwnerWindowId;
+        bool      supportHidden      = false;
         std::uint32_t visualVariant  = 0;
     };
 
@@ -92,9 +95,19 @@ class SnowSimulation
     void respawnParticle(Particle              &particle,
                          const DisplaySnapshot &display);
     [[nodiscard]] bool particleIsValid(const Particle &particle) const noexcept;
-    [[nodiscard]] const CarrierSurface *
-    supportingCarrier(const Particle &particle,
-                      const TrackedScene &scene) const noexcept;
+    [[nodiscard]] const CarrierSurface *boundSupportingCarrier(
+        const Particle &particle,
+        const TrackedScene &scene) const noexcept;
+    [[nodiscard]] static bool windowOwnerRemainsLive(
+        WindowId ownerWindowId,
+        const TrackedScene &scene) noexcept;
+    [[nodiscard]] static bool windowOwnerHasCarrier(
+        WindowId ownerWindowId,
+        const TrackedScene &scene) noexcept;
+    [[nodiscard]] static bool displaySuppressesWindowCarriers(
+        DisplayId displayId,
+        const TrackedScene &scene) noexcept;
+    static void releaseSupport(Particle &particle) noexcept;
     void applyAirborneStep(Particle              &particle,
                            const DisplaySnapshot &display,
                            const TrackedScene     &scene);

@@ -41,6 +41,11 @@ struct DisplaySnapshot
     Size      logicalSize;
     Size      pixelSize;
     Vec2      devicePixelsPerLogicalUnit{1.0f, 1.0f};
+    // True when the current scene policy intentionally withholds every
+    // ordinary window carrier on this display (for example,
+    // fullscreen-ground). This is transient scene state, not topology, and
+    // must not trigger particle redistribution by itself.
+    bool      windowCarriersSuppressed = false;
 };
 
 enum class DisplayEdge : std::uint8_t
@@ -85,6 +90,11 @@ struct CarrierSurface
     DisplayId displayId;
     Rect      bounds;
     bool      canCarrySnow = true;
+    // Non-zero only for a window-top carrier. It lets the simulation retain
+    // landed snow without rendering or melting it while an otherwise-live
+    // owner has all of its top spans suppressed by fullscreen or complete
+    // occlusion policy. A retired owner still releases its snow normally.
+    WindowId  ownerWindowId{};
 };
 
 struct PointerSample

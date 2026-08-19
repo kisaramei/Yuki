@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -1533,6 +1534,13 @@ void TestTaskbarRegionGeometry(TestContext &test)
     test.check(!yuki::windows::TaskbarGeometrySetsEqual(
                     std::vector{fullRecord}, std::vector{popupRecord}),
                "fullscreen popup evidence participates in the atomic taskbar epoch");
+    TaskbarGeometryRecord snowSurfaceRecord = fullRecord;
+    snowSurfaceRecord.snowSurfaceState =
+        yuki::windows::TaskbarSnowSurfaceState::fixedVisible;
+    test.check(!yuki::windows::TaskbarGeometrySetsEqual(
+                    std::vector{fullRecord},
+                    std::vector{snowSurfaceRecord}),
+               "publishable snow-surface state participates in the atomic taskbar epoch");
 
     const yuki::windows::TaskbarFullscreenPopupEvidence completeEvidence{
         true, true, true, true, true, true};
@@ -1698,10 +1706,12 @@ void TestTaskbarRegionGeometry(TestContext &test)
 
 void TestTaskbarFullscreenExposure(TestContext &test)
 {
+    using yuki::windows::TaskbarAutoHideRegistrationState;
     using yuki::windows::TaskbarDockEdge;
     using yuki::windows::TaskbarExposureState;
     using yuki::windows::TaskbarGeometryRecord;
     using yuki::windows::TaskbarRegionKind;
+    using yuki::windows::TaskbarSnowSurfaceState;
 
     auto display = MakeDisplay(
         L"popup-secondary", {-1080, -324, 0, 1596}, 144, false);
@@ -1791,6 +1801,13 @@ void TestTaskbarFullscreenExposure(TestContext &test)
         const auto partialExposure = exposure(makeRecord(edge, partial));
         const auto roundedOneExposure = exposure(makeRecord(edge, roundedOne));
         const auto roundedTwoExposure = exposure(makeRecord(edge, roundedTwo));
+        const auto snowSurface = [](TaskbarAutoHideRegistrationState state,
+                                    const auto &geometry) {
+            return yuki::windows::ClassifyTaskbarSnowSurface(
+                state,
+                true,
+                geometry.fullyExposed());
+        };
         test.check(fullExposure.fullyExposed() &&
                        fullExposure.nominalThicknessPixels == 60 &&
                        fullExposure.visibleThicknessPixels == 60,
@@ -1808,6 +1825,36 @@ void TestTaskbarFullscreenExposure(TestContext &test)
                        roundedTwoExposure.fullyExposed() &&
                        roundedTwoExposure.visibleThicknessPixels == 58,
                    "one or two physical pixels of rounding loss are accepted");
+        test.check(snowSurface(
+                       TaskbarAutoHideRegistrationState::registeredAutoHide,
+                       fullExposure) ==
+                       TaskbarSnowSurfaceState::autoHideFullyExposed &&
+                       snowSurface(
+                           TaskbarAutoHideRegistrationState::
+                               registeredAutoHide,
+                           onePixelExposure) ==
+                           TaskbarSnowSurfaceState::unavailable &&
+                       snowSurface(
+                           TaskbarAutoHideRegistrationState::
+                               registeredAutoHide,
+                           twoPixelExposure) ==
+                           TaskbarSnowSurfaceState::unavailable &&
+                       snowSurface(
+                           TaskbarAutoHideRegistrationState::
+                               registeredAutoHide,
+                           partialExposure) ==
+                           TaskbarSnowSurfaceState::unavailable,
+                   "auto-hide wake strips and transition geometry never publish a snow carrier on any dock edge");
+        test.check(snowSurface(TaskbarAutoHideRegistrationState::fixed,
+                               fullExposure) ==
+                       TaskbarSnowSurfaceState::fixedVisible &&
+                       snowSurface(TaskbarAutoHideRegistrationState::fixed,
+                                   partialExposure) ==
+                           TaskbarSnowSurfaceState::unavailable &&
+                       snowSurface(TaskbarAutoHideRegistrationState::unknown,
+                                   fullExposure) ==
+                           TaskbarSnowSurfaceState::unavailable,
+                   "only a fully exposed proven fixed taskbar publishes fixed snow while AppBar uncertainty stays conservative");
     }
 
     const auto bottomThreePixelsShort = makeRecord(
@@ -1847,11 +1894,17 @@ void TestTaskbarFullscreenExposure(TestContext &test)
 
     auto invalidWakePopup = hidden;
     invalidWakePopup.explicitlyVisibleAboveFullscreen = true;
+    invalidWakePopup.snowSurfaceState =
+        TaskbarSnowSurfaceState::autoHideFullyExposed;
     auto invalidTransitionPopup = bottomThreePixelsShort;
     invalidTransitionPopup.explicitlyVisibleAboveFullscreen = true;
+    invalidTransitionPopup.snowSurfaceState =
+        TaskbarSnowSurfaceState::autoHideFullyExposed;
     auto validRoundedPopup = makeRecord(
         TaskbarDockEdge::bottom, {-1080, 1538, 0, 1596});
     validRoundedPopup.explicitlyVisibleAboveFullscreen = true;
+    validRoundedPopup.snowSurfaceState =
+        TaskbarSnowSurfaceState::autoHideFullyExposed;
     test.check(!yuki::windows::ValidateTaskbarGeometryObservation(
                     std::vector{invalidWakePopup}, std::vector{display})
                     .succeeded() &&
@@ -1883,6 +1936,203 @@ void TestTaskbarFullscreenExposure(TestContext &test)
                         incomplete),
                    "missing any popup evidence fact remains conservative");
     }
+}
+
+void TestShellTaskbarImplicitRegion(TestContext &test)
+{
+    using yuki::windows::TaskbarCarrierStatus;
+    using yuki::windows::TaskbarDockEdge;
+    using yuki::windows::TaskbarExposureState;
+    using yuki::windows::TaskbarGeometryRecord;
+    using yuki::windows::TaskbarRegionKind;
+
+    const RECT bottomOuter{-1600, -60, 0, 0};
+    const auto implicit = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, ERROR, std::nullopt, true, true);
+    test.check(implicit.succeeded() &&
+                   implicit.kind == TaskbarRegionKind::implicitRectangle &&
+                   implicit.localRegionRect.left == 0 &&
+                   implicit.localRegionRect.top == 0 &&
+                   implicit.localRegionRect.right == 1600 &&
+                   implicit.localRegionRect.bottom == 60,
+               "GetWindowRgn ERROR on a healthy trusted Shell observation resolves to the whole implicit local rectangle");
+
+    const auto realFailure = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, ERROR, std::nullopt, true, false);
+    const auto untrustedWindow = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, ERROR, std::nullopt, false, true);
+    const auto missingSimpleBounds =
+        yuki::windows::ResolveShellTaskbarRegion(
+            bottomOuter, SIMPLEREGION, std::nullopt, true, true);
+    const auto anomalousNativeResult =
+        yuki::windows::ResolveShellTaskbarRegion(
+            bottomOuter, 99, std::nullopt, true, true);
+    test.check(!realFailure.succeeded() &&
+                   realFailure.status == TaskbarCarrierStatus::regionError &&
+                   !untrustedWindow.succeeded() &&
+                   untrustedWindow.status ==
+                       TaskbarCarrierStatus::regionError &&
+                   !missingSimpleBounds.succeeded() &&
+                   !anomalousNativeResult.succeeded(),
+               "Region allocation, bounds, cleanup, and anomalous native failures cannot use the implicit rectangle path");
+
+    const RECT nativeBounds{0, 4, 1600, 60};
+    const auto simple = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, SIMPLEREGION, nativeBounds, true, true);
+    const auto nullRegion = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, NULLREGION, std::nullopt, true, true);
+    const auto complexRegion = yuki::windows::ResolveShellTaskbarRegion(
+        bottomOuter, COMPLEXREGION, std::nullopt, true, true);
+    test.check(simple.succeeded() &&
+                   simple.kind == TaskbarRegionKind::simpleRegion &&
+                   simple.localRegionRect.left == nativeBounds.left &&
+                   simple.localRegionRect.top == nativeBounds.top &&
+                   simple.localRegionRect.right == nativeBounds.right &&
+                   simple.localRegionRect.bottom == nativeBounds.bottom &&
+                   nullRegion.succeeded() &&
+                   nullRegion.kind == TaskbarRegionKind::nullRegion &&
+                   complexRegion.succeeded() &&
+                   complexRegion.kind == TaskbarRegionKind::complexRegion,
+               "native SIMPLE, NULL, and COMPLEX classifications remain distinct from the implicit Shell rectangle");
+
+    const auto invalidOuter = yuki::windows::ResolveShellTaskbarRegion(
+        RECT{0, 0, 0, 60}, ERROR, std::nullopt, true, true);
+    const auto overflowOuter = yuki::windows::ResolveShellTaskbarRegion(
+        RECT{(std::numeric_limits<LONG>::min)(),
+             0,
+             (std::numeric_limits<LONG>::max)(),
+             60},
+        ERROR,
+        std::nullopt,
+        true,
+        true);
+    test.check(invalidOuter.status == TaskbarCarrierStatus::invalidOuter &&
+                   overflowOuter.status == TaskbarCarrierStatus::invalidOuter,
+               "implicit local synthesis rejects empty and overflowing Shell outer rectangles");
+
+    auto display = MakeDisplay(L"implicit-negative", {-1600, -900, 0, 0},
+                               144, true);
+    display.id = yuki::DisplayId{4200};
+    const std::vector topology{display};
+    struct EdgeCase
+    {
+        TaskbarDockEdge edge;
+        RECT            expanded;
+        RECT            wakeStrip;
+        RECT            transitional;
+    };
+    const std::array edges{
+        EdgeCase{TaskbarDockEdge::top,
+                 {-1600, -900, 0, -840},
+                 {-1600, -958, 0, -898},
+                 {-1600, -930, 0, -870}},
+        EdgeCase{TaskbarDockEdge::bottom,
+                 {-1600, -60, 0, 0},
+                 {-1600, -2, 0, 58},
+                 {-1600, -30, 0, 30}},
+        EdgeCase{TaskbarDockEdge::left,
+                 {-1600, -900, -1540, 0},
+                 {-1658, -900, -1598, 0},
+                 {-1630, -900, -1570, 0}},
+        EdgeCase{TaskbarDockEdge::right,
+                 {-60, -900, 0, 0},
+                 {-2, -900, 58, 0},
+                 {-30, -900, 30, 0}}};
+
+    for (const EdgeCase &edgeCase : edges)
+    {
+        const auto makeRecord = [&](RECT outer) {
+            const auto region = yuki::windows::ResolveShellTaskbarRegion(
+                outer, ERROR, std::nullopt, true, true);
+            const auto carrier = yuki::windows::EvaluateTaskbarCarrierGeometry(
+                outer, region.localRegionRect, region.kind, topology);
+            return TaskbarGeometryRecord{true,
+                                         outer,
+                                         region.kind,
+                                         region.localRegionRect,
+                                         carrier.effectiveRect,
+                                         carrier.displayId,
+                                         carrier.edge,
+                                         carrier.hasCarrier,
+                                         false};
+        };
+        const TaskbarGeometryRecord hidden = makeRecord(edgeCase.wakeStrip);
+        const TaskbarGeometryRecord expanded = makeRecord(edgeCase.expanded);
+        const TaskbarGeometryRecord transitional =
+            makeRecord(edgeCase.transitional);
+        const auto hiddenExposure =
+            yuki::windows::EvaluateTaskbarFullscreenExposure(hidden, display);
+        const auto expandedExposure =
+            yuki::windows::EvaluateTaskbarFullscreenExposure(expanded,
+                                                               display);
+        const auto transitionalExposure =
+            yuki::windows::EvaluateTaskbarFullscreenExposure(transitional,
+                                                               display);
+        test.check(hidden.edge == edgeCase.edge && hidden.hasCarrier &&
+                       hiddenExposure.state ==
+                           TaskbarExposureState::hiddenWakeStrip &&
+                       expanded.edge == edgeCase.edge &&
+                       expandedExposure.fullyExposed() &&
+                       transitional.edge == edgeCase.edge &&
+                       transitionalExposure.state ==
+                           TaskbarExposureState::transitional,
+                   "implicit Shell geometry preserves wake, expanded, and transitional exposure on every negative-coordinate dock edge");
+
+        const auto popup = [&](const TaskbarGeometryRecord &record) {
+            const auto exposure =
+                yuki::windows::EvaluateTaskbarFullscreenExposure(record,
+                                                                   display);
+            return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+                {true,
+                 true,
+                 record.hasCarrier,
+                 exposure.fullyExposed(),
+                 true,
+                 true});
+        };
+        test.check(!popup(hidden) && popup(expanded) && !popup(hidden),
+                   "implicit Shell hidden-expanded-hidden geometry produces a bounded 0-1-0 fullscreen popup transition");
+    }
+
+    test.check(yuki::windows::EvaluateTaskbarCarrierGeometry(
+                   bottomOuter,
+                   RECT{0, 4, 1600, 60},
+                   TaskbarRegionKind::implicitRectangle,
+                   topology)
+                       .status == TaskbarCarrierStatus::invalidObservation &&
+                   yuki::windows::EvaluateTaskbarCarrierGeometry(
+                       bottomOuter,
+                       RECT{0, 0, 1600, 60},
+                       TaskbarRegionKind::error,
+                       topology)
+                           .status == TaskbarCarrierStatus::regionError,
+               "callers cannot fake an inset implicit rectangle or turn a real Region error into a carrier");
+
+    const auto implicitCarrier =
+        yuki::windows::EvaluateTaskbarCarrierGeometry(
+            bottomOuter,
+            implicit.localRegionRect,
+            implicit.kind,
+            topology);
+    const TaskbarGeometryRecord implicitRecord{true,
+                                                bottomOuter,
+                                                implicit.kind,
+                                                implicit.localRegionRect,
+                                                implicitCarrier.effectiveRect,
+                                                implicitCarrier.displayId,
+                                                implicitCarrier.edge,
+                                                implicitCarrier.hasCarrier,
+                                                false};
+    TaskbarGeometryRecord nativeRecord = implicitRecord;
+    nativeRecord.regionKind = TaskbarRegionKind::simpleRegion;
+    test.check(implicitCarrier.succeeded() &&
+                   yuki::windows::ValidateTaskbarGeometryObservation(
+                       std::vector{implicitRecord}, topology)
+                       .succeeded() &&
+                   !yuki::windows::TaskbarGeometrySetsEqual(
+                       std::vector{implicitRecord},
+                       std::vector{nativeRecord}),
+               "implicit Region origin participates in validation and the atomic taskbar epoch");
 }
 
 void TestLiveEnumeration(TestContext &test)
@@ -1961,6 +2211,7 @@ int main()
     TestTaskbarTopologyCoherence(test);
     TestTaskbarRegionGeometry(test);
     TestTaskbarFullscreenExposure(test);
+    TestShellTaskbarImplicitRegion(test);
     TestLiveEnumeration(test);
     return test.finish();
 }

@@ -131,6 +131,13 @@ enum class TaskbarRegionKind
     nullRegion = NULLREGION,
     simpleRegion = SIMPLEREGION,
     complexRegion = COMPLEXREGION,
+    // GetWindowRgn returns ERROR both for a genuine failure and when a window
+    // has no explicit Region. The native taskbar collector uses this value
+    // only for an already identified Shell_TrayWnd/SecondaryTrayWnd whose
+    // Region resource lifetime and before/after outer rectangle are sound.
+    // It is still only a candidate: EvaluateTaskbarCarrierGeometry must prove
+    // a unique, full-span display edge before the observation can commit.
+    implicitRectangle,
 };
 
 enum class TaskbarCarrierStatus
@@ -152,6 +159,35 @@ enum class TaskbarCarrierStatus
     invalidPrimaryOwner,
     invalidObservation,
 };
+
+struct TaskbarRegionResolution
+{
+    TaskbarCarrierStatus status = TaskbarCarrierStatus::regionError;
+    TaskbarRegionKind    kind = TaskbarRegionKind::error;
+    RECT                 localRegionRect{};
+
+    [[nodiscard]] bool succeeded() const noexcept
+    {
+        return status == TaskbarCarrierStatus::success;
+    }
+};
+
+// Resolve the raw GetWindowRgn result for an already class-validated Shell
+// taskbar. `trustedShellWindow` means its HWND has been tied to the desktop
+// Shell process (and the primary HWND matched exactly).
+// `regionOperationsSucceeded` covers the independently observable Region
+// allocation, GetRgnBox (when required), and Region destruction steps; their
+// failures remain hard errors.
+// ERROR itself cannot be disambiguated by GetLastError, so a stable trusted
+// Shell outer rectangle becomes an implicit local rectangle. The later carrier
+// evaluator remains the authority for display ownership, full-span docking,
+// clipping, and transition rejection.
+[[nodiscard]] TaskbarRegionResolution ResolveShellTaskbarRegion(
+    RECT                 stableOuterRect,
+    int                  nativeRegionKind,
+    std::optional<RECT>  nativeSimpleBounds,
+    bool                 trustedShellWindow,
+    bool                 regionOperationsSucceeded) noexcept;
 
 enum class TaskbarDockEdge
 {
@@ -176,14 +212,32 @@ struct TaskbarCarrierGeometryResult
     }
 };
 
+// A visible taskbar HWND can expose only a one- or two-pixel auto-hide wake
+// strip. That geometry is a valid Shell observation but is not a landing
+// surface. Keep this independent of hasCarrier so the raw clipped geometry can
+// still participate in the atomic epoch without moving snow when it expands.
+enum class TaskbarSnowSurfaceState
+{
+    unavailable,
+    fixedVisible,
+    autoHideFullyExposed,
+};
+
+enum class TaskbarAutoHideRegistrationState
+{
+    unknown,
+    fixed,
+    registeredAutoHide,
+};
+
 // GetWindowRgn returns coordinates relative to GetWindowRect's upper-left.
-// M3 accepts only a non-empty SIMPLE region wholly inside the outer taskbar
-// rectangle and mapping to exactly one full-span monitor edge. A partially
-// hidden auto-hide region is clipped to that edge. A wholly off-desktop region
-// remains a successful raw observation without a carrier only when its outer
-// geometry proves one owner/edge and that edge is not reserved by rcWork.
-// Complex or unavailable regions are transient topology observations, never
-// bbox fallbacks.
+// M3 accepts a non-empty native SIMPLE region, or the complete implicit local
+// rectangle resolved for a trusted Shell taskbar, only when it maps to exactly
+// one full-span monitor edge. A partially hidden auto-hide region is clipped
+// to that edge. A wholly off-desktop region remains a successful raw
+// observation without a carrier only when its outer geometry proves one
+// owner/edge and that edge is not reserved by rcWork. Complex, empty, and
+// genuinely failed Region observations are never bbox fallbacks.
 [[nodiscard]] TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
     RECT                                   outerRect,
     RECT                                   localRegionRect,
@@ -205,6 +259,8 @@ struct TaskbarGeometryRecord
     // False is the safe default for normal, hidden, transitional, or
     // unprovable taskbars. It participates in the atomic taskbar epoch.
     bool              explicitlyVisibleAboveFullscreen = false;
+    TaskbarSnowSurfaceState snowSurfaceState =
+        TaskbarSnowSurfaceState::unavailable;
 };
 
 enum class TaskbarExposureState
@@ -239,6 +295,34 @@ EvaluateTaskbarFullscreenExposure(
     const TaskbarGeometryRecord &record,
     const NativeDisplayRecord   &display,
     LONG                         tolerancePixels = 2) noexcept;
+
+// Fixed and auto-hide taskbars publish a snow surface only after the physical
+// geometry gate has proved the full nominal dock-axis thickness. The native
+// AppBar result then distinguishes a fixed surface from an expanded auto-hide
+// surface. Wake strips, animation frames, owner-query uncertainty, invalid
+// geometry, and carrier-less observations remain unavailable.
+[[nodiscard]] constexpr TaskbarSnowSurfaceState ClassifyTaskbarSnowSurface(
+    TaskbarAutoHideRegistrationState autoHideState,
+    bool hasVisibleCarrier,
+    bool carrierFullyExposed) noexcept
+{
+    if (!hasVisibleCarrier || !carrierFullyExposed)
+        return TaskbarSnowSurfaceState::unavailable;
+    if (autoHideState == TaskbarAutoHideRegistrationState::fixed)
+        return TaskbarSnowSurfaceState::fixedVisible;
+    return autoHideState ==
+                   TaskbarAutoHideRegistrationState::registeredAutoHide &&
+            carrierFullyExposed
+        ? TaskbarSnowSurfaceState::autoHideFullyExposed
+        : TaskbarSnowSurfaceState::unavailable;
+}
+
+[[nodiscard]] constexpr bool IsTaskbarSnowSurfaceVisible(
+    TaskbarSnowSurfaceState state) noexcept
+{
+    return state == TaskbarSnowSurfaceState::fixedVisible ||
+        state == TaskbarSnowSurfaceState::autoHideFullyExposed;
+}
 
 struct TaskbarFullscreenPopupEvidence
 {

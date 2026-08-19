@@ -326,6 +326,23 @@ int main()
                "adapter publishes one immutable revision and timestamp");
     test.check(snapshot.displays.size() == 2U,
                "adapter preserves the display topology");
+    const auto primarySnapshotDisplay = std::find_if(
+        snapshot.displays.begin(),
+        snapshot.displays.end(),
+        [primaryDisplay](const yuki::DisplaySnapshot &display) {
+            return display.id == primaryDisplay->id;
+        });
+    const auto secondarySnapshotDisplay = std::find_if(
+        snapshot.displays.begin(),
+        snapshot.displays.end(),
+        [secondaryDisplay](const yuki::DisplaySnapshot &display) {
+            return display.id == secondaryDisplay->id;
+        });
+    test.check(primarySnapshotDisplay != snapshot.displays.end() &&
+                   secondarySnapshotDisplay != snapshot.displays.end() &&
+                   !primarySnapshotDisplay->windowCarriersSuppressed &&
+                   secondarySnapshotDisplay->windowCarriersSuppressed,
+               "window-carrier suppression is explicit and isolated per display mode");
     test.check(snapshot.windowObservationValid &&
                    snapshot.windowStates.size() == 4U &&
                    std::count_if(snapshot.windowStates.begin(),
@@ -409,6 +426,11 @@ int main()
                        std::nextafter(200.0f,
                                       primaryDisplay->logicalSize.height),
                "second visible top span does not restore a full window rectangle");
+    test.check(firstWindowSpan != snapshot.carriers.end() &&
+                   secondWindowSpan != snapshot.carriers.end() &&
+                   firstWindowSpan->ownerWindowId == primaryWindow.id &&
+                   secondWindowSpan->ownerWindowId == primaryWindow.id,
+               "normal window carriers retain their live owner identity for reversible suppression");
 
     const auto primarySystemCarrier = std::find_if(
         snapshot.carriers.begin(),
@@ -420,6 +442,19 @@ int main()
                    NearlyEqual(primarySystemCarrier->bounds,
                                {0.0f, 1104.0f, 2048.0f, 1152.0f}),
                "trusted taskbar pixels convert with the owning display DPI");
+    const auto initialPrimaryGroundCarrier = std::find_if(
+        snapshot.carriers.begin(),
+        snapshot.carriers.end(),
+        [primaryGround](const yuki::CarrierSurface &carrier) {
+            return carrier.id == primaryGround;
+        });
+    test.check(primarySystemCarrier != snapshot.carriers.end() &&
+                   initialPrimaryGroundCarrier != snapshot.carriers.end() &&
+                   primarySystemCarrier->id !=
+                       initialPrimaryGroundCarrier->id &&
+                   primarySystemCarrier->ownerWindowId.value == 0U &&
+                   initialPrimaryGroundCarrier->ownerWindowId.value == 0U,
+               "fixed taskbar and screen ground remain independent supports without continuity migration");
     const yuki::CarrierId secondarySystem =
         yuki::windows::MakeSystemCarrierId(secondaryDisplay->id, 1U);
     const auto secondarySystemCarrier = std::find_if(
@@ -472,6 +507,24 @@ int main()
                        yuki::windows::MakeWindowTopCarrierId(
                            fullscreenWindow.id, secondaryDisplay->id)) == 0U,
                "fullscreen-ground publishes only an explicitly proven auto-hide taskbar popup plus ground");
+    const auto popupSecondarySystem = std::find_if(
+        popupSnapshot.carriers.begin(),
+        popupSnapshot.carriers.end(),
+        [secondarySystem](const yuki::CarrierSurface &carrier) {
+            return carrier.id == secondarySystem;
+        });
+    const auto popupSecondaryGround = std::find_if(
+        popupSnapshot.carriers.begin(),
+        popupSnapshot.carriers.end(),
+        [secondaryGround](const yuki::CarrierSurface &carrier) {
+            return carrier.id == secondaryGround;
+        });
+    test.check(popupSecondarySystem != popupSnapshot.carriers.end() &&
+                   popupSecondaryGround != popupSnapshot.carriers.end() &&
+                   popupSecondarySystem->id != popupSecondaryGround->id &&
+                   popupSecondarySystem->ownerWindowId.value == 0U &&
+                   popupSecondaryGround->ownerWindowId.value == 0U,
+               "expanded auto-hide taskbar and permanent ground remain independent landing supports");
     test.check(CountCarrierId(popupSnapshot, primarySystem) == 1U,
                "a proven secondary popup does not alter the normal primary display system carrier");
 
@@ -494,6 +547,47 @@ int main()
                "popup-to-hidden transition removes the fullscreen taskbar carrier on the next atomic snapshot");
     test.check(CountCarrierId(hiddenAgain, primarySystem) == 1U,
                "popup evidence is isolated by DisplayId and the normal primary remains unchanged");
+    test.check(CountCarrierId(snapshot, secondarySystem) == 0U &&
+                   CountCarrierId(popupSnapshot, secondarySystem) == 1U &&
+                   CountCarrierId(hiddenAgain, secondarySystem) == 0U &&
+                   CountCarrierId(snapshot, secondaryGround) == 1U &&
+                   CountCarrierId(popupSnapshot, secondaryGround) == 1U &&
+                   CountCarrierId(hiddenAgain, secondaryGround) == 1U,
+               "hidden-expanded-hidden popup toggles only its independent System carrier while ground remains stable");
+
+    yuki::windows::LegacySceneAdapter suppressionAdapter;
+    yuki::WindowSceneSnapshot temporaryFullscreenScene = windowScene;
+    temporaryFullscreenScene.displays[0].mode =
+        yuki::DisplaySceneMode::fullscreenGround;
+    const yuki::DesktopSnapshot suppressedWindows =
+        suppressionAdapter.BuildSnapshot(registry,
+                                         temporaryFullscreenScene,
+                                         {},
+                                         POINT{},
+                                         false,
+                                         1);
+    const yuki::DesktopSnapshot restoredWindows =
+        suppressionAdapter.BuildSnapshot(registry,
+                                         windowScene,
+                                         {},
+                                         POINT{},
+                                         false,
+                                         2);
+    const auto ownerRemainsActive = [](const yuki::DesktopSnapshot &candidate,
+                                       yuki::WindowId owner) {
+        return std::any_of(candidate.windowStates.begin(),
+                           candidate.windowStates.end(),
+                           [owner](const auto &state) {
+                               return state.id == owner &&
+                                   state.presence ==
+                                       yuki::WindowPresence::active;
+                           });
+    };
+    test.check(CountCarrierId(suppressedWindows, windowCarrier) == 0U &&
+                   ownerRemainsActive(suppressedWindows, primaryWindow.id) &&
+                   CountCarrierId(restoredWindows, windowCarrier) == 2U &&
+                   ownerRemainsActive(restoredWindows, primaryWindow.id),
+               "fullscreen helper suppresses window carriers by policy while preserving active owner identity for normal-mode restoration");
 
     yuki::WindowSceneSnapshot normalSystemScene = windowScene;
     normalSystemScene.displays[1].mode = yuki::DisplaySceneMode::normal;
@@ -550,6 +644,13 @@ int main()
     test.check(fallback.carriers.size() == 2U &&
                    CountCarrierId(fallback, windowCarrier) == 0U,
                "ground-fallback publishes only one screen ground per display");
+    test.check(std::all_of(
+                   fallback.displays.begin(),
+                   fallback.displays.end(),
+                   [](const yuki::DisplaySnapshot &display) {
+                       return display.windowCarriersSuppressed;
+                   }),
+               "ground-fallback marks window carriers intentionally suppressed on every display");
     test.check(CountCarrierId(fallback, primarySystem) == 0U,
                "ground-fallback suppresses even a caller-supplied system carrier");
     test.check(CountCarrierId(fallback, primaryGround) == 1U &&

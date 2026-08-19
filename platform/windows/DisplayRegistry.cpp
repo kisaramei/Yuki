@@ -911,6 +911,61 @@ bool TaskbarRectsAreConsistentWithDisplays(
         });
 }
 
+TaskbarRegionResolution ResolveShellTaskbarRegion(
+    RECT                stableOuterRect,
+    int                 nativeRegionKind,
+    std::optional<RECT> nativeSimpleBounds,
+    bool                trustedShellWindow,
+    bool                regionOperationsSucceeded) noexcept
+{
+    TaskbarRegionResolution result;
+    if (!trustedShellWindow || !regionOperationsSucceeded)
+        return result;
+
+    switch (nativeRegionKind)
+    {
+    case ERROR:
+    {
+        const std::int64_t width =
+            static_cast<std::int64_t>(stableOuterRect.right) -
+            stableOuterRect.left;
+        const std::int64_t height =
+            static_cast<std::int64_t>(stableOuterRect.bottom) -
+            stableOuterRect.top;
+        const std::int64_t maximumLong =
+            static_cast<std::int64_t>((std::numeric_limits<LONG>::max)());
+        if (width <= 0 || height <= 0 || width > maximumLong ||
+            height > maximumLong)
+        {
+            result.status = TaskbarCarrierStatus::invalidOuter;
+            return result;
+        }
+        result.status = TaskbarCarrierStatus::success;
+        result.kind = TaskbarRegionKind::implicitRectangle;
+        result.localRegionRect = {
+            0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        return result;
+    }
+    case NULLREGION:
+        result.status = TaskbarCarrierStatus::success;
+        result.kind = TaskbarRegionKind::nullRegion;
+        return result;
+    case SIMPLEREGION:
+        if (!nativeSimpleBounds.has_value())
+            return result;
+        result.status = TaskbarCarrierStatus::success;
+        result.kind = TaskbarRegionKind::simpleRegion;
+        result.localRegionRect = *nativeSimpleBounds;
+        return result;
+    case COMPLEXREGION:
+        result.status = TaskbarCarrierStatus::success;
+        result.kind = TaskbarRegionKind::complexRegion;
+        return result;
+    default:
+        return result;
+    }
+}
+
 TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
     RECT                                 outerRect,
     RECT                                 localRegionRect,
@@ -930,6 +985,7 @@ TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
         result.status = TaskbarCarrierStatus::complexRegion;
         return result;
     case TaskbarRegionKind::simpleRegion:
+    case TaskbarRegionKind::implicitRectangle:
         break;
     }
 
@@ -948,6 +1004,16 @@ TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
         static_cast<std::int64_t>(outerRect.right) - outerRect.left;
     const std::int64_t outerHeight =
         static_cast<std::int64_t>(outerRect.bottom) - outerRect.top;
+    if (regionKind == TaskbarRegionKind::implicitRectangle &&
+        (localRegionRect.left != 0 || localRegionRect.top != 0 ||
+         static_cast<std::int64_t>(localRegionRect.right) != outerWidth ||
+         static_cast<std::int64_t>(localRegionRect.bottom) != outerHeight))
+    {
+        // An implicit Shell rectangle is always the whole local window. Do not
+        // let a caller use the marker to bless an arbitrary synthetic inset.
+        result.status = TaskbarCarrierStatus::invalidObservation;
+        return result;
+    }
     if (localRegionRect.left < 0 || localRegionRect.top < 0 ||
         static_cast<std::int64_t>(localRegionRect.right) > outerWidth ||
         static_cast<std::int64_t>(localRegionRect.bottom) > outerHeight)
@@ -1052,7 +1118,8 @@ TaskbarFullscreenExposureResult EvaluateTaskbarFullscreenExposure(
     if (tolerancePixels < 0 || tolerancePixels > 2 ||
         !IsValidDisplayRecord(display) ||
         record.displayId != display.id || !record.hasCarrier ||
-        record.regionKind != TaskbarRegionKind::simpleRegion ||
+        (record.regionKind != TaskbarRegionKind::simpleRegion &&
+         record.regionKind != TaskbarRegionKind::implicitRectangle) ||
         record.edge == TaskbarDockEdge::none ||
         !IsNonEmptyRect(record.localRegionRect) ||
         !IsNonEmptyRect(record.effectiveCarrierRect))
@@ -1171,11 +1238,16 @@ TaskbarObservationValidationResult ValidateTaskbarGeometryObservation(
             });
         if (owner == displays.end() || record.edge == TaskbarDockEdge::none ||
             (record.hasCarrier != IsNonEmptyRect(record.effectiveCarrierRect)) ||
-            (record.explicitlyVisibleAboveFullscreen && !record.hasCarrier))
+            (IsTaskbarSnowSurfaceVisible(record.snowSurfaceState) &&
+             !record.hasCarrier) ||
+            (record.explicitlyVisibleAboveFullscreen &&
+             record.snowSurfaceState !=
+                 TaskbarSnowSurfaceState::autoHideFullyExposed))
         {
             return {TaskbarCarrierStatus::invalidObservation, index};
         }
-        if (record.explicitlyVisibleAboveFullscreen &&
+        if ((IsTaskbarSnowSurfaceVisible(record.snowSurfaceState) ||
+             record.explicitlyVisibleAboveFullscreen) &&
             !EvaluateTaskbarFullscreenExposure(record, *owner).fullyExposed())
         {
             return {TaskbarCarrierStatus::invalidObservation, index};
@@ -1235,7 +1307,8 @@ bool TaskbarGeometrySetsEqual(
             entry.effectiveCarrierRect.bottom,
             static_cast<int>(entry.edge),
             entry.hasCarrier,
-            entry.explicitlyVisibleAboveFullscreen};
+            entry.explicitlyVisibleAboveFullscreen,
+            static_cast<int>(entry.snowSurfaceState)};
     };
     const auto less = [&key](const TaskbarGeometryRecord &lhs,
                              const TaskbarGeometryRecord &rhs) {
