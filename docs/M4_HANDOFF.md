@@ -2,13 +2,14 @@
 
 > 日期：2026-08-19
 > 基线：`6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3`（M4.3 checkpoint）
-> 范围：修复 Window carrier 缺席原因的 P1 推断错误，建立精确 `(WindowId, DisplayId)` 四态与原子 LKG 语义；不进入 M5
+> M4.4 checkpoint：`7fad8a0449165338bcf4d1e0d5033596ff4446a9`（`M4.4: track per-display window snow support`）
+> 范围：修复 Window carrier 缺席原因的 P1 推断错误，建立精确 `(WindowId, DisplayId)` 四态与原子 LKG 语义；该 checkpoint 正式封板 M4，不包含 M5 实现
 
 ## 1. 当前结论
 
 M4.3 已在基线提交完成 checkpoint，其自动化、Release soak、任务栏转换和用户视觉证据继续完整保存在 `docs/evidence/M4_3_ACCEPTANCE.md`。后续代码审阅发现一个新的 P1：M4.3 仍通过“这个 `WindowId` 在整个场景是否存在任意 Carrier”和每屏 broad suppression 反推某一块屏为什么没有 Window carrier。该推断不是 `(WindowId, DisplayId)` 级事实，会在跨屏窗口、真实 eligibility 丧失和捕获失败之间混淆生命周期。
 
-M4.4 工作树已改为显式四态支持事实，并增加相应回归测试。最终三工具链 configure + clean-first build、CTest、直接测试、真实 HWND fixture、ContractTest、Release scene probe 与 60 秒 Release soak 均已通过，且生成了新的可追溯 Release 产物。M4.4 功能/自动验收 PASS，没有技术阻断；当前尚未获得 checkpoint 授权，因此只标记为 ready for owner-authorized checkpoint，M5 不开始。
+M4.4 已改为显式四态支持事实，并增加相应回归测试。最终三工具链 configure + clean-first build、CTest、直接测试、真实 HWND fixture、ContractTest、Release scene probe 与 60 秒 Release soak 均已通过，且生成了新的可追溯 Release 产物。M4.4 功能/自动验收 PASS，没有技术阻断；checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始。
 
 ## 2. P1 根因
 
@@ -104,7 +105,7 @@ active owner 若在有效 observation 中没有该 DisplayId 的精确 pair，�
 - Release 首次 CTest 只有 `yuki_windows_tests` 被企业 Code Integrity 在进程启动阶段瞬时拒绝，并非断言或产品失败；单目标 clean 重建后 direct display 727 PASS，随后整套 Release CTest 最终 8/8，环境瞬态已解决且如实保留。
 - Release EXE：`E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe`，402944 bytes，LastWriteTime `2026-08-19 22:40:29.049 +08:00`，SHA-256 `F5BFCA2CEB9D567DFA59F9F4C9A553685B9A71E0CB63FBE4C79ED1B889100FE4`。
 
-完整命令语义、证据字段和边界记录在 `docs/evidence/M4_4_ACCEPTANCE.md`。M4.4 功能/自动验收 PASS，当前工作树可以创建 checkpoint，但必须等待项目所有者授权。
+完整命令语义、证据字段和边界记录在 `docs/evidence/M4_4_ACCEPTANCE.md`。M4.4 功能/自动验收 PASS，checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板。
 
 ## 9. M4.3 历史证据边界
 
@@ -112,4 +113,4 @@ M4.3 checkpoint `6171d1e` 仍是真实提交；其三工具链、fixture、Relea
 
 M4.4 不要求重跑 M3 A-F。副屏 fullscreen popup、虚拟桌面、Explorer restart、3/4 屏和 4K 仍是此前未执行的人工覆盖；除非本轮实际完成并记录，否则不得写成已验证。
 
-当前 M4.4 工作树未提交；不存在技术阻断，状态为 ready for owner-authorized checkpoint。M5 未开始，checkpoint 决策前不进入 M5。
+M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建；该 checkpoint 创建后工作区为干净状态。M4 正式封板，M5 可以开始。副屏 fullscreen popup、虚拟桌面、Explorer restart、3/4 屏和 4K 仍为非阻断、未执行的人工覆盖，不得写成已验证。

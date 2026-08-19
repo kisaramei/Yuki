@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受，2026-08-19（M4）；M4.1 补充普通隐式矩形与 fullscreen auto-hide popup 例外，M4.2 补齐 Region 四态和任务栏完整展开证明，M4.3 补充受信任 Shell implicit Region、任务栏 snow-surface 三态与独立支撑生命周期。M4.3 checkpoint `6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3` 及其当时的验收证据继续保留；后续审阅发现 owner-global Carrier presence 会错误推断单个 `(WindowId, DisplayId)` 的缺席原因，因此 M4.4 以精确 pair 四态修补该 P1。M4.4 实现、针对性测试、三工具链 clean 验收、probe 与 Release soak 已通过；功能/自动验收 PASS、无技术阻断，等待项目所有者授权 checkpoint。M5 不开始。
+已接受，2026-08-19（M4）；M4.1 补充普通隐式矩形与 fullscreen auto-hide popup 例外，M4.2 补齐 Region 四态和任务栏完整展开证明，M4.3 补充受信任 Shell implicit Region、任务栏 snow-surface 三态与独立支撑生命周期。M4.3 checkpoint `6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3` 及其当时的验收证据继续保留；后续审阅发现 owner-global Carrier presence 会错误推断单个 `(WindowId, DisplayId)` 的缺席原因，因此 M4.4 以精确 pair 四态修补该 P1。M4.4 实现、针对性测试、三工具链 clean 验收、probe 与 Release soak 已通过；功能/自动验收 PASS、无技术阻断。M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始。
 
 ## 背景
 
@@ -43,6 +43,6 @@ M4.3 为 landed window snow 保存 owner identity，并依据每屏 broad suppre
 - Release 首次 CTest 的 `yuki_windows_tests` 曾被企业 Code Integrity 在进程启动阶段瞬时拒绝；单目标 clean 重建后 direct display 727 PASS，随后整套 Release CTest 最终 8/8。该事件是已解决的环境瞬态，不是测试断言或产品失败，且未从证据中删除。
 - Release PID 2120 / session 9105896490926 运行 60031 ms：1276 frames、invalid=0、5000/5000 particles、max gap 141 ms、window captures/failures=67/0、taskbar/window coherent、scene epoch/system/resources/hook 配平，GDI 11→11、USER 15→15、handles 2002→1999，精确 session WARNING/ERROR/uppercase FAIL 为 0。
 - 最新 Release EXE 为 `E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe`，402944 bytes，LastWriteTime `2026-08-19 22:40:29.049 +08:00`，SHA-256 `F5BFCA2CEB9D567DFA59F9F4C9A553685B9A71E0CB63FBE4C79ED1B889100FE4`。完整结果见 `docs/evidence/M4_4_ACCEPTANCE.md`。
-- M4.4 功能/自动验收 PASS，工作树 ready for owner-authorized checkpoint；本文不声称 checkpoint、commit、push 或 tag 已创建。M5 未开始。
+- M4.4 功能/自动验收 PASS，checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建；本文不声称已 push 或创建 tag。M4 正式封板，M5 可以开始。
 - 公开虚拟桌面 API 和原生分类查询均为 best-effort；无法证明时宁可 approximate/不承载，也不制造错误 Carrier。
 - 副屏 fullscreen popup、虚拟桌面切换、Explorer restart、3/4 屏和 4K 是既有未执行人工覆盖；除非本轮真实完成，否则继续明确标为未执行。M4.4 不要求重跑 M3 A–F。

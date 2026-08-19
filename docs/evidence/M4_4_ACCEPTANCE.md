@@ -1,10 +1,12 @@
-# M4.4 Acceptance Evidence (PASS; checkpoint pending authorization)
+# M4.4 Acceptance Evidence (PASS; checkpoint created)
 
 Date: 2026-08-19
 
 Baseline checkpoint: `6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3` (`M4.3: stabilize taskbar and window snow lifecycle`)
 
-Checkpoint status: not created. M4.3 remains a real historical checkpoint, but a newly identified P1 reopened M4 before M5 began. M4.4 implementation, regression tests and final functional/automated acceptance have passed in the working tree. No technical blocker remains; the tree is ready for an owner-authorized checkpoint. M5 has not started and must not start before that checkpoint decision.
+M4.4 checkpoint: `7fad8a0449165338bcf4d1e0d5033596ff4446a9` (`M4.4: track per-display window snow support`)
+
+Checkpoint status: created. M4.3 remains a real historical checkpoint, but a newly identified P1 reopened M4 before M5 began. M4.4 implementation, regression tests and final functional/automated acceptance passed, and the verified tree was recorded in the checkpoint above. No technical blocker remains; M4 is formally sealed and M5 may begin.
 
 ## Scope and P1 root cause
 
@@ -145,5 +147,6 @@ M4.4 does not require repeating the full M3 A-F matrix. The secondary fullscreen
 
 - M4.4 functional and automated acceptance is **PASS**.
 - The exact-pair P1 is fixed and no technical blocker remains.
-- The working tree is ready for an owner-authorized checkpoint, but no M4.4 checkpoint, commit, push or tag is claimed by this document.
-- M5 has not started and must wait for the checkpoint decision.
+- M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` has been created; no push or tag is claimed by this document.
+- M4 is formally sealed and M5 may begin.
+- Secondary-display fullscreen popup, virtual-desktop switching, Explorer restart, 3/4-display testing, and 4K stress testing remain non-blocking, unexecuted manual coverage.

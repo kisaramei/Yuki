@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M4.3 checkpoint `6171d1e` 之后发现的跨屏 Window carrier P1 已由 M4.4 exact-pair 四态修复；最终三工具链 clean 验收、direct tests、fixture、probe 与 Release 60 秒 soak 全部通过，M4.4 功能/自动验收 PASS，无技术阻断，等待项目所有者授权 checkpoint；M5 尚未开始｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M4.3 checkpoint `6171d1e` 之后发现的跨屏 Window carrier P1 已由 M4.4 exact-pair 四态修复；最终三工具链 clean 验收、direct tests、fixture、probe 与 Release 60 秒 soak 全部通过。M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -1207,7 +1207,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-状态：M3.2.1 已于 2026-08-19 正式封板；其后的 M4.1、M4.2 与 M4.3 checkpoint 均真实存在，M4.3 基线为 `6171d1e`。随后代码审阅发现 M4.3 仍用全局 WindowId Carrier presence 推断单屏 dormancy，跨屏窗口会串用另一 DisplayId 的状态；M4.4 已改为 exact `(WindowId, DisplayId)` 四态并完成三工具链、probe、fixture 与 Release soak 验收。M4.4 功能/自动验收 PASS，等待项目所有者授权 checkpoint，M5 不开始。M4.3 的历史验收仍有效但不覆盖该 P1。M3.1 物理验收基线与 M3.2/M3.2.1 自动化、soak、deadline checkpoint 均已纳入版本控制。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md`、`evidence/M3_2_ACCEPTANCE.md` 与 ADR 0002。
+状态：M3.2.1 已于 2026-08-19 正式封板；其后的 M4.1、M4.2 与 M4.3 checkpoint 均真实存在，M4.3 基线为 `6171d1e`。随后代码审阅发现 M4.3 仍用全局 WindowId Carrier presence 推断单屏 dormancy，跨屏窗口会串用另一 DisplayId 的状态；M4.4 已改为 exact `(WindowId, DisplayId)` 四态并完成三工具链、probe、fixture 与 Release soak 验收。M4.4 功能/自动验收 PASS，并已创建 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9`；M4 正式封板，M5 可以开始。M4.3 的历史验收仍有效但不覆盖该 P1。M3.1 物理验收基线与 M3.2/M3.2.1 自动化、soak、deadline checkpoint 均已纳入版本控制。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md`、`evidence/M3_2_ACCEPTANCE.md` 与 ADR 0002。
 
 - [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；显示记录上限 256，stable-key 历史绑定上限 512，只淘汰 inactive LRU。
 - [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
@@ -1263,7 +1263,7 @@ M3.2/M3.2.1 明确支持边界：正常运行期的分辨率、DPI、主屏、�
 - [x] 使用公开 `IVirtualDesktopManager` 做 best-effort workspace 过滤；能力不可用/查询失败显式降级，`workspaceHidden` 保持 WindowId。
 - [x] 建立纯函数 fixtures、真实 child-process HWND fixture 与 `scene_probe` 调试工具。
 
-状态（2026-08-19，M4.4）：M4.3 checkpoint `6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3` 是已提交并通过当时验收的历史基线。M4.4 因新 P1 重新打开 M4：M4.3 的 owner-global Carrier inference 无法区分“此屏 occluded、另一屏 visible”和“此 pair 真实 ineligible/off-display”。当前工作树已实现 exact-pair 四态、zero-height occlusion、失败/LKG 与 definitive ineligible release，并通过最终三工具链 clean build/CTest、直接测试、fixture、probe 和 Release soak。M4.4 功能/自动验收 PASS、无技术阻断，状态为 ready for owner-authorized checkpoint；尚未创建 M4.4 checkpoint，M5 未开始。
+状态（2026-08-19，M4.4）：M4.3 checkpoint `6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3` 是已提交并通过当时验收的历史基线。M4.4 因新 P1 重新打开 M4：M4.3 的 owner-global Carrier inference 无法区分“此屏 occluded、另一屏 visible”和“此 pair 真实 ineligible/off-display”。M4.4 已实现 exact-pair 四态、zero-height occlusion、失败/LKG 与 definitive ineligible release，并通过最终三工具链 clean build/CTest、直接测试、fixture、probe 和 Release soak。M4.4 功能/自动验收 PASS、无技术阻断；checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始。
 
 以下为 M4.3 checkpoint 的历史验收，不是 M4.4 新证据：MSVC Debug/Release、ClangCL Debug 当时均 configure + clean-first、零编译 warning、CTest 8/8；每套直接测试为 229 core、15 tracker、727 display/taskbar registry、143 retry、127 provider、40 adapter。真实 HWND fixture、probe、Release PID 4264 静态 soak、Release PID 19332 popup session、用户视觉签收和产物 SHA-256 均完整保留在 `docs/evidence/M4_3_ACCEPTANCE.md`，不得抄写成 M4.4 已通过结果。
 
@@ -1277,7 +1277,7 @@ M4.4 Release 产物：`E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yu
 - 移动、缩放、最大化、最小化、关闭后没有幽灵 Carrier。
 - 自动隐藏任务栏事件的纯状态机最坏约 213 ms（180 ms 门 + 33 ms controller tick）；自动化覆盖四边、1/2 px 唤醒条、部分/完整展开、≤2 px 取整误差、fixed/auto-hide/unknown 分类、隐藏→展开→隐藏、fullscreen-ground 发布门与主副屏 DisplayId 隔离。M4.3 的 Release popup session 曾实际记录主屏隐藏/展开 carrier 循环，项目所有者也在 M4.3 完成组合视觉确认；这两项保留为历史证据，不冒充本轮 M4.4 新实测。
 - [x] M4.4 自动化证明同一 WindowId 在两屏可分别 occluded/visible，zero-height exact-touch 可休眠恢复，而 ineligible、missing exact pair、old-x contraction、DisplayId move、retired/destroy 必须释放；失败批次 eligible LKG 可休眠但 ineligible 不得升级。
-- M4.4 功能/自动验收已通过且无技术阻断，等待项目所有者授权 checkpoint。副屏 fullscreen popup、虚拟桌面/Explorer restart、3/4 屏和 4K 仍是未执行人工覆盖，不得写成已完成；它们不是本次 exact-pair 自动验收的阻断项。M5 不开始。
+- M4.4 功能/自动验收已通过且无技术阻断，checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始。副屏 fullscreen popup、虚拟桌面/Explorer restart、3/4 屏和 4K 仍是未执行人工覆盖，不得写成已完成；它们不是 M4 封板或开始 M5 的阻断项。
 - 当前单 frame 线程的同步 full scene rebuild（100 个窗口夹具）暂定 p95 ≤ 4 ms、p99 ≤ 8 ms，并单独计入帧统计；不得使用无超时的跨进程 `SendMessage`/同步查询。若实测无法达到，M4 本身可以按功能完成，但必须触发下面的 M4.5，M4.5 完成前不得进入 M5。
 
 ### M4.5：条件性异步场景构建
