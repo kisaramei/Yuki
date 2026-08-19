@@ -733,30 +733,43 @@ bool SnowSimulation::windowOwnerRemainsLive(
     return !scene.windowObservationValid;
 }
 
-bool SnowSimulation::windowOwnerHasCarrier(
+const WindowSnowSupportSnapshot *SnowSimulation::windowSnowSupportFor(
     WindowId ownerWindowId,
-    const TrackedScene &scene) noexcept
-{
-    return ownerWindowId.value != 0 &&
-           std::any_of(scene.carriers.begin(),
-                       scene.carriers.end(),
-                       [ownerWindowId](const CarrierSurface &carrier) {
-                           return carrier.ownerWindowId == ownerWindowId;
-                       });
-}
-
-bool SnowSimulation::displaySuppressesWindowCarriers(
     DisplayId displayId,
     const TrackedScene &scene) noexcept
 {
-    const auto found = std::find_if(
-        scene.displays.begin(),
-        scene.displays.end(),
-        [displayId](const DisplaySnapshot &display) {
-            return display.id == displayId;
-        });
-    return found != scene.displays.end() &&
-           found->windowCarriersSuppressed;
+    if (ownerWindowId.value == 0U || displayId.value == 0U)
+        return nullptr;
+
+    const WindowSnowSupportSnapshot *found = nullptr;
+    for (const WindowSnowSupportSnapshot &support :
+         scene.windowSnowSupports)
+    {
+        if (!(support.windowId == ownerWindowId) ||
+            !(support.displayId == displayId))
+        {
+            continue;
+        }
+        switch (support.state)
+        {
+        case WindowSnowSupportState::eligibleVisible:
+        case WindowSnowSupportState::eligibleOccluded:
+        case WindowSnowSupportState::eligibleSuppressed:
+        case WindowSnowSupportState::ineligible:
+            break;
+        default:
+            return nullptr;
+        }
+        if (found != nullptr)
+        {
+            // Direct core callers can bypass SceneTracker's atomic duplicate
+            // rejection.  A malformed pair is never allowed to select the
+            // first dormancy-capable record by vector order.
+            return nullptr;
+        }
+        found = &support;
+    }
+    return found;
 }
 
 void SnowSimulation::releaseSupport(Particle &particle) noexcept
@@ -831,6 +844,21 @@ void SnowSimulation::applyAirborneStep(Particle              &particle,
                 !(carrier.displayId == particle.displayId) ||
                 !isFinite(carrier.bounds) || carrier.bounds.empty())
                 continue;
+
+            if (carrier.ownerWindowId.value != 0U)
+            {
+                const WindowSnowSupportSnapshot *support =
+                    windowSnowSupportFor(carrier.ownerWindowId,
+                                         carrier.displayId,
+                                         scene);
+                if (support == nullptr ||
+                    support->state !=
+                        WindowSnowSupportState::eligibleVisible ||
+                    !windowOwnerRemainsLive(carrier.ownerWindowId, scene))
+                {
+                    continue;
+                }
+            }
 
             const float top = carrier.bounds.top;
             if (top < 0.0f || top >= display.logicalSize.height)
@@ -996,26 +1024,49 @@ void SnowSimulation::step(const TrackedScene &scene)
 
         if (particle.landed)
         {
-            const CarrierSurface *support = boundSupportingCarrier(
-                particle, scene);
-            if (support == nullptr)
+            const bool windowOwned =
+                particle.supportOwnerWindowId.value != 0U;
+            const WindowSnowSupportSnapshot *windowSupport =
+                windowOwned
+                    ? windowSnowSupportFor(
+                          particle.supportOwnerWindowId,
+                          particle.displayId,
+                          scene)
+                    : nullptr;
+            if (windowOwned)
             {
-                if (windowOwnerRemainsLive(
-                        particle.supportOwnerWindowId, scene) &&
-                    (displaySuppressesWindowCarriers(
-                         particle.displayId, scene) ||
-                     !windowOwnerHasCarrier(
-                         particle.supportOwnerWindowId, scene)))
+                if (!windowOwnerRemainsLive(
+                        particle.supportOwnerWindowId, scene) ||
+                    windowSupport == nullptr ||
+                    windowSupport->state ==
+                        WindowSnowSupportState::ineligible)
                 {
-                    // Fullscreen and complete top-edge occlusion can suppress
-                    // every span for a live owner. Keep its landed state
-                    // dormant, invisible and unmelted until the same stable
-                    // carrier returns. Minimized/destroyed owners are reported
-                    // as retired and therefore take the release path below.
+                    releaseSupport(particle);
+                    continue;
+                }
+                if (windowSupport->state ==
+                        WindowSnowSupportState::eligibleOccluded ||
+                    windowSupport->state ==
+                        WindowSnowSupportState::eligibleSuppressed)
+                {
+                    // The exact owner/display pair remains eligible, but its
+                    // top is deliberately unavailable.  Keep the old support
+                    // dormant and unmelted until that same pair becomes
+                    // visible.  A carrier belonging to another display is
+                    // irrelevant and is never scanned as a proxy.
                     particle.supportHidden = true;
                     particle.previousPosition = particle.position;
                     continue;
                 }
+            }
+
+            const CarrierSurface *support = boundSupportingCarrier(
+                particle, scene);
+            if (support == nullptr)
+            {
+                // An eligible-visible pair whose stable carrier or owning
+                // half-open x span changed is a real move/contraction, not
+                // occlusion.  Ownerless System/ground removal also releases.
                 releaseSupport(particle);
                 continue;
             }

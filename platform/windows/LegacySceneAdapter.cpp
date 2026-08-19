@@ -80,6 +80,201 @@ constexpr std::uint64_t kGroundDomain    = 0x47524F554E440003ULL;
             (desktopPixels.bottom - top) / display.scale};
 }
 
+[[nodiscard]] bool HasSnowEligiblePhysicalTop(
+    const NativeDisplayRecord &display,
+    const WindowFragment      &fragment) noexcept
+{
+    return fragment.id.value != 0U &&
+           fragment.displayId == display.id && fragment.canCarrySnow &&
+           fragment.hasPhysicalTopEdge && isFinite(fragment.frameLocal) &&
+           !fragment.frameLocal.empty() &&
+           isFinite(fragment.coverageLocal) &&
+           !fragment.coverageLocal.empty() &&
+           std::isfinite(display.logicalSize.width) &&
+           display.logicalSize.width > 0.0f &&
+           std::isfinite(display.logicalSize.height) &&
+           display.logicalSize.height > 0.0f &&
+           fragment.frameLocal.top >= 0.0f &&
+           fragment.frameLocal.top < display.logicalSize.height;
+}
+
+[[nodiscard]] std::optional<Rect> WindowTopCarrierBounds(
+    const NativeDisplayRecord &display,
+    const WindowFragment      &fragment,
+    const VisibleTopSpan      &span) noexcept
+{
+    if (!HasSnowEligiblePhysicalTop(display, fragment) ||
+        !isFinite(span.horizontal) || span.horizontal.empty() ||
+        !std::isfinite(span.visibleHeightLimit) ||
+        !(span.visibleHeightLimit > 0.0f))
+    {
+        return std::nullopt;
+    }
+
+    const SceneUnit left = std::clamp(
+        span.horizontal.begin, 0.0f, display.logicalSize.width);
+    const SceneUnit right = std::clamp(
+        span.horizontal.end, 0.0f, display.logicalSize.width);
+    const SceneUnit top = fragment.frameLocal.top;
+    const SceneUnit bottom = std::nextafter(
+        top, display.logicalSize.height);
+    if (!(left < right && top < bottom))
+        return std::nullopt;
+    return Rect{left, top, right, bottom};
+}
+
+[[nodiscard]] bool IsValidWindowTopSpan(
+    const NativeDisplayRecord &display,
+    const VisibleTopSpan      &span) noexcept
+{
+    if (!isFinite(span.horizontal) || span.horizontal.empty() ||
+        !std::isfinite(span.visibleHeightLimit) ||
+        span.visibleHeightLimit < 0.0f)
+    {
+        return false;
+    }
+    const SceneUnit left = std::clamp(
+        span.horizontal.begin, 0.0f, display.logicalSize.width);
+    const SceneUnit right = std::clamp(
+        span.horizontal.end, 0.0f, display.logicalSize.width);
+    return left < right;
+}
+
+[[nodiscard]] bool HasPublishableWindowTopCarrier(
+    const NativeDisplayRecord &display,
+    const WindowFragment      &fragment) noexcept
+{
+    return std::any_of(
+        fragment.visibleTopSpans.begin(),
+        fragment.visibleTopSpans.end(),
+        [&display, &fragment](const VisibleTopSpan &span) {
+            return WindowTopCarrierBounds(display, fragment, span)
+                .has_value();
+        });
+}
+
+[[nodiscard]] WindowSnowSupportState ClassifyWindowSnowSupport(
+    const NativeDisplayRecord &display,
+    const DisplayWindowScene  &displayScene,
+    const WindowFragment      &fragment) noexcept
+{
+    // Eligibility is a per-window/per-display native fact. It deliberately
+    // wins over a broad fullscreen suppression policy so a layered, tool, or
+    // shaped window cannot keep previously landed snow dormant forever.
+    if (!HasSnowEligiblePhysicalTop(display, fragment))
+        return WindowSnowSupportState::ineligible;
+
+    if (displayScene.mode == DisplaySceneMode::fullscreenGround)
+        return WindowSnowSupportState::eligibleSuppressed;
+
+    if (displayScene.mode != DisplaySceneMode::normal)
+        return WindowSnowSupportState::ineligible;
+
+    bool hasPositiveHeight = false;
+    for (const VisibleTopSpan &span : fragment.visibleTopSpans)
+    {
+        if (!IsValidWindowTopSpan(display, span))
+            return WindowSnowSupportState::ineligible;
+        hasPositiveHeight = hasPositiveHeight ||
+            span.visibleHeightLimit > 0.0f;
+    }
+
+    // Empty means the physical edge itself is covered. A non-empty set whose
+    // structurally valid spans all have an exact zero height limit is the
+    // adjacent-edge form of the same complete occlusion. Negative, NaN, or
+    // out-of-display span geometry was rejected above rather than being
+    // allowed to manufacture dormancy.
+    return hasPositiveHeight
+        ? WindowSnowSupportState::eligibleVisible
+        : WindowSnowSupportState::eligibleOccluded;
+}
+
+[[nodiscard]] constexpr unsigned WindowSnowSupportPriority(
+    WindowSnowSupportState state) noexcept
+{
+    switch (state)
+    {
+    case WindowSnowSupportState::ineligible:
+        return 3U;
+    case WindowSnowSupportState::eligibleVisible:
+        return 2U;
+    case WindowSnowSupportState::eligibleSuppressed:
+        return 1U;
+    case WindowSnowSupportState::eligibleOccluded:
+        return 0U;
+    }
+    return 3U;
+}
+
+void NormalizeWindowSnowSupports(DesktopSnapshot &snapshot)
+{
+    std::sort(
+        snapshot.windowSnowSupports.begin(),
+        snapshot.windowSnowSupports.end(),
+        [](const WindowSnowSupportSnapshot &lhs,
+           const WindowSnowSupportSnapshot &rhs) {
+            return lhs.windowId.value < rhs.windowId.value ||
+                   (lhs.windowId == rhs.windowId &&
+                    lhs.displayId.value < rhs.displayId.value);
+        });
+
+    std::vector<WindowSnowSupportSnapshot> unique;
+    unique.reserve(snapshot.windowSnowSupports.size());
+    for (const WindowSnowSupportSnapshot support :
+         snapshot.windowSnowSupports)
+    {
+        if (!unique.empty() &&
+            unique.back().windowId == support.windowId &&
+            unique.back().displayId == support.displayId)
+        {
+            if (WindowSnowSupportPriority(support.state) >
+                WindowSnowSupportPriority(unique.back().state))
+            {
+                unique.back().state = support.state;
+            }
+            continue;
+        }
+        unique.push_back(support);
+    }
+    snapshot.windowSnowSupports = std::move(unique);
+}
+
+[[nodiscard]] bool HasVisibleWindowSnowSupport(
+    const DesktopSnapshot &snapshot,
+    WindowId               windowId,
+    DisplayId              displayId) noexcept
+{
+    const auto found = std::lower_bound(
+        snapshot.windowSnowSupports.begin(),
+        snapshot.windowSnowSupports.end(),
+        WindowSnowSupportSnapshot{windowId, displayId, {}},
+        [](const WindowSnowSupportSnapshot &lhs,
+           const WindowSnowSupportSnapshot &rhs) {
+            return lhs.windowId.value < rhs.windowId.value ||
+                   (lhs.windowId == rhs.windowId &&
+                    lhs.displayId.value < rhs.displayId.value);
+        });
+    return found != snapshot.windowSnowSupports.end() &&
+           found->windowId == windowId && found->displayId == displayId &&
+           found->state == WindowSnowSupportState::eligibleVisible;
+}
+
+void EnforceWindowCarrierSupportFacts(DesktopSnapshot &snapshot)
+{
+    snapshot.carriers.erase(
+        std::remove_if(
+            snapshot.carriers.begin(),
+            snapshot.carriers.end(),
+            [&snapshot](const CarrierSurface &carrier) {
+                return carrier.ownerWindowId.value != 0U &&
+                       !HasVisibleWindowSnowSupport(
+                           snapshot,
+                           carrier.ownerWindowId,
+                           carrier.displayId);
+            }),
+        snapshot.carriers.end());
+}
+
 void AppendSystemCarriers(
     DesktopSnapshot                       &snapshot,
     const NativeDisplayRecord             &display,
@@ -115,46 +310,27 @@ void AppendWindowTopCarriers(DesktopSnapshot          &snapshot,
     if (displayScene.mode != DisplaySceneMode::normal)
         return;
 
-    const SceneUnit width  = display.logicalSize.width;
-    const SceneUnit height = display.logicalSize.height;
     for (const WindowFragment &fragment : displayScene.fragments)
     {
-        if (!(fragment.displayId == display.id) || !fragment.canCarrySnow ||
-            !isFinite(fragment.frameLocal) ||
-            !isFinite(fragment.coverageLocal))
-        {
-            continue;
-        }
-
-        const SceneUnit top = fragment.frameLocal.top;
-        if (!(top >= 0.0f && top < height))
+        if (!HasPublishableWindowTopCarrier(display, fragment))
             continue;
 
         const CarrierId carrierId =
             MakeWindowTopCarrierId(fragment.id, display.id);
         for (const VisibleTopSpan &span : fragment.visibleTopSpans)
         {
-            if (!isFinite(span.horizontal) || span.horizontal.empty() ||
-                !std::isfinite(span.visibleHeightLimit) ||
-                !(span.visibleHeightLimit > 0.0f))
-            {
+            const std::optional<Rect> bounds =
+                WindowTopCarrierBounds(display, fragment, span);
+            if (!bounds)
                 continue;
-            }
-            const SceneUnit left = std::clamp(
-                span.horizontal.begin, 0.0f, width);
-            const SceneUnit right = std::clamp(
-                span.horizontal.end, 0.0f, width);
             // CarrierSurface is still the flat M2 support representation. A
             // one-ULP depth keeps it non-empty without reintroducing the old
             // full-window collision rectangle. The M4 fragment retains the
             // independent upward visibleHeightLimit for M5 rendering/piles.
-            const SceneUnit bottom = std::nextafter(top, height);
-            if (!(left < right && top < bottom))
-                continue;
             snapshot.carriers.push_back(
                 {carrierId,
                  display.id,
-                 {left, top, right, bottom},
+                 *bounds,
                  true,
                  fragment.id});
         }
@@ -390,6 +566,7 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
     }
     snapshot.carriers.reserve(systemObstacles.size() + visibleSpanCount +
                               displays.records().size());
+    snapshot.windowSnowSupports.reserve(visibleSpanCount);
 
     for (const NativeDisplayRecord &display : displays.records())
     {
@@ -410,6 +587,24 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
             publishedDisplay->windowCarriersSuppressed =
                 groundFallback ||
                 displayScene->mode != DisplaySceneMode::normal;
+        }
+        if (snapshot.windowObservationValid && displayScene != nullptr &&
+            displayScene->mode != DisplaySceneMode::groundFallback)
+        {
+            for (const WindowFragment &fragment : displayScene->fragments)
+            {
+                if (fragment.id.value == 0U ||
+                    !(fragment.displayId == display.id))
+                {
+                    continue;
+                }
+                snapshot.windowSnowSupports.push_back(
+                    {fragment.id,
+                     display.id,
+                     ClassifyWindowSnowSupport(display,
+                                               *displayScene,
+                                               fragment)});
+            }
         }
         if (!groundFallback &&
             displayScene->mode == DisplaySceneMode::normal)
@@ -440,6 +635,9 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
         // also the only carrier at all in ground-fallback mode.
         AppendScreenGround(snapshot, display);
     }
+
+    NormalizeWindowSnowSupports(snapshot);
+    EnforceWindowCarrierSupportFacts(snapshot);
 
     if (pointerValid)
     {

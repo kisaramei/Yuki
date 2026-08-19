@@ -31,10 +31,13 @@ class SceneTracker
     void resetPointerHistory() noexcept;
 
     static constexpr std::size_t kMaximumTrackedWindows = 4096;
+    static constexpr std::size_t kMaximumTrackedWindowSnowSupports =
+        kMaximumTrackedWindows * 256U;
     static constexpr std::int64_t kWindowTombstoneLifetimeNanoseconds =
         5'000'000'000LL;
 
     std::vector<WindowStateSnapshot> previousWindowStates_;
+    std::vector<WindowSnowSupportSnapshot> previousWindowSnowSupports_;
     std::vector<WindowTombstone> windowTombstones_;
     bool         hasPointerHistory_ = false;
     DisplayId    previousPointerDisplayId_;

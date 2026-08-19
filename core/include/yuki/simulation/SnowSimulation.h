@@ -101,10 +101,9 @@ class SnowSimulation
     [[nodiscard]] static bool windowOwnerRemainsLive(
         WindowId ownerWindowId,
         const TrackedScene &scene) noexcept;
-    [[nodiscard]] static bool windowOwnerHasCarrier(
+    [[nodiscard]] static const WindowSnowSupportSnapshot *
+    windowSnowSupportFor(
         WindowId ownerWindowId,
-        const TrackedScene &scene) noexcept;
-    [[nodiscard]] static bool displaySuppressesWindowCarriers(
         DisplayId displayId,
         const TrackedScene &scene) noexcept;
     static void releaseSupport(Particle &particle) noexcept;

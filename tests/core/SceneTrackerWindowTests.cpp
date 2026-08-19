@@ -34,15 +34,36 @@ void Expect(bool condition, std::string_view description)
     return found == scene.windowStates.end() ? nullptr : &*found;
 }
 
+[[nodiscard]] const yuki::WindowSnowSupportSnapshot *FindSupport(
+    const yuki::TrackedScene &scene,
+    std::uint64_t windowId,
+    std::uint64_t displayId)
+{
+    const auto found = std::find_if(
+        scene.windowSnowSupports.begin(),
+        scene.windowSnowSupports.end(),
+        [windowId, displayId](
+            const yuki::WindowSnowSupportSnapshot &support) {
+            return support.windowId.value == windowId &&
+                support.displayId.value == displayId;
+        });
+    return found == scene.windowSnowSupports.end() ? nullptr : &*found;
+}
+
 [[nodiscard]] yuki::DesktopSnapshot Snapshot(
     std::int64_t timestamp,
     bool valid,
-    std::vector<yuki::WindowStateSnapshot> states)
+    std::vector<yuki::WindowStateSnapshot> states,
+    std::vector<yuki::WindowSnowSupportSnapshot> supports = {})
 {
     yuki::DesktopSnapshot snapshot;
     snapshot.timestampNanoseconds = timestamp;
     snapshot.windowObservationValid = valid;
     snapshot.windowStates = std::move(states);
+    snapshot.windowSnowSupports = std::move(supports);
+    snapshot.displays = {
+        {{1}, {100.0f, 100.0f}, {100.0f, 100.0f}},
+        {{2}, {100.0f, 100.0f}, {100.0f, 100.0f}}};
     return snapshot;
 }
 
@@ -159,6 +180,132 @@ void TestDeterministicReplay()
                "window identity diff replay is deterministic");
     }
 }
+
+void TestPerDisplaySnowSupportFacts()
+{
+    using State = yuki::WindowSnowSupportState;
+
+    yuki::SceneTracker tracker;
+    auto scene = tracker.reconcile(Snapshot(
+        1,
+        true,
+        {{{20}, yuki::WindowPresence::active}},
+        {{{20}, {2}, State::eligibleVisible},
+         {{20}, {1}, State::eligibleOccluded}}));
+    Expect(scene.windowObservationValid &&
+               scene.windowSnowSupports.size() == 2U &&
+               FindSupport(scene, 20, 1) != nullptr &&
+               FindSupport(scene, 20, 1)->state ==
+                   State::eligibleOccluded &&
+               FindSupport(scene, 20, 2) != nullptr &&
+               FindSupport(scene, 20, 2)->state ==
+                   State::eligibleVisible,
+           "exact window/display snow facts are normalized and propagated atomically");
+
+    scene = tracker.reconcile(Snapshot(
+        2,
+        true,
+        {{{20}, yuki::WindowPresence::workspaceHidden}}));
+    Expect(scene.windowObservationValid &&
+               scene.windowSnowSupports.size() == 2U &&
+               FindSupport(scene, 20, 1)->state ==
+                   State::eligibleSuppressed &&
+               FindSupport(scene, 20, 2)->state ==
+                   State::eligibleSuppressed,
+           "workspace-hidden owner retains exact eligible pairs as explicit suppression");
+
+    scene = tracker.reconcile(Snapshot(
+        3,
+        true,
+        {{{20}, yuki::WindowPresence::active}},
+        {{{20}, {1}, State::eligibleVisible},
+         {{20}, {2}, State::eligibleVisible}}));
+    Expect(scene.windowObservationValid &&
+               FindSupport(scene, 20, 1)->state == State::eligibleVisible,
+           "a visible observation replaces workspace suppression with current facts");
+
+    scene = tracker.reconcile(Snapshot(4, false, {}));
+    Expect(!scene.windowObservationValid &&
+               FindWindow(scene, 20) != nullptr &&
+               scene.windowSnowSupports.size() == 2U &&
+               FindSupport(scene, 20, 1)->state ==
+                   State::eligibleSuppressed &&
+               FindSupport(scene, 20, 2)->state ==
+                   State::eligibleSuppressed,
+           "failed atomic observation turns last-known eligible pairs into explicit dormant support");
+
+    scene = tracker.reconcile(Snapshot(
+        5,
+        true,
+        {{{20}, yuki::WindowPresence::active}},
+        {{{20}, {1}, State::eligibleOccluded},
+         {{20}, {1}, State::ineligible}}));
+    Expect(!scene.windowObservationValid &&
+               FindSupport(scene, 20, 1) != nullptr &&
+               FindSupport(scene, 20, 1)->state ==
+                   State::eligibleSuppressed,
+           "duplicate conflicting pairs reject the whole observation and never select the first dormancy record");
+
+    scene = tracker.reconcile(Snapshot(
+        6,
+        true,
+        {{{20}, yuki::WindowPresence::active}},
+        {{{20}, {1}, State::ineligible}}));
+    Expect(scene.windowObservationValid &&
+               scene.windowSnowSupports.size() == 1U &&
+               FindSupport(scene, 20, 1)->state == State::ineligible &&
+               FindSupport(scene, 20, 2) == nullptr,
+           "valid ineligibility replaces LKG and missing display pairs are not manufactured");
+
+    scene = tracker.reconcile(Snapshot(7, false, {}));
+    Expect(!scene.windowObservationValid &&
+               scene.windowSnowSupports.size() == 1U &&
+               FindSupport(scene, 20, 1)->state == State::ineligible,
+           "failed capture preserves prior ineligibility instead of converting it into dormant suppression");
+
+    scene = tracker.reconcile(Snapshot(
+        8,
+        true,
+        {{{20}, yuki::WindowPresence::active}}));
+    Expect(scene.windowObservationValid &&
+               scene.windowSnowSupports.empty(),
+           "valid active observation with no exact pair clears off-display support");
+
+    scene = tracker.reconcile(Snapshot(
+        9,
+        true,
+        {{{20}, yuki::WindowPresence::active}},
+        {{{20}, {3}, State::eligibleOccluded}}));
+    Expect(!scene.windowObservationValid &&
+               scene.windowSnowSupports.empty(),
+           "support for an unobserved display fails atomically without inventing dormancy");
+
+    yuki::SceneTracker removedDisplayTracker;
+    removedDisplayTracker.reconcile(Snapshot(
+        10,
+        true,
+        {{{30}, yuki::WindowPresence::active}},
+        {{{30}, {1}, State::eligibleVisible},
+         {{30}, {2}, State::eligibleVisible}}));
+    auto hiddenAfterDisplayRemoval = Snapshot(
+        11,
+        true,
+        {{{30}, yuki::WindowPresence::workspaceHidden}});
+    hiddenAfterDisplayRemoval.displays.erase(
+        hiddenAfterDisplayRemoval.displays.begin() + 1);
+    const auto hiddenScene =
+        removedDisplayTracker.reconcile(hiddenAfterDisplayRemoval);
+    Expect(hiddenScene.windowObservationValid &&
+               hiddenScene.windowSnowSupports.size() == 1U &&
+               FindSupport(hiddenScene, 30, 1) != nullptr &&
+               FindSupport(hiddenScene, 30, 2) == nullptr,
+           "workspace-hidden carry-forward drops support pairs for displays removed from the current topology");
+
+    tracker.reset();
+    scene = tracker.reconcile(Snapshot(12, false, {}));
+    Expect(scene.windowStates.empty() && scene.windowSnowSupports.empty(),
+           "tracker reset clears exact snow-support LKG with identity history");
+}
 }  // namespace
 
 int main()
@@ -166,6 +313,7 @@ int main()
     TestPresenceAndFailureSemantics();
     TestNormalizationResetAndCapacity();
     TestDeterministicReplay();
+    TestPerDisplaySnowSupportFacts();
     if (g_failures != 0)
     {
         std::cerr << "FAILED: " << g_failures << " of " << g_checks

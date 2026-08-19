@@ -1762,6 +1762,10 @@ void testIndependentCarrierLifecycles(TestContext &test)
     windowScene.windowObservationValid = true;
     windowScene.windowStates = {
         {windowOwnerId, yuki::WindowPresence::active}};
+    windowScene.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::eligibleVisible}};
     windowScene.carriers.insert(
         windowScene.carriers.begin(), windowTopCarrier);
 
@@ -1788,6 +1792,10 @@ void testIndependentCarrierLifecycles(TestContext &test)
     fullscreenSuppressed.windowObservationValid = true;
     fullscreenSuppressed.windowStates = {
         {windowOwnerId, yuki::WindowPresence::active}};
+    fullscreenSuppressed.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::eligibleSuppressed}};
     bool windowStayedDormant = true;
     for (std::uint32_t step = 0; step < hiddenSteps; ++step)
     {
@@ -1806,6 +1814,55 @@ void testIndependentCarrierLifecycles(TestContext &test)
                                          expectedWindowAfterRestore),
                "active window snow survives fullscreen suppression without rendering or melting");
 
+    yuki::DesktopSnapshot visibleWindowSnapshot;
+    visibleWindowSnapshot.revision = 1U;
+    visibleWindowSnapshot.timestampNanoseconds = 1;
+    visibleWindowSnapshot.displays = windowScene.displays;
+    visibleWindowSnapshot.carriers = windowScene.carriers;
+    visibleWindowSnapshot.windowObservationValid = true;
+    visibleWindowSnapshot.windowStates = windowScene.windowStates;
+    visibleWindowSnapshot.windowSnowSupports =
+        windowScene.windowSnowSupports;
+    yuki::SceneTracker lkgTracker;
+    const yuki::TrackedScene trackedVisibleWindow =
+        lkgTracker.reconcile(visibleWindowSnapshot);
+    yuki::SnowSimulation failedCaptureSnow =
+        landOne(9701U, trackedVisibleWindow);
+    yuki::SnowSimulation expectedAfterFailedCapture = failedCaptureSnow;
+    expectedAfterFailedCapture.step(trackedVisibleWindow);
+
+    yuki::DesktopSnapshot failedWindowSnapshot;
+    failedWindowSnapshot.revision = 2U;
+    failedWindowSnapshot.timestampNanoseconds = 2;
+    failedWindowSnapshot.displays = windowScene.displays;
+    failedWindowSnapshot.carriers = {ground};
+    failedWindowSnapshot.windowObservationValid = false;
+    const yuki::TrackedScene trackedFailedWindow =
+        lkgTracker.reconcile(failedWindowSnapshot);
+    bool failedCaptureStayedDormant =
+        !trackedFailedWindow.windowObservationValid &&
+        trackedFailedWindow.windowSnowSupports.size() == 1U &&
+        trackedFailedWindow.windowSnowSupports[0].state ==
+            yuki::WindowSnowSupportState::eligibleSuppressed;
+    for (std::uint32_t step = 0; step < hiddenSteps; ++step)
+    {
+        failedCaptureSnow.step(trackedFailedWindow);
+        failedCaptureStayedDormant = failedCaptureStayedDormant &&
+            failedCaptureSnow.stats().landedCount == 1U &&
+            failedCaptureSnow.buildRenderFrame({1}).particles.empty();
+    }
+    visibleWindowSnapshot.revision = 3U;
+    visibleWindowSnapshot.timestampNanoseconds = 3;
+    const yuki::TrackedScene trackedRestoredWindow =
+        lkgTracker.reconcile(visibleWindowSnapshot);
+    failedCaptureSnow.step(trackedRestoredWindow);
+    test.check(
+        failedCaptureStayedDormant &&
+            particlePayloadsEqual(
+                failedCaptureSnow.buildRenderFrame({1}),
+                expectedAfterFailedCapture.buildRenderFrame({1})),
+        "failed atomic capture explicitly suppresses exact LKG support and restores it without release or melt");
+
     const yuki::CarrierSurface secondDisplayGround{
         {51},
         {2},
@@ -1823,6 +1880,13 @@ void testIndependentCarrierLifecycles(TestContext &test)
     spanningScene.windowObservationValid = true;
     spanningScene.windowStates = {
         {windowOwnerId, yuki::WindowPresence::active}};
+    spanningScene.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::eligibleVisible},
+        {windowOwnerId,
+         {2},
+         yuki::WindowSnowSupportState::eligibleVisible}};
     spanningScene.carriers = {
         windowTopCarrier,
         secondDisplayWindowCarrier,
@@ -1858,6 +1922,8 @@ void testIndependentCarrierLifecycles(TestContext &test)
     if (!spanningEstablished)
         return;
 
+    const yuki::SnowSimulation spanningEstablishedSnow =
+        spanningWindowSnow;
     yuki::SnowSimulation oneVisibleSpanningStep = spanningWindowSnow;
     oneVisibleSpanningStep.step(spanningScene);
     const yuki::RenderFrame expectedPrimaryAfterRestore =
@@ -1865,6 +1931,8 @@ void testIndependentCarrierLifecycles(TestContext &test)
 
     auto primaryFullscreenScene = spanningScene;
     primaryFullscreenScene.displays[0].windowCarriersSuppressed = true;
+    primaryFullscreenScene.windowSnowSupports[0].state =
+        yuki::WindowSnowSupportState::eligibleSuppressed;
     primaryFullscreenScene.carriers.erase(
         std::remove_if(
             primaryFullscreenScene.carriers.begin(),
@@ -1902,11 +1970,42 @@ void testIndependentCarrierLifecycles(TestContext &test)
                                          expectedPrimaryAfterRestore),
                "per-display suppression preserves primary snow while the same owner remains normal on secondary");
 
+    yuki::SnowSimulation occludedPrimarySnow = spanningEstablishedSnow;
+    auto primaryOccludedScene = spanningScene;
+    primaryOccludedScene.windowSnowSupports[0].state =
+        yuki::WindowSnowSupportState::eligibleOccluded;
+    primaryOccludedScene.carriers.erase(
+        std::remove_if(
+            primaryOccludedScene.carriers.begin(),
+            primaryOccludedScene.carriers.end(),
+            [windowCarrierId](const yuki::CarrierSurface &carrier) {
+                return carrier.id == windowCarrierId;
+            }),
+        primaryOccludedScene.carriers.end());
+    occludedPrimarySnow.step(primaryOccludedScene);
+    const yuki::RenderFrame occludedPrimary =
+        occludedPrimarySnow.buildRenderFrame({1});
+    const yuki::RenderFrame visibleSecondary =
+        occludedPrimarySnow.buildRenderFrame({2});
+    occludedPrimarySnow.step(spanningScene);
+    const yuki::RenderFrame occludedPrimaryRestored =
+        occludedPrimarySnow.buildRenderFrame({1});
+    test.check(occludedPrimary.particles.empty() &&
+                   visibleSecondary.particles.size() == 1U &&
+                   occludedPrimarySnow.stats().landedCount == 2U &&
+                   particlePayloadsEqual(occludedPrimaryRestored,
+                                         expectedPrimaryAfterRestore),
+               "an exact occluded owner/display pair sleeps and restores even while the same owner remains visible on another display");
+
     yuki::SnowSimulation workspaceHidden = landOne(9701U, windowScene);
     auto workspaceHiddenScene = groundScene;
     workspaceHiddenScene.windowObservationValid = true;
     workspaceHiddenScene.windowStates = {
         {windowOwnerId, yuki::WindowPresence::workspaceHidden}};
+    workspaceHiddenScene.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::eligibleSuppressed}};
     for (std::uint32_t step = 0; step < hiddenSteps; ++step)
         workspaceHidden.step(workspaceHiddenScene);
     test.check(workspaceHidden.stats().landedCount == 1 &&
@@ -1926,6 +2025,55 @@ void testIndependentCarrierLifecycles(TestContext &test)
     test.check(contractedWindow.stats().landedCount == 0,
                "same-owner width contraction is definitive and releases snow");
 
+    yuki::SnowSimulation ineligibleWindow = landOne(9701U, windowScene);
+    auto ineligibleScene = groundScene;
+    ineligibleScene.displays[0].windowCarriersSuppressed = true;
+    ineligibleScene.windowObservationValid = true;
+    ineligibleScene.windowStates = {
+        {windowOwnerId, yuki::WindowPresence::active}};
+    ineligibleScene.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::ineligible}};
+    ineligibleWindow.step(ineligibleScene);
+    const yuki::RenderFrame ineligibleDetached =
+        ineligibleWindow.buildRenderFrame({1});
+    ineligibleWindow.step(ineligibleScene);
+    const yuki::RenderFrame ineligibleFalling =
+        ineligibleWindow.buildRenderFrame({1});
+    test.check(ineligibleWindow.stats().landedCount == 0U &&
+                   ineligibleDetached.particles.size() == 1U &&
+                   ineligibleFalling.particles.size() == 1U &&
+                   ineligibleFalling.particles[0].center.y >
+                       ineligibleDetached.particles[0].center.y,
+               "a layered/tool/complex or otherwise ineligible exact pair releases old snow even under broad display suppression");
+
+    yuki::SnowSimulation missingPairWindow = landOne(9701U, windowScene);
+    auto missingPairScene = groundScene;
+    missingPairScene.windowObservationValid = true;
+    missingPairScene.windowStates = {
+        {windowOwnerId, yuki::WindowPresence::active}};
+    missingPairWindow.step(missingPairScene);
+    test.check(missingPairWindow.stats().landedCount == 0U,
+               "an active owner missing the exact display pair releases stale off-display snow");
+
+    yuki::SnowSimulation conflictingPairWindow =
+        landOne(9701U, windowScene);
+    auto conflictingPairScene = groundScene;
+    conflictingPairScene.windowObservationValid = true;
+    conflictingPairScene.windowStates = {
+        {windowOwnerId, yuki::WindowPresence::active}};
+    conflictingPairScene.windowSnowSupports = {
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::eligibleOccluded},
+        {windowOwnerId,
+         {1},
+         yuki::WindowSnowSupportState::ineligible}};
+    conflictingPairWindow.step(conflictingPairScene);
+    test.check(conflictingPairWindow.stats().landedCount == 0U,
+               "duplicate conflicting support facts fail closed instead of selecting an occluded record by order");
+
     yuki::SnowSimulation movedDisplayWindow = landOne(9701U, windowScene);
     auto movedDisplayScene = groundScene;
     movedDisplayScene.displays.push_back(
@@ -1933,6 +2081,10 @@ void testIndependentCarrierLifecycles(TestContext &test)
     movedDisplayScene.windowObservationValid = true;
     movedDisplayScene.windowStates = {
         {windowOwnerId, yuki::WindowPresence::active}};
+    movedDisplayScene.windowSnowSupports = {
+        {windowOwnerId,
+         {2},
+         yuki::WindowSnowSupportState::eligibleVisible}};
     auto movedCarrier = windowTopCarrier;
     movedCarrier.displayId = {2};
     movedDisplayScene.carriers.insert(

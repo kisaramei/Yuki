@@ -120,6 +120,31 @@ struct WindowStateSnapshot
                                      const WindowStateSnapshot &) = default;
 };
 
+// One authoritative snow-support disposition for one native owner on one
+// display.  A CarrierSurface describes currently publishable geometry; it is
+// deliberately not used to infer why geometry is absent.  In particular, a
+// live window can have no carrier because its top is fully occluded or because
+// scene policy temporarily suppresses window carriers, while an ineligible or
+// off-display owner must release previously landed snow.
+enum class WindowSnowSupportState : std::uint8_t
+{
+    eligibleVisible,
+    eligibleOccluded,
+    eligibleSuppressed,
+    ineligible,
+};
+
+struct WindowSnowSupportSnapshot
+{
+    WindowId               windowId;
+    DisplayId              displayId;
+    WindowSnowSupportState state = WindowSnowSupportState::ineligible;
+
+    friend constexpr bool operator==(
+        const WindowSnowSupportSnapshot &,
+        const WindowSnowSupportSnapshot &) = default;
+};
+
 struct DesktopSnapshot
 {
     std::uint64_t               revision             = 0;
@@ -135,6 +160,9 @@ struct DesktopSnapshot
     // observation; consumers must retain their last-known identity state.
     bool                         windowObservationValid = false;
     std::vector<WindowStateSnapshot> windowStates;
+    // Valid atomically with windowStates.  At most one record may exist for
+    // each (windowId, displayId) pair.
+    std::vector<WindowSnowSupportSnapshot> windowSnowSupports;
     PointerSample                pointer;
 };
 
@@ -156,6 +184,7 @@ struct TrackedScene
     std::vector<CarrierSurface>  carriers;
     bool                         windowObservationValid = false;
     std::vector<WindowStateSnapshot> windowStates;
+    std::vector<WindowSnowSupportSnapshot> windowSnowSupports;
     PointerState                 pointer;
 };
 

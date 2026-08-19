@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -115,6 +116,21 @@ class TestContext
         [carrierId](const yuki::CarrierSurface &carrier) {
             return carrier.id == carrierId;
         }));
+}
+
+[[nodiscard]] const yuki::WindowSnowSupportSnapshot *FindWindowSnowSupport(
+    const yuki::DesktopSnapshot &snapshot,
+    yuki::WindowId              windowId,
+    yuki::DisplayId             displayId)
+{
+    const auto found = std::find_if(
+        snapshot.windowSnowSupports.begin(),
+        snapshot.windowSnowSupports.end(),
+        [windowId, displayId](const auto &support) {
+            return support.windowId == windowId &&
+                   support.displayId == displayId;
+        });
+    return found == snapshot.windowSnowSupports.end() ? nullptr : &*found;
 }
 }  // namespace
 
@@ -249,12 +265,30 @@ int main()
                        std::vector<yuki::WindowStateSnapshot>{
                            {{73}, yuki::WindowPresence::active}},
                "an offscreen live HWND retains active identity without manufacturing a display fragment");
+    test.check(offscreenDesktop.windowSnowSupports.empty(),
+               "an offscreen owner does not manufacture a per-display snow-support fact");
+
+    yuki::windows::LegacySceneAdapter clippedAdapter;
+    const auto clippedDesktop = clippedAdapter.BuildSnapshot(
+        registry, clippedScene, {}, POINT{}, false, 1);
+    const auto clippedPrimarySupport = FindWindowSnowSupport(
+        clippedDesktop, verticallyClipped.id, primaryDisplay->id);
+    const auto clippedSecondarySupport = FindWindowSnowSupport(
+        clippedDesktop, verticallyClipped.id, secondaryDisplay->id);
+    test.check(clippedPrimarySupport != nullptr &&
+                   clippedSecondarySupport != nullptr &&
+                   clippedPrimarySupport->state ==
+                       yuki::WindowSnowSupportState::ineligible &&
+                   clippedSecondarySupport->state ==
+                       yuki::WindowSnowSupportState::ineligible,
+               "a body-only display fragment without the physical owner top is explicitly ineligible rather than occluded");
 
     yuki::WindowFragment primaryWindow;
     primaryWindow.id            = {41};
     primaryWindow.displayId     = primaryDisplay->id;
     primaryWindow.frameLocal    = {100.0f, 200.0f, 900.0f, 700.0f};
     primaryWindow.coverageLocal = primaryWindow.frameLocal;
+    primaryWindow.hasPhysicalTopEdge = true;
     primaryWindow.visibleTopSpans = {
         {{100.0f, 300.0f}, 400.0f},
         {{500.0f, 800.0f}, 250.0f}};
@@ -273,6 +307,7 @@ int main()
         secondaryDisplay->logicalSize.width,
         secondaryDisplay->logicalSize.height};
     fullscreenWindow.coverageLocal = fullscreenWindow.frameLocal;
+    fullscreenWindow.hasPhysicalTopEdge = true;
     fullscreenWindow.visibleTopSpans = {
         {{0.0f, secondaryDisplay->logicalSize.width}, 200.0f}};
 
@@ -353,6 +388,38 @@ int main()
                                              yuki::WindowPresence::workspaceHidden;
                                  }) == 1,
                "adapter publishes deduplicated active and workspace-hidden window identity state");
+    const auto primaryWindowSupport = FindWindowSnowSupport(
+        snapshot, primaryWindow.id, primaryDisplay->id);
+    const auto nonCarryingSupport = FindWindowSnowSupport(
+        snapshot, nonCarrying.id, primaryDisplay->id);
+    const auto fullscreenWindowSupport = FindWindowSnowSupport(
+        snapshot, fullscreenWindow.id, secondaryDisplay->id);
+    test.check(snapshot.windowSnowSupports.size() == 3U &&
+                   primaryWindowSupport != nullptr &&
+                   primaryWindowSupport->state ==
+                       yuki::WindowSnowSupportState::eligibleVisible &&
+                   nonCarryingSupport != nullptr &&
+                   nonCarryingSupport->state ==
+                       yuki::WindowSnowSupportState::ineligible &&
+                   fullscreenWindowSupport != nullptr &&
+                   fullscreenWindowSupport->state ==
+                       yuki::WindowSnowSupportState::eligibleSuppressed,
+               "adapter publishes unique per-display visible, ineligible, and policy-suppressed window support facts");
+    test.check(std::all_of(
+                   snapshot.carriers.begin(),
+                   snapshot.carriers.end(),
+                   [&snapshot](const yuki::CarrierSurface &carrier) {
+                       if (carrier.ownerWindowId.value == 0U)
+                           return true;
+                       const auto support = FindWindowSnowSupport(
+                           snapshot,
+                           carrier.ownerWindowId,
+                           carrier.displayId);
+                       return support != nullptr &&
+                           support->state ==
+                               yuki::WindowSnowSupportState::eligibleVisible;
+                   }),
+               "every published native window carrier has one matching eligible-visible pair fact");
     test.check(snapshot.pointer.valid &&
                    snapshot.pointer.displayId == primaryDisplay->id &&
                    NearlyEqual(snapshot.pointer.position.x, 80.0f) &&
@@ -589,6 +656,281 @@ int main()
                    ownerRemainsActive(restoredWindows, primaryWindow.id),
                "fullscreen helper suppresses window carriers by policy while preserving active owner identity for normal-mode restoration");
 
+    yuki::WindowFragment exactTouchWindow = primaryWindow;
+    exactTouchWindow.id = {90};
+    exactTouchWindow.visibleTopSpans = {
+        {{100.0f, 900.0f}, 100.0f}};
+    const auto buildSingleWindowSnapshot =
+        [&registry, primaryDisplay](
+            yuki::windows::LegacySceneAdapter &supportAdapter,
+            const yuki::WindowFragment       &fragment,
+            std::int64_t                      timestamp) {
+            yuki::DisplayWindowScene displayScene;
+            displayScene.id = primaryDisplay->id;
+            displayScene.mode = yuki::DisplaySceneMode::normal;
+            displayScene.fragments = {fragment};
+            yuki::WindowSceneSnapshot scene;
+            scene.health = yuki::SnapshotHealth::healthy;
+            scene.activeWindowIds = {fragment.id};
+            scene.displays = {displayScene};
+            return supportAdapter.BuildSnapshot(registry,
+                                                scene,
+                                                {},
+                                                POINT{},
+                                                false,
+                                                timestamp);
+        };
+    yuki::windows::LegacySceneAdapter exactTouchAdapter;
+    const yuki::DesktopSnapshot beforeExactTouch =
+        buildSingleWindowSnapshot(exactTouchAdapter,
+                                  exactTouchWindow,
+                                  20);
+    yuki::WindowFragment zeroHeightWindow = exactTouchWindow;
+    zeroHeightWindow.visibleTopSpans = {
+        {{100.0f, 500.0f}, 0.0f},
+        {{500.0f, 900.0f}, 0.0f}};
+    const yuki::DesktopSnapshot duringExactTouch =
+        buildSingleWindowSnapshot(exactTouchAdapter,
+                                  zeroHeightWindow,
+                                  21);
+    const yuki::DesktopSnapshot afterExactTouch =
+        buildSingleWindowSnapshot(exactTouchAdapter,
+                                  exactTouchWindow,
+                                  22);
+    const auto beforeExactTouchSupport = FindWindowSnowSupport(
+        beforeExactTouch, exactTouchWindow.id, primaryDisplay->id);
+    const auto duringExactTouchSupport = FindWindowSnowSupport(
+        duringExactTouch, exactTouchWindow.id, primaryDisplay->id);
+    const auto afterExactTouchSupport = FindWindowSnowSupport(
+        afterExactTouch, exactTouchWindow.id, primaryDisplay->id);
+    const yuki::CarrierId exactTouchCarrier =
+        yuki::windows::MakeWindowTopCarrierId(exactTouchWindow.id,
+                                               primaryDisplay->id);
+    test.check(beforeExactTouchSupport != nullptr &&
+                   beforeExactTouchSupport->state ==
+                       yuki::WindowSnowSupportState::eligibleVisible &&
+                   duringExactTouchSupport != nullptr &&
+                   duringExactTouchSupport->state ==
+                       yuki::WindowSnowSupportState::eligibleOccluded &&
+                   afterExactTouchSupport != nullptr &&
+                   afterExactTouchSupport->state ==
+                       yuki::WindowSnowSupportState::eligibleVisible &&
+                   CountCarrierId(beforeExactTouch,
+                                  exactTouchCarrier) == 1U &&
+                   CountCarrierId(duringExactTouch,
+                                  exactTouchCarrier) == 0U &&
+                   CountCarrierId(afterExactTouch,
+                                  exactTouchCarrier) == 1U,
+               "one exact owner/display pair transitions visible to valid zero-height occluded and back without becoming ineligible");
+
+    yuki::WindowFragment negativeHeightWindow = exactTouchWindow;
+    negativeHeightWindow.id = {91};
+    negativeHeightWindow.visibleTopSpans = {
+        {{100.0f, 900.0f}, -1.0f}};
+    yuki::WindowFragment nanHeightWindow = exactTouchWindow;
+    nanHeightWindow.id = {92};
+    nanHeightWindow.visibleTopSpans = {
+        {{100.0f, 900.0f},
+         (std::numeric_limits<yuki::SceneUnit>::quiet_NaN)()}};
+    yuki::WindowFragment badRangeWindow = exactTouchWindow;
+    badRangeWindow.id = {93};
+    badRangeWindow.visibleTopSpans = {
+        {{900.0f, 100.0f}, 0.0f}};
+    yuki::WindowFragment mixedMalformedWindow = exactTouchWindow;
+    mixedMalformedWindow.id = {94};
+    mixedMalformedWindow.visibleTopSpans = {
+        {{100.0f, 500.0f}, 100.0f},
+        {{500.0f, 900.0f}, -1.0f}};
+    yuki::DisplayWindowScene malformedDisplayScene;
+    malformedDisplayScene.id = primaryDisplay->id;
+    malformedDisplayScene.mode = yuki::DisplaySceneMode::normal;
+    malformedDisplayScene.fragments = {negativeHeightWindow,
+                                       nanHeightWindow,
+                                       badRangeWindow,
+                                       mixedMalformedWindow};
+    yuki::WindowSceneSnapshot malformedSpanScene;
+    malformedSpanScene.health = yuki::SnapshotHealth::healthy;
+    malformedSpanScene.activeWindowIds = {{91}, {92}, {93}, {94}};
+    malformedSpanScene.displays = {malformedDisplayScene};
+    const yuki::DesktopSnapshot malformedSpanSnapshot =
+        exactTouchAdapter.BuildSnapshot(registry,
+                                        malformedSpanScene,
+                                        {},
+                                        POINT{},
+                                        false,
+                                        23);
+    const auto isIneligibleWithoutCarrier =
+        [&malformedSpanSnapshot, primaryDisplay](yuki::WindowId id) {
+            const auto support = FindWindowSnowSupport(
+                malformedSpanSnapshot, id, primaryDisplay->id);
+            return support != nullptr &&
+                support->state ==
+                    yuki::WindowSnowSupportState::ineligible &&
+                CountCarrierId(
+                    malformedSpanSnapshot,
+                    yuki::windows::MakeWindowTopCarrierId(
+                        id, primaryDisplay->id)) == 0U;
+        };
+    test.check(isIneligibleWithoutCarrier(negativeHeightWindow.id) &&
+                   isIneligibleWithoutCarrier(nanHeightWindow.id) &&
+                   isIneligibleWithoutCarrier(badRangeWindow.id) &&
+                   isIneligibleWithoutCarrier(mixedMalformedWindow.id),
+               "negative, NaN, reversed, or mixed malformed spans fail closed as ineligible instead of imitating zero-height occlusion");
+
+    yuki::WindowFragment duplicateVisible = exactTouchWindow;
+    duplicateVisible.id = {95};
+    yuki::WindowFragment duplicateIneligible = duplicateVisible;
+    duplicateIneligible.canCarrySnow = false;
+    const auto buildDuplicatePairSnapshot =
+        [&registry, primaryDisplay](
+            yuki::windows::LegacySceneAdapter &supportAdapter,
+            std::vector<yuki::WindowFragment> fragments,
+            std::int64_t timestamp) {
+            yuki::DisplayWindowScene displayScene;
+            displayScene.id = primaryDisplay->id;
+            displayScene.mode = yuki::DisplaySceneMode::normal;
+            displayScene.fragments = std::move(fragments);
+            yuki::WindowSceneSnapshot scene;
+            scene.health = yuki::SnapshotHealth::healthy;
+            scene.activeWindowIds = {{95}};
+            scene.displays = {std::move(displayScene)};
+            return supportAdapter.BuildSnapshot(registry,
+                                                scene,
+                                                {},
+                                                POINT{},
+                                                false,
+                                                timestamp);
+        };
+    const yuki::DesktopSnapshot duplicateVisibleFirst =
+        buildDuplicatePairSnapshot(exactTouchAdapter,
+                                   {duplicateVisible,
+                                    duplicateIneligible},
+                                   24);
+    const yuki::DesktopSnapshot duplicateIneligibleFirst =
+        buildDuplicatePairSnapshot(exactTouchAdapter,
+                                   {duplicateIneligible,
+                                    duplicateVisible},
+                                   25);
+    const auto duplicatePairIsConservative =
+        [primaryDisplay](const yuki::DesktopSnapshot &candidate) {
+            const auto support = FindWindowSnowSupport(
+                candidate, {95}, primaryDisplay->id);
+            const auto factCount = std::count_if(
+                candidate.windowSnowSupports.begin(),
+                candidate.windowSnowSupports.end(),
+                [primaryDisplay](const auto &fact) {
+                    return fact.windowId == yuki::WindowId{95} &&
+                        fact.displayId == primaryDisplay->id;
+                });
+            return factCount == 1 && support != nullptr &&
+                support->state ==
+                    yuki::WindowSnowSupportState::ineligible &&
+                CountCarrierId(
+                    candidate,
+                    yuki::windows::MakeWindowTopCarrierId(
+                        {95}, primaryDisplay->id)) == 0U;
+        };
+    test.check(duplicatePairIsConservative(duplicateVisibleFirst) &&
+                   duplicatePairIsConservative(duplicateIneligibleFirst),
+               "a conflicting duplicate pair normalizes to one ineligible fact and no carrier independent of fragment order");
+
+    yuki::windows::NativeWindowSceneInput spanningRear;
+    spanningRear.id = {80};
+    spanningRear.desktopBoundsPixels =
+        {-500.0f, 200.0f, 500.0f, 700.0f};
+    spanningRear.zOrder = 1U;
+    spanningRear.role = yuki::WindowRole::application;
+    yuki::windows::NativeWindowSceneInput primaryOccluder;
+    primaryOccluder.id = {81};
+    primaryOccluder.desktopBoundsPixels =
+        {0.0f, 150.0f, 500.0f, 450.0f};
+    primaryOccluder.zOrder = 0U;
+    primaryOccluder.role = yuki::WindowRole::application;
+
+    yuki::windows::WindowSceneCapture spanningCapture;
+    spanningCapture.health = yuki::SnapshotHealth::healthy;
+    spanningCapture.enumerationSucceeded = true;
+    spanningCapture.workspaceVisibilityCapability =
+        yuki::WorkspaceVisibilityCapability::available;
+    spanningCapture.windows = {primaryOccluder, spanningRear};
+    const yuki::WindowSceneSnapshot spanningScene =
+        yuki::windows::BuildWindowSceneSnapshot(registry, spanningCapture);
+    yuki::windows::LegacySceneAdapter spanningAdapter;
+    const yuki::DesktopSnapshot spanningSnapshot =
+        spanningAdapter.BuildSnapshot(registry,
+                                      spanningScene,
+                                      {},
+                                      POINT{},
+                                      false,
+                                      10);
+    const auto rearPrimarySupport = FindWindowSnowSupport(
+        spanningSnapshot, spanningRear.id, primaryDisplay->id);
+    const auto rearSecondarySupport = FindWindowSnowSupport(
+        spanningSnapshot, spanningRear.id, secondaryDisplay->id);
+    const yuki::CarrierId rearPrimaryCarrier =
+        yuki::windows::MakeWindowTopCarrierId(spanningRear.id,
+                                               primaryDisplay->id);
+    const yuki::CarrierId rearSecondaryCarrier =
+        yuki::windows::MakeWindowTopCarrierId(spanningRear.id,
+                                               secondaryDisplay->id);
+    test.check(rearPrimarySupport != nullptr &&
+                   rearPrimarySupport->state ==
+                       yuki::WindowSnowSupportState::eligibleOccluded &&
+                   rearSecondarySupport != nullptr &&
+                   rearSecondarySupport->state ==
+                       yuki::WindowSnowSupportState::eligibleVisible &&
+                   CountCarrierId(spanningSnapshot, rearPrimaryCarrier) == 0U &&
+                   CountCarrierId(spanningSnapshot,
+                                  rearSecondaryCarrier) == 1U,
+               "one spanning WindowId independently reports an occluded primary top and a visible secondary top");
+    test.check(std::count_if(
+                   spanningSnapshot.windowSnowSupports.begin(),
+                   spanningSnapshot.windowSnowSupports.end(),
+                   [&spanningRear](const auto &support) {
+                       return support.windowId == spanningRear.id;
+                   }) == 2,
+               "spanning support facts remain unique by WindowId plus DisplayId");
+
+    yuki::windows::NativeWindowSceneInput ineligibleRear = spanningRear;
+    ineligibleRear.zOrder = 0U;
+    ineligibleRear.role = yuki::WindowRole::tool;
+    ineligibleRear.canCarrySnow = false;
+    ineligibleRear.participatesInWindowMode = false;
+    ineligibleRear.accuracy = yuki::GeometryAccuracy::approximate;
+    ineligibleRear.approximationReason =
+        yuki::ApproximationReason::layered |
+        yuki::ApproximationReason::toolWindow |
+        yuki::ApproximationReason::nonRectangular;
+    yuki::windows::WindowSceneCapture ineligibleCapture = spanningCapture;
+    ineligibleCapture.windows = {ineligibleRear};
+    const yuki::WindowSceneSnapshot ineligibleScene =
+        yuki::windows::BuildWindowSceneSnapshot(registry,
+                                                ineligibleCapture);
+    const yuki::DesktopSnapshot ineligibleSnapshot =
+        spanningAdapter.BuildSnapshot(registry,
+                                      ineligibleScene,
+                                      {},
+                                      POINT{},
+                                      false,
+                                      11);
+    const auto ineligiblePrimary = FindWindowSnowSupport(
+        ineligibleSnapshot, ineligibleRear.id, primaryDisplay->id);
+    const auto ineligibleSecondary = FindWindowSnowSupport(
+        ineligibleSnapshot, ineligibleRear.id, secondaryDisplay->id);
+    test.check(ineligiblePrimary != nullptr &&
+                   ineligibleSecondary != nullptr &&
+                   ineligiblePrimary->state ==
+                       yuki::WindowSnowSupportState::ineligible &&
+                   ineligibleSecondary->state ==
+                       yuki::WindowSnowSupportState::ineligible &&
+                   CountCarrierId(ineligibleSnapshot,
+                                  rearPrimaryCarrier) == 0U &&
+                   CountCarrierId(ineligibleSnapshot,
+                                  rearSecondaryCarrier) == 0U &&
+                   ownerRemainsActive(ineligibleSnapshot,
+                                      ineligibleRear.id),
+               "an active layered/tool/complex transition is explicitly ineligible on both displays instead of looking transiently occluded");
+
     yuki::WindowSceneSnapshot normalSystemScene = windowScene;
     normalSystemScene.displays[1].mode = yuki::DisplaySceneMode::normal;
     normalSystemScene.displays[1].fragments.clear();
@@ -639,7 +981,8 @@ int main()
     test.check(fallback.revision == 5U && !fallback.pointer.valid,
                "later failed capture advances revision and clears invalid pointer");
     test.check(!fallback.windowObservationValid &&
-                   fallback.windowStates.empty(),
+                   fallback.windowStates.empty() &&
+                   fallback.windowSnowSupports.empty(),
                "failed window capture never retires or republishes partial identity state");
     test.check(fallback.carriers.size() == 2U &&
                    CountCarrierId(fallback, windowCarrier) == 0U,
