@@ -182,6 +182,10 @@ class TaskbarEventRefreshGate
     [[nodiscard]] bool pending() const noexcept;
     [[nodiscard]] bool due(std::uint64_t nowMilliseconds) const noexcept;
     [[nodiscard]] bool takeIfDue(std::uint64_t nowMilliseconds) noexcept;
+    [[nodiscard]] bool shouldRunPeriodic(
+        std::uint64_t nowMilliseconds,
+        std::uint64_t lastCaptureAtMilliseconds,
+        std::uint64_t periodicMilliseconds = 500) const noexcept;
     void clear() noexcept;
 
   private:
@@ -247,6 +251,20 @@ enum class WindowExclusionReason : std::uint8_t
     explicitlyIgnored,
     desktopHost,
     taskbarOwnedByLegacyPath,
+    emptyRegion,
+};
+
+// GetWindowRgn has four meaningful native outcomes. ERROR is deliberately an
+// implicit rectangle because Win32 does not distinguish "no custom Region"
+// from an API failure there. Allocation or abnormal return failures use the
+// separate metadataUnknown value and remain conservative occluders.
+enum class NativeWindowRegionKind : std::uint8_t
+{
+    implicitRectangle,
+    simpleRectangle,
+    complexShape,
+    empty,
+    metadataUnknown,
 };
 
 // Fully synthetic metadata seam shared by production enumeration and tests.
@@ -277,7 +295,8 @@ struct NativeWindowObservation
     bool transparent = false;
     bool alphaKnown = false;
     std::uint8_t alpha = 255;
-    bool nonRectangular = false;
+    NativeWindowRegionKind regionKind =
+        NativeWindowRegionKind::implicitRectangle;
     bool boundsFromDwm = true;
     bool foreground = false;
     bool workspaceVisibilityKnown = false;

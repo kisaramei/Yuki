@@ -207,11 +207,45 @@ struct TaskbarGeometryRecord
     bool              explicitlyVisibleAboveFullscreen = false;
 };
 
+enum class TaskbarExposureState
+{
+    invalid,
+    hiddenWakeStrip,
+    transitional,
+    fullyExposed,
+};
+
+struct TaskbarFullscreenExposureResult
+{
+    TaskbarExposureState state = TaskbarExposureState::invalid;
+    LONG                 nominalThicknessPixels = 0;
+    LONG                 visibleThicknessPixels = 0;
+
+    [[nodiscard]] constexpr bool fullyExposed() const noexcept
+    {
+        return state == TaskbarExposureState::fullyExposed;
+    }
+};
+
+// Auto-hide taskbars keep their complete SIMPLE window region while moving
+// almost entirely off-screen. The carrier intersection can therefore be a
+// 1-2 physical-pixel wake strip even though hasCarrier is true. This pure
+// geometry gate compares the complete dock-axis Region thickness with the
+// thickness currently inside the owning monitor. At most two physical pixels
+// of DPI/rounding error are tolerated; wake strips and animation intermediates
+// never prove an expanded popup.
+[[nodiscard]] TaskbarFullscreenExposureResult
+EvaluateTaskbarFullscreenExposure(
+    const TaskbarGeometryRecord &record,
+    const NativeDisplayRecord   &display,
+    LONG                         tolerancePixels = 2) noexcept;
+
 struct TaskbarFullscreenPopupEvidence
 {
     bool autoHideRegistered = false;
     bool shellWindowVisible = false;
     bool hasVisibleCarrier = false;
+    bool carrierFullyExposed = false;
     bool foregroundCoversDisplay = false;
     bool taskbarAboveForeground = false;
 };
@@ -220,8 +254,8 @@ struct TaskbarFullscreenPopupEvidence
     const TaskbarFullscreenPopupEvidence &evidence) noexcept
 {
     return evidence.autoHideRegistered && evidence.shellWindowVisible &&
-        evidence.hasVisibleCarrier && evidence.foregroundCoversDisplay &&
-        evidence.taskbarAboveForeground;
+        evidence.hasVisibleCarrier && evidence.carrierFullyExposed &&
+        evidence.foregroundCoversDisplay && evidence.taskbarAboveForeground;
 }
 
 struct TaskbarObservationValidationResult

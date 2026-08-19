@@ -389,6 +389,15 @@ int RunOnce()
                     return window.displayId == displayScene.id &&
                         window.canCarrySnow;
                 }));
+        const std::size_t unknownNonCarrierCount = static_cast<std::size_t>(
+            std::count_if(
+                projected.begin(),
+                projected.end(),
+                [&displayScene](const WindowSceneInput &window) {
+                    return window.displayId == displayScene.id &&
+                        window.role == WindowRole::unknown &&
+                        !window.canCarrySnow;
+                }));
         std::cout << "display id=" << displayScene.id.value
                   << " health=" << HealthName(scene.health)
                   << " mode=" << ModeName(displayScene.mode)
@@ -396,7 +405,8 @@ int RunOnce()
                   << TaskbarHealthName(displayScene.taskbarHealth)
                   << " windows=" << windowCount
                   << " applications=" << applicationCount
-                  << " carrier_windows=" << carrierWindowCount;
+                  << " carrier_windows=" << carrierWindowCount
+                  << " unknown_noncarriers=" << unknownNonCarrierCount;
         if (native != nullptr)
         {
             std::cout << " logical_size=[" << native->logicalSize.width

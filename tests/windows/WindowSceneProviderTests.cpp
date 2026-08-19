@@ -23,6 +23,7 @@ using yuki::windows::HasWindowSceneEventReason;
 using yuki::windows::NativeWindowEvent;
 using yuki::windows::NativeWindowEventKind;
 using yuki::windows::NativeWindowObservation;
+using yuki::windows::NativeWindowRegionKind;
 using yuki::windows::NativeWindowSceneInput;
 using yuki::windows::TaskbarEventRefreshGate;
 using yuki::windows::WindowExclusionReason;
@@ -197,8 +198,16 @@ void TestClassificationAndFiltering()
                !notificationClass.canCarrySnow,
            "notification is not a carrier");
 
+    auto simple = normal;
+    simple.regionKind = NativeWindowRegionKind::simpleRectangle;
+    const auto simpleClass = ClassifyNativeWindow(simple, self);
+    Expect(simpleClass.included && simpleClass.occludesSnow &&
+               simpleClass.canCarrySnow &&
+               simpleClass.participatesInWindowMode,
+           "an explicit SIMPLE region remains a rectangular carrier");
+
     auto shaped = normal;
-    shaped.nonRectangular = true;
+    shaped.regionKind = NativeWindowRegionKind::complexShape;
     const auto shapedClass = ClassifyNativeWindow(shaped, self);
     Expect(shapedClass.occludesSnow && !shapedClass.canCarrySnow &&
                !shapedClass.participatesInWindowMode,
@@ -206,6 +215,27 @@ void TestClassificationAndFiltering()
     Expect(HasReason(shapedClass.approximationReason,
                      ApproximationReason::nonRectangular),
            "non-rectangular reason is exposed");
+
+    auto emptyRegion = normal;
+    emptyRegion.regionKind = NativeWindowRegionKind::empty;
+    const auto emptyRegionClass = ClassifyNativeWindow(emptyRegion, self);
+    Expect(!emptyRegionClass.included &&
+               emptyRegionClass.exclusionReason ==
+                   WindowExclusionReason::emptyRegion &&
+               !emptyRegionClass.occludesSnow &&
+               !emptyRegionClass.canCarrySnow &&
+               !emptyRegionClass.participatesInWindowMode,
+           "a NULLREGION has no occlusion, carrier, or fullscreen role");
+
+    auto regionUnknown = normal;
+    regionUnknown.regionKind = NativeWindowRegionKind::metadataUnknown;
+    const auto regionUnknownClass =
+        ClassifyNativeWindow(regionUnknown, self);
+    Expect(regionUnknownClass.included && regionUnknownClass.occludesSnow &&
+               !regionUnknownClass.canCarrySnow &&
+               !regionUnknownClass.participatesInWindowMode &&
+               regionUnknownClass.role == WindowRole::unknown,
+           "an unknown Region query remains a conservative occluder only");
 
     auto fallbackBounds = normal;
     fallbackBounds.boundsFromDwm = false;
@@ -723,6 +753,15 @@ void TestTaskbarEventRefreshGate()
            "taskbar gate clear cancels pending refresh");
     Expect(180U + 33U < 250U,
            "taskbar debounce plus one render tick stays below 250ms");
+
+    gate.request(1000);
+    Expect(!gate.shouldRunPeriodic(1033, 0) &&
+               !gate.shouldRunPeriodic(1166, 0) &&
+               !gate.takeIfDue(1179) && gate.takeIfDue(1180),
+           "an idle periodic scan cannot preempt the 180ms popup settle gate");
+    Expect(!gate.shouldRunPeriodic(1180, 1180) &&
+               gate.shouldRunPeriodic(1681, 1180),
+           "periodic taskbar scanning resumes only after the settled capture");
 }
 
 void TestDeterministicReplay()

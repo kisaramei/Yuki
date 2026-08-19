@@ -433,7 +433,32 @@ int main()
 
     std::vector<yuki::windows::SystemSceneObstacle> popupSystem =
         systemObstacles;
-    popupSystem[1].explicitlyVisibleAboveFullscreen = true;
+    yuki::windows::TaskbarGeometryRecord expandedTaskbar{
+        false,
+        RECT{-1920, 908, 0, 980},
+        yuki::windows::TaskbarRegionKind::simpleRegion,
+        RECT{0, 0, 1920, 72},
+        RECT{-1920, 908, 0, 980},
+        secondaryDisplay->id,
+        yuki::windows::TaskbarDockEdge::bottom,
+        true,
+        false};
+    const auto provePopup = [secondaryDisplay](
+                                const yuki::windows::TaskbarGeometryRecord
+                                    &geometry) {
+        const auto exposure =
+            yuki::windows::EvaluateTaskbarFullscreenExposure(
+                geometry, *secondaryDisplay);
+        return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+            {true,
+             true,
+             geometry.hasCarrier,
+             exposure.fullyExposed(),
+             true,
+             true});
+    };
+    popupSystem[1].explicitlyVisibleAboveFullscreen =
+        provePopup(expandedTaskbar);
     const yuki::DesktopSnapshot popupSnapshot = adapter.BuildSnapshot(
         registry,
         windowScene,
@@ -447,21 +472,28 @@ int main()
                        yuki::windows::MakeWindowTopCarrierId(
                            fullscreenWindow.id, secondaryDisplay->id)) == 0U,
                "fullscreen-ground publishes only an explicitly proven auto-hide taskbar popup plus ground");
+    test.check(CountCarrierId(popupSnapshot, primarySystem) == 1U,
+               "a proven secondary popup does not alter the normal primary display system carrier");
 
-    std::vector<yuki::windows::SystemSceneObstacle> primaryPopupOnly =
-        systemObstacles;
-    primaryPopupOnly[0].explicitlyVisibleAboveFullscreen = true;
+    yuki::windows::TaskbarGeometryRecord hiddenWakeStrip = expandedTaskbar;
+    hiddenWakeStrip.outerRect = {-1920, 978, 0, 1050};
+    hiddenWakeStrip.effectiveCarrierRect = {-1920, 978, 0, 980};
+    std::vector<yuki::windows::SystemSceneObstacle> hiddenSystem =
+        popupSystem;
+    hiddenSystem[1].desktopRect = hiddenWakeStrip.effectiveCarrierRect;
+    hiddenSystem[1].explicitlyVisibleAboveFullscreen =
+        provePopup(hiddenWakeStrip);
     const yuki::DesktopSnapshot hiddenAgain = adapter.BuildSnapshot(
         registry,
         windowScene,
-        primaryPopupOnly,
+        hiddenSystem,
         POINT{},
         false,
         123456791);
     test.check(CountCarrierId(hiddenAgain, secondarySystem) == 0U,
                "popup-to-hidden transition removes the fullscreen taskbar carrier on the next atomic snapshot");
     test.check(CountCarrierId(hiddenAgain, primarySystem) == 1U,
-               "popup evidence is isolated by DisplayId and normal mode remains unchanged");
+               "popup evidence is isolated by DisplayId and the normal primary remains unchanged");
 
     yuki::WindowSceneSnapshot normalSystemScene = windowScene;
     normalSystemScene.displays[1].mode = yuki::DisplaySceneMode::normal;

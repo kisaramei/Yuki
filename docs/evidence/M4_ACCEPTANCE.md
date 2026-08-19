@@ -1,16 +1,21 @@
-# M4.1 Acceptance Evidence
+# M4.2 Acceptance Evidence
 
 Date: 2026-08-19
 
-Baseline checkpoint: `88ab1cd0b2818c5e8cddb53b8b0641c638e32c1f` (`M4: implement visible window scene and stable identities`)
+Baseline checkpoint: `6d31a5ab4061343a80491515f6c20eabf3da6bc7` (`M4.1: fix native window carriers and fullscreen taskbar popup handling`)
 
-Intended checkpoint message: `M4.1: fix native window carriers and fullscreen taskbar popup handling`
+Intended checkpoint message: `M4.2: distinguish taskbar exposure and empty window regions`
 
 ## Scope
 
-This evidence covers the M4.1 fixes for ordinary native windows without an explicit Region and the explicitly proven auto-hide taskbar popup exception in fullscreen-ground. It also revalidates the complete M4 build, controlled HWND fixture, `scene_probe`, event/coalescing policy and resources.
+M4.2 closes two native-scene correctness gaps:
 
-It does not implement M5 pile height/mass/slide behavior, visual tuning, control-panel work, text changes, or macOS. It does not claim a new manual M3 A–F run.
+1. A 1–2 physical-pixel auto-hide taskbar wake strip or a partially expanded animation can no longer satisfy the fullscreen popup exception.
+2. `NULLREGION` is represented as an empty native region and cannot occlude snow, carry snow, participate in window mode, generate a visible top span, or trigger fullscreen-ground.
+
+The same patch makes `SIMPLEREGION` use its tight local Region box rather than the larger DWM frame. It preserves the M4.1 policy for `GetWindowRgn()==ERROR`: because Win32 does not distinguish an unset Region from an API error, that fact alone is treated as an implicit rectangle without consulting `GetLastError`. Genuine metadata failures remain conservative unknown occluders.
+
+This checkpoint does not implement M5, change visual parameters, change taskbar settings, rerun M3 A–F, or claim unexecuted manual auto-hide/virtual-desktop/Explorer/multi-monitor scenarios.
 
 ## Final build and CTest
 
@@ -22,56 +27,80 @@ $CTest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\Comm
 
 & $CMake --preset windows-msvc-debug
 & $CMake --build --preset windows-msvc-debug --clean-first
-& $CTest --preset windows-msvc-debug
+& $CTest --preset windows-msvc-debug --output-on-failure
 
 & $CMake --preset windows-msvc-release
 & $CMake --build --preset windows-msvc-release --clean-first
-& $CTest --preset windows-msvc-release
+& $CTest --preset windows-msvc-release --output-on-failure
 
 & $CMake --preset windows-clangcl-debug
 & $CMake --build --preset windows-clangcl-debug --clean-first
-& $CTest --preset windows-clangcl-debug
+& $CTest --preset windows-clangcl-debug --output-on-failure
 ```
 
 Actual result for all three presets:
 
 - configure succeeded;
-- clean-first build succeeded with warnings-as-errors and zero warnings;
-- CTest passed 8/8: core, SceneTracker lifecycle, platform-neutral public headers, display registry, display refresh retry, Windows scene provider, real HWND fixture, and scene adapter.
+- clean-first build succeeded with warnings-as-errors and zero compiler warnings;
+- CTest passed 8/8: core, SceneTracker lifecycle, platform-neutral headers, display registry, display retry, Windows scene provider, real HWND fixture, and scene adapter.
 
-Direct MSVC Release results after the M4.1 changes:
+All three toolchains were also run directly. Exact common results:
 
 ```text
 PASS: 210 core checks
 PASS: 15 scene tracker window checks
-PASS: 675 Windows display checks
+PASS: 704 Windows display checks
 PASS: 143 display retry checks
-PASS: 122 WindowSceneProvider checks
-PASS: 36 real HWND fixture checks
-PASS: 32 Windows scene adapter checks
+PASS: 127 WindowSceneProvider checks
+PASS: 33 Windows scene adapter checks
 ```
 
-Debug fixture has 34 checks; the Release build adds two explicit p95/p99 budget assertions.
+The real HWND fixture reported 51 checks in MSVC Debug and ClangCL Debug. Release adds the two hard performance assertions and reported 53 checks.
 
-## Real HWND fixture and performance
+## Native Region regression fixture
 
-`yuki_windows_scene_fixture_tests` starts an owned child process and creates 100 real top-level `WS_OVERLAPPEDWINDOW` windows. Ninety-nine never call `SetWindowRgn`; they prove that the native `GetWindowRgn()==ERROR` result for an implicit rectangle remains `application`, `canCarrySnow=true`, participates in window mode and produces a visible top Carrier. One window installs a real COMPLEXREGION and remains a non-carrier. The fixture also validates DWM bounds, front-to-back Z reorder, move, hide/show identity continuity, explicit ignore, destroy/recreate identity separation, cleanup, and the combined native capture + core scene build.
+`yuki_windows_scene_fixture_tests` starts an owned child process and creates 100 real cross-process top-level HWNDs:
 
-Release result:
+- 97 never call `SetWindowRgn` and produce the ambiguous `ERROR`/implicit-rectangle case;
+- one installs an inset `SIMPLEREGION`;
+- one installs a `COMPLEXREGION`;
+- one installs an empty `NULLREGION`.
+
+The fixture first verifies the native return states, then proves:
+
+- implicit rectangles remain exact application carriers and window-mode participants;
+- SIMPLE uses the tight translated Region box, produces its real visible top Carrier, and cannot use a larger outer frame to trigger fullscreen;
+- COMPLEX remains a conservative occluder but is not a Carrier or fullscreen participant;
+- NULL is absent from the published scene, does not occlude a controlled rear window top, and a near-screen-sized NULL outer frame does not trigger fullscreen-ground;
+- DWM bounds, Z reorder, move, hide/show identity continuity, explicit ignore, destroy/recreate identity separation, and owned-child cleanup remain intact.
+
+Release performance results with the hard gate enabled:
+
+- final clean CTest sample: p95 1756 us, p99/max 2124 us;
+- subsequent direct-run sample:
 
 ```text
 windows=100 samples=30
-capture_build_p95_us=1425
-capture_build_p99_us=1683
-max_us=1683
+capture_build_p95_us=1643
+capture_build_p99_us=2001
+max_us=2001
 release_gate=enabled
+PASS: 53 real HWND fixture checks
 ```
 
-The required p95 <= 4000 us and p99 <= 8000 us assertions passed, so M4.5 is not triggered.
+The required p95 <= 4000 us and p99 <= 8000 us gates passed; M4.5 is not triggered.
 
-Taskbar automation separately verifies that every native popup fact is required, popup evidence participates in the before/after epoch, evidence without a visible Carrier is rejected, normal mode keeps verified system surfaces, fullscreen-ground rejects ordinary taskbars but accepts the explicitly proven popup on only its `DisplayId`, popup-to-hidden removes it, and ground-fallback suppresses every system surface. The existing 180 ms gate test proves storms merge without extending the deadline and remains below 250 ms with one 33 ms controller tick. These are pure/synthetic tests, not a claim that taskbar auto-hide was manually toggled.
+## Taskbar exposure regression seams
 
-## Compatibility contract and live scene probe
+The native geometry seam computes nominal thickness from the SIMPLE `localRegionRect` axis and in-monitor visible thickness from `effectiveCarrierRect`. It requires an exact owning `DisplayId`, full orthogonal span, the matching dock edge, and a valid Carrier. The public tolerance is hard-limited to 0–2 physical pixels.
+
+Automated coverage includes top/bottom/left/right, negative desktop coordinates, 1 px and 2 px wake strips, partial expansion, exact expansion, 1 px and 2 px rounding differences, a 3 px shortfall, invalid DisplayId, and an attempted tolerance greater than 2. The atomic observation validator independently recomputes the geometry and rejects a manually asserted popup bit for wake-strip or transitional records.
+
+The adapter tests derive the popup bit from real `TaskbarGeometryRecord` inputs and verify hidden -> expanded -> hidden produces 0 -> 1 -> 0 fullscreen System Carriers, normal mode still accepts verified taskbars, fullscreen-ground suppresses window Carriers, ground-fallback suppresses all System Carriers, and primary/secondary `DisplayId` state does not cross-contaminate.
+
+The taskbar event gate test proves that a pending 180 ms settle window blocks an otherwise-due 500 ms periodic scan, fires once at the anchored deadline, and only later resumes periodic capture. With the 33 ms controller tick this stays within the existing approximately 213 ms automated budget. These are pure/synthetic tests, not evidence of a manual taskbar setting or popup transition.
+
+## Compatibility contract and static scene probe
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
@@ -83,11 +112,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 Results:
 
 - `PASS: 18 M3 live-probe contract checks`.
-- Release `scene_probe`: exit 0, 2 displays, `enumeration=1`, `hook_active=1`, workspace capability `available`, 1 native/projected active window, 0 workspace-hidden IDs.
-- The current ordinary no-custom-Region window was reported as `role=application`, `accuracy=exact`, reason `none`, `occludes=1`, `carries=1`; the per-display summary reports `applications=1 carrier_windows=1` and snapshot health is healthy.
-- The probe was run outside the filesystem/process sandbox because real desktop EnumWindows/DWM/WinEvent observation is not meaningful inside it.
+- Release `scene_probe`: exit 0, revision 1, health healthy, enumeration 1, hook active, workspace capability available, 2 displays, 2 native/projected active windows, 0 workspace-hidden IDs.
+- Primary display: 2 exact application windows, 2 carrier windows, 0 unknown non-carriers. Secondary display: 0 projected windows. Both display scenes were healthy/normal.
+- The standalone probe reported `taskbar_health=pending`; it does not execute or prove the integrated auto-hide popup exception. The popup evidence is the pure/native geometry seam plus adapter and observation tests above.
 
-This is a current dual-screen observation, not a manual window/virtual-desktop/auto-hide matrix.
+This is a current static dual-screen observation, not a manual window, virtual-desktop, or auto-hide matrix. `unknown_noncarriers` also does not report the NULL window because NULL is deliberately excluded before scene publication; NULL evidence comes from the real HWND fixture.
 
 ## Release 60-second soak
 
@@ -98,12 +127,10 @@ Command:
   --m1-soak-seconds 60 --seed 20260818
 ```
 
-Actual process: PID 18808, session 80780263991480, exit 0.
-
-Key result:
+Actual process: PID 20160, session 86587071998016, exit 0.
 
 ```text
-elapsed_ms=60016 status=PASS
+elapsed_ms=60031 status=PASS
 frames=1270 max_gap_ms=141
 invalid=0 expected=5000 actual=5000
 cycles=6/6 resets=1/1 coverage=1
@@ -111,7 +138,8 @@ topology_retry_pending=0 topology_retry_active=0
 scene_epoch_valid=1 system_stable=1 resources_balanced=1
 taskbar_state=ready taskbar_carriers=2 stale=0 taskbar_coherent=1
 window_scene_health=healthy window_scene_coherent=1
-window_scene_captures=60 window_scene_failures=0 window_scene_wakes=3
+window_scene_captures=61 window_scene_failures=0 window_scene_wakes=4
+windows=2 fragments=2 spans=1 identity_bindings=264 queued_hints=0
 hook_starts=1 hook_stops=1 hook_active=0 hook_balanced=1
 ```
 
@@ -122,30 +150,29 @@ Resource accounting:
 - active process handles 2002 -> 1999;
 - D2D factory 2/2, target 4/4, bitmap 4/4;
 - Overlay create/destroy 2/2;
-- final identity bindings 260, queued hints 0 (bounded capacities are 4096 and 256);
-- session `ERROR:`, `WARNING:`, `status=FAIL`, and failed soak lines: 0.
+- the 323-line session contained zero case-sensitive uppercase `ERROR`, `WARNING`, or `FAIL` records.
 
-The raw LocalAppData log was inspected, but this tracked file records the acceptance facts so ignored runtime logs are not the sole evidence.
+The raw LocalAppData log was inspected read-only. This tracked evidence records the acceptance facts so ignored runtime output is not the sole record.
 
 ## Release artifact
 
 ```text
 Path: E:\PROJECT\Yuki\out\build\windows-msvc-release\Release\yuki_windows.exe
-Size: 388608 bytes
-LastWriteTime: 2026-08-19 09:41:26.886 +08:00
-SHA-256: F9F7B658D4607A5C81A20C97C0D7EA5D259B8681909F54CCFD0E937DCD90589C
+Size: 390144 bytes
+LastWriteTime: 2026-08-19 13:03:34.756 +08:00
+SHA-256: 383557F1B1BEA96BDDEA09876C135F3B6FB09100E2F543B208326D06D1C12CED
 ```
 
 ## Evidence limits
 
 - M3 A–F was not rerun and no old manual clone JSON is used as M4 evidence.
-- Virtual workspace state transitions, auto-hide taskbar toggling, Explorer restart, 3/4-display and 4K stress were not manually executed. Public API capability, safe fallback, event timing, Region geometry and workspace-hidden behavior are covered by synthetic/pure seams and the current static probe.
+- Auto-hide taskbar settings/transitions, virtual workspace transitions, Explorer restart, 3/4-display, and 4K stress were not manually executed.
 - The 60-second run is not a long-duration M8 soak.
-- No push or tag is part of this acceptance.
+- No push or tag is part of this checkpoint.
 
 ## Pre-checkpoint working tree
 
-Before the M4.1 checkpoint, `git status --short --untracked-files=all` contained exactly:
+Immediately before the M4.2 checkpoint, the intended status is the following controlled set:
 
 ```text
  M docs/M4_HANDOFF.md
@@ -154,14 +181,14 @@ Before the M4.1 checkpoint, `git status --short --untracked-files=all` contained
  M docs/evidence/M4_ACCEPTANCE.md
  M platform/windows/DisplayRegistry.cpp
  M platform/windows/DisplayRegistry.h
- M platform/windows/LegacySceneAdapter.cpp
- M platform/windows/LegacySceneAdapter.h
  M platform/windows/WindowSceneProvider.cpp
+ M platform/windows/WindowSceneProvider.h
  M snow/src/Main.cpp
  M tests/windows/DisplayRegistryTests.cpp
  M tests/windows/LegacySceneAdapterTests.cpp
  M tests/windows/WindowSceneFixtureTests.cpp
+ M tests/windows/WindowSceneProviderTests.cpp
  M tools/windows/SceneProbe.cpp
 ```
 
-All are M4.1 implementation, tests, diagnostics, or documentation. `git diff --check` and the staged diff check passed before commit. The exact commit hash is reported after creation rather than self-referenced here.
+All paths are M4.2 implementation, tests, diagnostics, or evidence. `git diff --check` and the staged diff check must pass before commit. The resulting checkpoint hash is reported after creation rather than self-referenced here.

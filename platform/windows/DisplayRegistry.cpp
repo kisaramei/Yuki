@@ -1043,6 +1043,107 @@ TaskbarCarrierGeometryResult EvaluateTaskbarCarrierGeometry(
     return result;
 }
 
+TaskbarFullscreenExposureResult EvaluateTaskbarFullscreenExposure(
+    const TaskbarGeometryRecord &record,
+    const NativeDisplayRecord   &display,
+    LONG                         tolerancePixels) noexcept
+{
+    TaskbarFullscreenExposureResult result;
+    if (tolerancePixels < 0 || tolerancePixels > 2 ||
+        !IsValidDisplayRecord(display) ||
+        record.displayId != display.id || !record.hasCarrier ||
+        record.regionKind != TaskbarRegionKind::simpleRegion ||
+        record.edge == TaskbarDockEdge::none ||
+        !IsNonEmptyRect(record.localRegionRect) ||
+        !IsNonEmptyRect(record.effectiveCarrierRect))
+    {
+        return result;
+    }
+
+    const RECT visible{
+        std::max(record.effectiveCarrierRect.left, display.monitorRect.left),
+        std::max(record.effectiveCarrierRect.top, display.monitorRect.top),
+        std::min(record.effectiveCarrierRect.right, display.monitorRect.right),
+        std::min(record.effectiveCarrierRect.bottom,
+                 display.monitorRect.bottom)};
+    if (!IsNonEmptyRect(visible) ||
+        !RectsEqual(visible, record.effectiveCarrierRect))
+    {
+        return result;
+    }
+
+    std::int64_t nominalThickness = 0;
+    std::int64_t visibleThickness = 0;
+    bool fullSpanDocked = false;
+    switch (record.edge)
+    {
+    case TaskbarDockEdge::top:
+        nominalThickness = static_cast<std::int64_t>(
+            record.localRegionRect.bottom) - record.localRegionRect.top;
+        visibleThickness = static_cast<std::int64_t>(visible.bottom) -
+            visible.top;
+        fullSpanDocked = visible.left == display.monitorRect.left &&
+            visible.right == display.monitorRect.right &&
+            visible.top == display.monitorRect.top;
+        break;
+    case TaskbarDockEdge::bottom:
+        nominalThickness = static_cast<std::int64_t>(
+            record.localRegionRect.bottom) - record.localRegionRect.top;
+        visibleThickness = static_cast<std::int64_t>(visible.bottom) -
+            visible.top;
+        fullSpanDocked = visible.left == display.monitorRect.left &&
+            visible.right == display.monitorRect.right &&
+            visible.bottom == display.monitorRect.bottom;
+        break;
+    case TaskbarDockEdge::left:
+        nominalThickness = static_cast<std::int64_t>(
+            record.localRegionRect.right) - record.localRegionRect.left;
+        visibleThickness = static_cast<std::int64_t>(visible.right) -
+            visible.left;
+        fullSpanDocked = visible.top == display.monitorRect.top &&
+            visible.bottom == display.monitorRect.bottom &&
+            visible.left == display.monitorRect.left;
+        break;
+    case TaskbarDockEdge::right:
+        nominalThickness = static_cast<std::int64_t>(
+            record.localRegionRect.right) - record.localRegionRect.left;
+        visibleThickness = static_cast<std::int64_t>(visible.right) -
+            visible.left;
+        fullSpanDocked = visible.top == display.monitorRect.top &&
+            visible.bottom == display.monitorRect.bottom &&
+            visible.right == display.monitorRect.right;
+        break;
+    case TaskbarDockEdge::none:
+        return result;
+    }
+
+    const std::int64_t maximumLong =
+        static_cast<std::int64_t>((std::numeric_limits<LONG>::max)());
+    if (!fullSpanDocked || nominalThickness <= tolerancePixels ||
+        nominalThickness > maximumLong || visibleThickness <= 0 ||
+        visibleThickness > maximumLong ||
+        visibleThickness > nominalThickness + tolerancePixels)
+    {
+        return result;
+    }
+
+    result.nominalThicknessPixels = static_cast<LONG>(nominalThickness);
+    result.visibleThicknessPixels = static_cast<LONG>(visibleThickness);
+    if (visibleThickness <= tolerancePixels)
+    {
+        result.state = TaskbarExposureState::hiddenWakeStrip;
+    }
+    else if (visibleThickness + tolerancePixels >= nominalThickness)
+    {
+        result.state = TaskbarExposureState::fullyExposed;
+    }
+    else
+    {
+        result.state = TaskbarExposureState::transitional;
+    }
+    return result;
+}
+
 TaskbarObservationValidationResult ValidateTaskbarGeometryObservation(
     std::span<const TaskbarGeometryRecord> records,
     std::span<const NativeDisplayRecord>   displays) noexcept
@@ -1071,6 +1172,11 @@ TaskbarObservationValidationResult ValidateTaskbarGeometryObservation(
         if (owner == displays.end() || record.edge == TaskbarDockEdge::none ||
             (record.hasCarrier != IsNonEmptyRect(record.effectiveCarrierRect)) ||
             (record.explicitlyVisibleAboveFullscreen && !record.hasCarrier))
+        {
+            return {TaskbarCarrierStatus::invalidObservation, index};
+        }
+        if (record.explicitlyVisibleAboveFullscreen &&
+            !EvaluateTaskbarFullscreenExposure(record, *owner).fullyExposed())
         {
             return {TaskbarCarrierStatus::invalidObservation, index};
         }

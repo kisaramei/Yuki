@@ -43,6 +43,19 @@ constexpr std::size_t kPerformanceSamples = 30U;
 int g_checks = 0;
 int g_failures = 0;
 
+[[nodiscard]] bool EnsurePerMonitorV2() noexcept
+{
+    if (SetProcessDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE)
+    {
+        return true;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED &&
+        AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE;
+}
+
 void Expect(bool condition, std::string_view description)
 {
     ++g_checks;
@@ -138,10 +151,9 @@ LRESULT CALLBACK ChildFixtureWindowProc(HWND window,
     if (window == nullptr)
         return nullptr;
 
-    // Index zero is deliberately shaped so the real-HWND fixture also locks
-    // the conservative COMPLEXREGION path. Every other window intentionally
-    // does not call SetWindowRgn: GetWindowRgn returns ERROR for this ordinary
-    // implicit rectangle, which must remain an application carrier.
+    // The first three windows lock the three explicit Region outcomes. Every
+    // later window intentionally omits SetWindowRgn, making GetWindowRgn return
+    // ERROR for an ordinary implicit rectangle.
     if (index == 0U)
     {
         HRGN region = CreateRectRgn(0, 0, width, height);
@@ -162,6 +174,20 @@ LRESULT CALLBACK ChildFixtureWindowProc(HWND window,
         }
         // A successful SetWindowRgn transfers region ownership to USER.
         static_cast<void>(DeleteObject(hole));
+    }
+    else if (index == 1U || index == 2U)
+    {
+        HRGN region = index == 1U
+            ? CreateRectRgn(20, 15, width - 20, height - 15)
+            : CreateRectRgn(0, 0, 0, 0);
+        if (region == nullptr || SetWindowRgn(window, region, FALSE) == FALSE)
+        {
+            if (region != nullptr)
+                static_cast<void>(DeleteObject(region));
+            static_cast<void>(DestroyWindow(window));
+            return nullptr;
+        }
+        // A successful SetWindowRgn transfers region ownership to USER.
     }
 
     state.windows.push_back(window);
@@ -412,6 +438,75 @@ class ChildFixtureProcess
     return true;
 }
 
+[[nodiscard]] int QueryWindowRegionType(HWND window) noexcept
+{
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (region == nullptr)
+        return -1;
+    const int type = GetWindowRgn(window, region);
+    if (DeleteObject(region) == FALSE)
+        return -1;
+    return type;
+}
+
+[[nodiscard]] bool QuerySimpleRegionDesktopBounds(HWND window,
+                                                   Rect &bounds) noexcept
+{
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (region == nullptr)
+        return false;
+    RECT local{};
+    RECT outer{};
+    RECT frame{};
+    const int type = GetWindowRgn(window, region);
+    const int boxType = type == SIMPLEREGION
+        ? GetRgnBox(region, &local)
+        : ERROR;
+    const bool deleted = DeleteObject(region) != FALSE;
+    const bool haveOuter = GetWindowRect(window, &outer) != FALSE;
+    const HRESULT frameResult = DwmGetWindowAttribute(
+        window,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &frame,
+        static_cast<DWORD>(sizeof(frame)));
+    if (!deleted || boxType != SIMPLEREGION || !haveOuter ||
+        FAILED(frameResult))
+    {
+        std::cerr << "simple region diagnostic type=" << type
+                  << " box_type=" << boxType
+                  << " deleted=" << deleted
+                  << " outer=" << haveOuter
+                  << " frame_hr=0x" << std::hex
+                  << static_cast<unsigned long>(frameResult) << std::dec
+                  << " local=" << local.left << ',' << local.top << ','
+                  << local.right << ',' << local.bottom << '\n';
+        return false;
+    }
+    const RECT desktopRegion{outer.left + local.left,
+                             outer.top + local.top,
+                             outer.left + local.right,
+                             outer.top + local.bottom};
+    const RECT visible{std::max(desktopRegion.left, frame.left),
+                       std::max(desktopRegion.top, frame.top),
+                       std::min(desktopRegion.right, frame.right),
+                       std::min(desktopRegion.bottom, frame.bottom)};
+    if (visible.left >= visible.right || visible.top >= visible.bottom)
+    {
+        std::cerr << "simple region diagnostic no_intersection outer="
+                  << outer.left << ',' << outer.top << ',' << outer.right
+                  << ',' << outer.bottom << " frame=" << frame.left << ','
+                  << frame.top << ',' << frame.right << ',' << frame.bottom
+                  << " local=" << local.left << ',' << local.top << ','
+                  << local.right << ',' << local.bottom << '\n';
+        return false;
+    }
+    bounds = {static_cast<SceneUnit>(visible.left),
+              static_cast<SceneUnit>(visible.top),
+              static_cast<SceneUnit>(visible.right),
+              static_cast<SceneUnit>(visible.bottom)};
+    return true;
+}
+
 [[nodiscard]] bool BoundsNear(const Rect &left, const Rect &right) noexcept
 {
     constexpr SceneUnit tolerance = 2.0F;
@@ -583,21 +678,54 @@ void TestRealChildProcessFixture()
     const FixtureWindow rear = FindByIndex(windows, 98U);
     const FixtureWindow front = FindByIndex(windows, 99U);
     const FixtureWindow shaped = FindByIndex(windows, 0U);
+    const FixtureWindow simple = FindByIndex(windows, 1U);
+    const FixtureWindow emptyRegion = FindByIndex(windows, 2U);
     Expect(rear.handle != nullptr && front.handle != nullptr &&
-               shaped.handle != nullptr,
+               shaped.handle != nullptr && simple.handle != nullptr &&
+               emptyRegion.handle != nullptr,
            "functional fixture windows are addressable by stable titles");
     if (rear.handle == nullptr || front.handle == nullptr ||
-        shaped.handle == nullptr)
+        shaped.handle == nullptr || simple.handle == nullptr ||
+        emptyRegion.handle == nullptr)
         return;
+
+    Expect(QueryWindowRegionType(front.handle) == ERROR,
+           "ordinary cross-process HWND has no explicit Region");
+    Expect(QueryWindowRegionType(simple.handle) == SIMPLEREGION,
+           "fixture creates a real explicit SIMPLEREGION");
+    Expect(QueryWindowRegionType(shaped.handle) == COMPLEXREGION,
+           "fixture creates a real explicit COMPLEXREGION");
+    Expect(QueryWindowRegionType(emptyRegion.handle) == NULLREGION,
+           "fixture creates a real explicit NULLREGION");
 
     static_cast<void>(DwmFlush());
     Rect rearBounds;
     Rect frontBounds;
     Rect shapedBounds;
-    Expect(QueryDwmBounds(rear.handle, rearBounds) &&
-               QueryDwmBounds(front.handle, frontBounds) &&
-               QueryDwmBounds(shaped.handle, shapedBounds),
+    Rect simpleFrameBounds;
+    Rect simpleBounds;
+    Rect emptyRegionBounds;
+    const bool rearBoundsKnown = QueryDwmBounds(rear.handle, rearBounds);
+    const bool frontBoundsKnown = QueryDwmBounds(front.handle, frontBounds);
+    const bool shapedBoundsKnown = QueryDwmBounds(shaped.handle, shapedBounds);
+    const bool simpleFrameKnown = QueryDwmBounds(simple.handle,
+                                                  simpleFrameBounds);
+    const bool simpleBoundsKnown = QuerySimpleRegionDesktopBounds(
+        simple.handle, simpleBounds);
+    const bool emptyBoundsKnown = QueryDwmBounds(emptyRegion.handle,
+                                                  emptyRegionBounds);
+    Expect(rearBoundsKnown && frontBoundsKnown && shapedBoundsKnown &&
+               simpleFrameKnown && emptyBoundsKnown,
            "real child HWNDs expose authoritative DWM frame bounds");
+    Expect(simpleBoundsKnown,
+           "real SIMPLEREGION exposes a translatable tight bounding box");
+    if (!rearBoundsKnown || !frontBoundsKnown || !shapedBoundsKnown ||
+        !simpleFrameKnown || !simpleBoundsKnown || !emptyBoundsKnown)
+    {
+        return;
+    }
+    Expect(!BoundsNear(simpleFrameBounds, simpleBounds),
+           "inset SIMPLEREGION tight bounds differ from the outer DWM frame");
 
     WindowSceneProvider provider;
     const bool monitoringStarted = provider.startEventMonitoring(nullptr,
@@ -612,14 +740,20 @@ void TestRealChildProcessFixture()
     const NativeWindowSceneInput *frontInput = FindByBounds(initial,
                                                             frontBounds);
     const NativeWindowSceneInput *shapedInput = FindByBounds(initial,
-                                                             shapedBounds);
+                                                              shapedBounds);
+    const NativeWindowSceneInput *simpleInput = FindByBounds(initial,
+                                                              simpleBounds);
+    const NativeWindowSceneInput *emptyRegionInput = FindByBounds(
+        initial, emptyRegionBounds);
     Expect(initial.enumerationSucceeded,
            "real EnumWindows capture completes atomically");
     Expect(rearInput != nullptr && frontInput != nullptr &&
-               shapedInput != nullptr,
-           "provider captures child HWNDs through EnumWindows and DWM");
+               shapedInput != nullptr && simpleInput != nullptr,
+           "provider captures non-empty child HWNDs through EnumWindows and DWM");
+    Expect(emptyRegionInput == nullptr,
+           "a real NULLREGION is excluded before Z occlusion and carriers");
     if (rearInput == nullptr || frontInput == nullptr ||
-        shapedInput == nullptr)
+        shapedInput == nullptr || simpleInput == nullptr)
         return;
 
     const WindowId rearId = rearInput->id;
@@ -636,6 +770,54 @@ void TestRealChildProcessFixture()
                !shapedInput->canCarrySnow &&
                !shapedInput->participatesInWindowMode,
            "a real COMPLEXREGION window remains a conservative non-carrier");
+    Expect(simpleInput->role == WindowRole::application &&
+               simpleInput->canCarrySnow &&
+               simpleInput->participatesInWindowMode &&
+               BoundsNear(simpleInput->desktopBoundsPixels, simpleBounds),
+           "a real SIMPLEREGION publishes its tight rectangular carrier bounds");
+
+    NativeDisplayRecord simpleFrameDisplay;
+    simpleFrameDisplay.monitorRect = {
+        static_cast<LONG>(simpleFrameBounds.left),
+        static_cast<LONG>(simpleFrameBounds.top),
+        static_cast<LONG>(simpleFrameBounds.right),
+        static_cast<LONG>(simpleFrameBounds.bottom)};
+    simpleFrameDisplay.workRect = simpleFrameDisplay.monitorRect;
+    simpleFrameDisplay.dpi = USER_DEFAULT_SCREEN_DPI;
+    simpleFrameDisplay.scale = 1.0F;
+    simpleFrameDisplay.logicalSize = {
+        static_cast<SceneUnit>(simpleFrameDisplay.monitorRect.right -
+                               simpleFrameDisplay.monitorRect.left),
+        static_cast<SceneUnit>(simpleFrameDisplay.monitorRect.bottom -
+                               simpleFrameDisplay.monitorRect.top)};
+    simpleFrameDisplay.primary = true;
+    simpleFrameDisplay.deviceName = L"YUKI_M4_2_SIMPLE_FRAME";
+    simpleFrameDisplay.stableKey = L"YUKI_M4_2_SIMPLE_FRAME";
+    yuki::windows::DisplayRegistry simpleFrameRegistry;
+    [[maybe_unused]] const auto simpleFrameDiff =
+        simpleFrameRegistry.reconcile({simpleFrameDisplay});
+    WindowSceneCapture simpleOnlyCapture = initial;
+    simpleOnlyCapture.windows.erase(
+        std::remove_if(simpleOnlyCapture.windows.begin(),
+                       simpleOnlyCapture.windows.end(),
+                       [simpleInput](const auto &window) {
+                           return window.id != simpleInput->id;
+                       }),
+        simpleOnlyCapture.windows.end());
+    const auto simpleFrameScene = yuki::windows::BuildWindowSceneSnapshot(
+        simpleFrameRegistry, simpleOnlyCapture);
+    const bool simpleHasCarrier = simpleFrameScene.displays.size() == 1U &&
+        simpleFrameScene.displays.front().mode ==
+            yuki::DisplaySceneMode::normal &&
+        std::any_of(simpleFrameScene.displays.front().fragments.begin(),
+                    simpleFrameScene.displays.front().fragments.end(),
+                    [simpleInput](const yuki::WindowFragment &fragment) {
+                        return fragment.id == simpleInput->id &&
+                            fragment.canCarrySnow &&
+                            !fragment.visibleTopSpans.empty();
+                    });
+    Expect(simpleHasCarrier,
+           "inset SIMPLEREGION creates a Carrier but cannot make its outer frame fullscreen");
 
     NativeDisplayRecord carrierDisplay;
     carrierDisplay.monitorRect = {
@@ -672,6 +854,111 @@ void TestRealChildProcessFixture()
     Expect(frontInput->accuracy == GeometryAccuracy::exact &&
                rearInput->accuracy == GeometryAccuracy::exact,
            "DWM geometry and child-process identity are exact");
+
+    RECT emptyOriginalOuter{};
+    RECT frontOuter{};
+    Expect(GetWindowRect(emptyRegion.handle, &emptyOriginalOuter) != FALSE &&
+               GetWindowRect(front.handle, &frontOuter) != FALSE,
+           "fixture records outer geometry for NULLREGION transitions");
+    const int frontOuterWidth = frontOuter.right - frontOuter.left;
+    const int frontOuterHeight = frontOuter.bottom - frontOuter.top;
+    Expect(SetWindowPos(emptyRegion.handle,
+                        HWND_TOP,
+                        frontOuter.left,
+                        frontOuter.top,
+                        frontOuterWidth,
+                        frontOuterHeight,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "NULLREGION can be placed above an ordinary rear surface");
+    static_cast<void>(DwmFlush());
+    Rect emptyOverlapBounds;
+    Expect(QueryDwmBounds(emptyRegion.handle, emptyOverlapBounds),
+           "overlapping NULLREGION retains native geometry");
+    const WindowSceneCapture overlapCapture = provider.capture({});
+    WindowSceneCapture controlledOverlap = overlapCapture;
+    controlledOverlap.windows.erase(
+        std::remove_if(controlledOverlap.windows.begin(),
+                       controlledOverlap.windows.end(),
+                       [frontId, &emptyOverlapBounds](const auto &window) {
+                           return window.id != frontId &&
+                               !BoundsNear(window.desktopBoundsPixels,
+                                           emptyOverlapBounds);
+                       }),
+        controlledOverlap.windows.end());
+    const auto overlapScene = yuki::windows::BuildWindowSceneSnapshot(
+        carrierRegistry, controlledOverlap);
+    const bool rearTopStillVisible = !overlapScene.displays.empty() &&
+        std::any_of(overlapScene.displays.front().fragments.begin(),
+                    overlapScene.displays.front().fragments.end(),
+                    [frontId](const yuki::WindowFragment &fragment) {
+                        return fragment.id == frontId &&
+                            !fragment.visibleTopSpans.empty();
+                    });
+    Expect(rearTopStillVisible,
+           "NULLREGION above a rear window does not hide its visible top Carrier");
+
+    const int uniqueX = GetSystemMetrics(SM_XVIRTUALSCREEN) +
+        GetSystemMetrics(SM_CXVIRTUALSCREEN) + 5000;
+    const int uniqueY = GetSystemMetrics(SM_YVIRTUALSCREEN) + 4000;
+    Expect(SetWindowPos(emptyRegion.handle,
+                        HWND_TOP,
+                        uniqueX,
+                        uniqueY,
+                        1000,
+                        700,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "NULLREGION can cover a synthetic display without visible pixels");
+    static_cast<void>(DwmFlush());
+    Rect emptyFullscreenBounds;
+    Expect(QueryDwmBounds(emptyRegion.handle, emptyFullscreenBounds),
+           "near-fullscreen NULLREGION exposes testable native bounds");
+    const WindowSceneCapture fullscreenCapture = provider.capture({});
+    WindowSceneCapture nullCandidateCapture = fullscreenCapture;
+    nullCandidateCapture.windows.erase(
+        std::remove_if(nullCandidateCapture.windows.begin(),
+                       nullCandidateCapture.windows.end(),
+                       [&emptyFullscreenBounds](const auto &window) {
+                           return !BoundsNear(window.desktopBoundsPixels,
+                                              emptyFullscreenBounds);
+                       }),
+        nullCandidateCapture.windows.end());
+    NativeDisplayRecord nullDisplay;
+    nullDisplay.monitorRect = {
+        static_cast<LONG>(emptyFullscreenBounds.left),
+        static_cast<LONG>(emptyFullscreenBounds.top),
+        static_cast<LONG>(emptyFullscreenBounds.right),
+        static_cast<LONG>(emptyFullscreenBounds.bottom)};
+    nullDisplay.workRect = nullDisplay.monitorRect;
+    nullDisplay.dpi = USER_DEFAULT_SCREEN_DPI;
+    nullDisplay.scale = 1.0F;
+    nullDisplay.logicalSize = {
+        static_cast<SceneUnit>(nullDisplay.monitorRect.right -
+                               nullDisplay.monitorRect.left),
+        static_cast<SceneUnit>(nullDisplay.monitorRect.bottom -
+                               nullDisplay.monitorRect.top)};
+    nullDisplay.primary = true;
+    nullDisplay.deviceName = L"YUKI_M4_2_NULL_DISPLAY";
+    nullDisplay.stableKey = L"YUKI_M4_2_NULL_DISPLAY";
+    yuki::windows::DisplayRegistry nullRegistry;
+    [[maybe_unused]] const auto nullDiff =
+        nullRegistry.reconcile({nullDisplay});
+    const auto nullScene = yuki::windows::BuildWindowSceneSnapshot(
+        nullRegistry, nullCandidateCapture);
+    Expect(nullCandidateCapture.windows.empty() &&
+               nullScene.displays.size() == 1U &&
+               nullScene.displays.front().mode ==
+                   yuki::DisplaySceneMode::normal,
+           "a near-fullscreen NULLREGION cannot trigger fullscreen-ground");
+
+    Expect(SetWindowPos(emptyRegion.handle,
+                        HWND_TOP,
+                        emptyOriginalOuter.left,
+                        emptyOriginalOuter.top,
+                        emptyOriginalOuter.right - emptyOriginalOuter.left,
+                        emptyOriginalOuter.bottom - emptyOriginalOuter.top,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "NULLREGION fixture restores its original performance geometry");
+    static_cast<void>(DwmFlush());
 
     Expect(SetWindowPos(rear.handle,
                         HWND_TOP,
@@ -814,6 +1101,11 @@ void TestRealChildProcessFixture()
 
 int main(int argumentCount, char **arguments)
 {
+    if (!EnsurePerMonitorV2())
+    {
+        std::cerr << "fixture failed to establish Per-Monitor V2 awareness\n";
+        return 2;
+    }
     if (argumentCount == 4 &&
         std::string_view(arguments[1]) == "--fixture-child")
     {

@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受，2026-08-19（M4）；M4.1 补充普通隐式矩形 Region 与 fullscreen auto-hide popup 证据。
+已接受，2026-08-19（M4）；M4.1 补充普通隐式矩形与 fullscreen auto-hide popup 例外，M4.2 补齐 Region 四态和任务栏完整展开证明。
 
 ## 背景
 
@@ -15,8 +15,8 @@ M3 的简化窗口矩形无法表达真实 Z 序、局部遮挡、跨屏裁剪�
 3. `WindowId` 由平台会话拥有，结合原生 token、PID、进程创建时间与按序 destroy/create hint。权限不足明确 approximate；队列溢出使身份历史整体失效，不猜测复用关系。
 4. 每次刷新发布完整值语义 `WindowSceneSnapshot`。失败观察发布 failed/ground-only，不使用旧窗口 Carrier；合法空观察是 healthy empty。
 5. WinEvent 只标 dirty 和保存有界身份 hint。controller 线程按 12 ms 合并，另以 1 秒完整枚举校正；捕获失败按 1 秒低频重试。M3 显示拓扑与 taskbar readiness 保持独立原子事务。
-6. 核心按前到后 Z 序计算半开、规范化的可见顶边区间及向上 `visibleHeightLimit`。不可积雪窗口仍可遮挡；非矩形/透明/工具窗等采用显式保守分类。`GetWindowRgn()==ERROR` 没有可靠的错误/未设置 Region 区分，因此它单独出现时按普通隐式矩形处理；COMPLEXREGION 才证明形状不规则，类名/样式/HRGN 创建等真实元数据失败仍禁止承载与 fullscreen participation。
-7. 场景模式按显示器独立选择 normal/fullscreen-ground/ground-fallback。normal 使用当前已验证系统栏、窗口顶边和 ground；ground-fallback 仅 ground。fullscreen-ground 禁止普通窗口 Carrier，只允许 Shell/AppBar 采集层按 DisplayId 明确证明 `auto-hide registered + visible carrier + foreground covers display + taskbar above foreground` 的临时任务栏 Carrier；该事实参与任务栏原子 epoch、fingerprint 和 180 ms 事件合并链路，无法证明时为 false。
+6. 核心按前到后 Z 序计算半开、规范化的可见顶边区间及向上 `visibleHeightLimit`。Windows provider 明确区分 Region：`ERROR` 因 Win32 无法区分未设置/查询失败而按支持策略解释为隐式矩形；`SIMPLEREGION` 使用 tight local box；`COMPLEXREGION` 只作保守 occluder；`NULLREGION` 是 empty exclusion，不遮挡、不承载、不参与 fullscreen。HRGN 分配/删除异常、类名或样式查询失败属于 metadata unknown，只允许保守遮挡。Region 原生事实不泄漏到核心。
+7. 场景模式按显示器独立选择 normal/fullscreen-ground/ground-fallback。normal 使用当前已验证系统栏、窗口顶边和 ground；ground-fallback 仅 ground。fullscreen-ground 禁止普通窗口 Carrier，只有 Shell/AppBar 层在同一 DisplayId 上同时证明 `auto-hide owner HWND exact + HWND visible + valid carrier + carrier fully exposed + foreground covers display + taskbar above foreground` 时才允许临时 System Carrier。fully exposed 使用 SIMPLE Region 的 dock-axis 标称厚度与屏内可见厚度；1–2 物理 px 唤醒条、超过 2 px 的缺口、动画中间态和未知几何均为 false。该事实参与原子 epoch、fingerprint、readiness 与 180 ms 事件合并链路。
 8. active、workspaceHidden、retired 分离。离屏窗口仍保持 active；虚拟桌面窗口保持同一 ID；只有成功快照中的缺席才产生有界 tombstone。
 9. M4 只输出平坦可见顶边 Carrier。雪堆高度、质量、滑动和跨屏质量迁移属于 M5/M6，不进入 provider 或本快照构建器。
 
@@ -24,5 +24,6 @@ M3 的简化窗口矩形无法表达真实 Z 序、局部遮挡、跨屏裁剪�
 
 - 核心公共头保持平台中立，Windows 原生几何不会泄漏到模拟。
 - Z 序、跨屏和失败行为可由纯函数确定性测试；真实 HWND fixture 单独验证系统调用，不与 synthetic seam 混淆。
-- M4.1 的 100-window Release fixture 为 p95 1.425 ms、p99 1.683 ms，未触发 M4.5；其中 99 个普通 HWND 不设置 Region，1 个使用真实 COMPLEXREGION。
+- M4.2 的 100-HWND Release fixture 在最终 CTest 为 p95 1.756 ms、p99 2.124 ms，随后 direct run 为 p95 1.643 ms、p99 2.001 ms，均未触发 M4.5；其构成为 97 个 implicit、1 个 inset SIMPLE、1 个 COMPLEX、1 个 NULL。NULL 不进入发布场景。
+- 完整展开厚度是平台层的物理像素事实；核心只接收 `explicitlyVisibleAboveFullscreen`，不会依赖 Win32 taskbar、AppBar 或 Z 序类型。
 - 公开虚拟桌面 API 和原生分类查询均为 best-effort；无法证明时宁可 approximate/不承载，也不制造错误 Carrier。

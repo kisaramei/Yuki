@@ -538,17 +538,22 @@ void SetTaskbarRegionFailure(
 
 [[nodiscard]] bool ProveTaskbarPopupAboveFullscreen(
     HWND taskbar,
-    const yuki::windows::TaskbarCarrierGeometryResult &carrier,
+    const yuki::windows::TaskbarGeometryRecord &geometry,
     std::span<const yuki::windows::NativeDisplayRecord> displays) noexcept
 {
     const yuki::windows::NativeDisplayRecord *display =
-        FindTaskbarDisplay(displays, carrier.displayId);
+        FindTaskbarDisplay(displays, geometry.displayId);
     const HWND foreground = GetForegroundWindow();
+    const yuki::windows::TaskbarFullscreenExposureResult exposure =
+        display != nullptr
+        ? yuki::windows::EvaluateTaskbarFullscreenExposure(geometry, *display)
+        : yuki::windows::TaskbarFullscreenExposureResult{};
     const yuki::windows::TaskbarFullscreenPopupEvidence evidence{
         display != nullptr &&
-            IsRegisteredAutoHideTaskbar(taskbar, *display, carrier.edge),
+            IsRegisteredAutoHideTaskbar(taskbar, *display, geometry.edge),
         IsWindowVisible(taskbar) != FALSE,
-        carrier.hasCarrier,
+        geometry.hasCarrier,
+        exposure.fullyExposed(),
         display != nullptr && ForegroundCoversDisplay(foreground, *display),
         IsWindowAboveInNativeZOrder(taskbar, foreground)};
     return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(evidence);
@@ -681,7 +686,7 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
     context.rects.push_back(outerAfter);
     if (primary)
         context.primaryRects.push_back(outerAfter);
-    context.geometries.push_back({
+    yuki::windows::TaskbarGeometryRecord geometry{
         primary,
         outerAfter,
         regionKind,
@@ -690,9 +695,10 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
         carrier.displayId,
         carrier.edge,
         carrier.hasCarrier,
-        ProveTaskbarPopupAboveFullscreen(window,
-                                         carrier,
-                                         context.displays)});
+        false};
+    geometry.explicitlyVisibleAboveFullscreen =
+        ProveTaskbarPopupAboveFullscreen(window, geometry, context.displays);
+    context.geometries.push_back(geometry);
     return TRUE;
 }
 
@@ -3944,7 +3950,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
             }
             if (!displayRefreshInFlight &&
-                tick - g_lastTaskbarSceneCaptureAtMs > 500)
+                g_taskbarEventRefreshGate.shouldRunPeriodic(
+                    tick, g_lastTaskbarSceneCaptureAtMs))
             {
                 static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
             }

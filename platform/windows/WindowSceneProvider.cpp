@@ -63,6 +63,41 @@ namespace
             static_cast<std::uint32_t>(reason)) != 0U;
 }
 
+[[nodiscard]] bool TranslateLocalRegionRect(
+    const RECT &windowRect,
+    const RECT &localRect,
+    RECT       &desktopRect) noexcept
+{
+    if (localRect.left >= localRect.right || localRect.top >= localRect.bottom)
+        return false;
+    const auto add = [](LONG origin, LONG offset, LONG &result) noexcept {
+        const std::int64_t value = static_cast<std::int64_t>(origin) + offset;
+        if (value < (std::numeric_limits<LONG>::min)() ||
+            value > (std::numeric_limits<LONG>::max)())
+        {
+            return false;
+        }
+        result = static_cast<LONG>(value);
+        return true;
+    };
+    return add(windowRect.left, localRect.left, desktopRect.left) &&
+        add(windowRect.top, localRect.top, desktopRect.top) &&
+        add(windowRect.left, localRect.right, desktopRect.right) &&
+        add(windowRect.top, localRect.bottom, desktopRect.bottom);
+}
+
+[[nodiscard]] bool IntersectNonEmptyRect(const RECT &left,
+                                         const RECT &right,
+                                         RECT       &intersection) noexcept
+{
+    intersection = {std::max(left.left, right.left),
+                    std::max(left.top, right.top),
+                    std::min(left.right, right.right),
+                    std::min(left.bottom, right.bottom)};
+    return intersection.left < intersection.right &&
+        intersection.top < intersection.bottom;
+}
+
 }  // namespace
 
 WindowSceneRefreshScheduler::WindowSceneRefreshScheduler(
@@ -360,6 +395,15 @@ bool TaskbarEventRefreshGate::takeIfDue(
         return false;
     clear();
     return true;
+}
+
+bool TaskbarEventRefreshGate::shouldRunPeriodic(
+    std::uint64_t nowMilliseconds,
+    std::uint64_t lastCaptureAtMilliseconds,
+    std::uint64_t periodicMilliseconds) const noexcept
+{
+    return !pending_ && nowMilliseconds >= lastCaptureAtMilliseconds &&
+        nowMilliseconds - lastCaptureAtMilliseconds > periodicMilliseconds;
 }
 
 void TaskbarEventRefreshGate::clear() noexcept
@@ -660,6 +704,13 @@ WindowClassification ClassifyNativeWindow(
     {
         return exclude(WindowExclusionReason::taskbarOwnedByLegacyPath);
     }
+    if (observation.regionKind == NativeWindowRegionKind::empty)
+    {
+        // A known NULLREGION has no visible pixels. It remains present in the
+        // identity enumeration, but must not enter Z occlusion, carriers, or
+        // fullscreen participation.
+        return exclude(WindowExclusionReason::emptyRegion);
+    }
 
     result.included = true;
     result.role = WindowRole::application;
@@ -667,7 +718,10 @@ WindowClassification ClassifyNativeWindow(
     result.canCarrySnow = true;
     result.participatesInWindowMode = true;
 
-    if (!observation.classificationMetadataKnown)
+    const bool classificationMetadataKnown =
+        observation.classificationMetadataKnown &&
+        observation.regionKind != NativeWindowRegionKind::metadataUnknown;
+    if (!classificationMetadataKnown)
     {
         // Unknown class/style/region data must not make an unverified native
         // rectangle a landing surface or fullscreen candidate. Keeping it as
@@ -680,7 +734,7 @@ WindowClassification ClassifyNativeWindow(
             ApproximationReason::unknown);
     }
 
-    if (observation.classificationMetadataKnown && observation.menu)
+    if (classificationMetadataKnown && observation.menu)
     {
         result.role = WindowRole::menu;
         result.canCarrySnow = false;
@@ -689,8 +743,7 @@ WindowClassification ClassifyNativeWindow(
             result.approximationReason,
             ApproximationReason::classificationHeuristic);
     }
-    else if (observation.classificationMetadataKnown &&
-             observation.notification)
+    else if (classificationMetadataKnown && observation.notification)
     {
         result.role = WindowRole::notification;
         result.canCarrySnow = false;
@@ -699,8 +752,7 @@ WindowClassification ClassifyNativeWindow(
             result.approximationReason,
             ApproximationReason::classificationHeuristic);
     }
-    else if (observation.classificationMetadataKnown &&
-             observation.toolWindow)
+    else if (classificationMetadataKnown && observation.toolWindow)
     {
         result.role = WindowRole::tool;
         result.canCarrySnow = false;
@@ -710,7 +762,7 @@ WindowClassification ClassifyNativeWindow(
             ApproximationReason::toolWindow);
     }
 
-    if (observation.classificationMetadataKnown && observation.layered &&
+    if (classificationMetadataKnown && observation.layered &&
         observation.alphaKnown &&
         observation.alpha == 0)
     {
@@ -722,7 +774,7 @@ WindowClassification ClassifyNativeWindow(
             result.approximationReason,
             ApproximationReason::transparent);
     }
-    else if (observation.classificationMetadataKnown && observation.layered)
+    else if (classificationMetadataKnown && observation.layered)
     {
         result.canCarrySnow = false;
         result.participatesInWindowMode = false;
@@ -731,7 +783,7 @@ WindowClassification ClassifyNativeWindow(
             ApproximationReason::layered);
     }
 
-    if (observation.classificationMetadataKnown && observation.transparent)
+    if (classificationMetadataKnown && observation.transparent)
     {
         // WS_EX_TRANSPARENT controls paint ordering, not per-pixel alpha. Keep
         // conservative occlusion, but never invent a carrier/fullscreen role.
@@ -741,8 +793,8 @@ WindowClassification ClassifyNativeWindow(
             result.approximationReason,
             ApproximationReason::transparent);
     }
-    if (observation.classificationMetadataKnown &&
-        observation.nonRectangular)
+    if (classificationMetadataKnown &&
+        observation.regionKind == NativeWindowRegionKind::complexShape)
     {
         result.canCarrySnow = false;
         result.participatesInWindowMode = false;
@@ -1261,18 +1313,81 @@ struct WindowSceneProvider::Impl
         if (region != nullptr)
         {
             const int regionType = GetWindowRgn(window, region);
-            observation.nonRectangular = regionType == COMPLEXREGION;
-            // GetWindowRgn returns ERROR both for a real failure and for the
-            // overwhelmingly common case where a rectangular top-level
-            // window has no explicit window region. The API provides no
-            // reliable discriminator (GetLastError is not a contract here),
-            // so ERROR alone means "implicit rectangle". Class/style query
-            // failures and HRGN allocation failures remain conservative.
-            // COMPLEXREGION is the only result that proves a shaped window.
-            static_cast<void>(DeleteObject(region));
+            bool simpleBoundsApplied = false;
+            switch (regionType)
+            {
+            case ERROR:
+                // Win32 provides no reliable way to distinguish an API error
+                // from the overwhelmingly common "no custom Region" result.
+                // Do not consult GetLastError or downgrade an ordinary window.
+                observation.regionKind =
+                    NativeWindowRegionKind::implicitRectangle;
+                break;
+            case SIMPLEREGION:
+            {
+                RECT localRegionBounds{};
+                RECT windowRect{};
+                RECT desktopRegionBounds{};
+                RECT visibleRegionBounds{};
+                if (GetRgnBox(region, &localRegionBounds) == SIMPLEREGION &&
+                    GetWindowRect(window, &windowRect) != FALSE &&
+                    TranslateLocalRegionRect(windowRect,
+                                             localRegionBounds,
+                                             desktopRegionBounds) &&
+                    IntersectNonEmptyRect(desktopRegionBounds,
+                                          bounds,
+                                          visibleRegionBounds))
+                {
+                    observation.regionKind =
+                        NativeWindowRegionKind::simpleRectangle;
+                    observation.desktopBoundsPixels = {
+                        static_cast<SceneUnit>(visibleRegionBounds.left),
+                        static_cast<SceneUnit>(visibleRegionBounds.top),
+                        static_cast<SceneUnit>(visibleRegionBounds.right),
+                        static_cast<SceneUnit>(visibleRegionBounds.bottom)};
+                    simpleBoundsApplied = true;
+                }
+                else
+                {
+                    observation.regionKind =
+                        NativeWindowRegionKind::metadataUnknown;
+                    observation.classificationMetadataKnown = false;
+                    state.degraded = true;
+                }
+                break;
+            }
+            case COMPLEXREGION:
+                observation.regionKind = NativeWindowRegionKind::complexShape;
+                break;
+            case NULLREGION:
+                observation.regionKind = NativeWindowRegionKind::empty;
+                break;
+            default:
+                observation.regionKind =
+                    NativeWindowRegionKind::metadataUnknown;
+                observation.classificationMetadataKnown = false;
+                state.degraded = true;
+                break;
+            }
+            if (DeleteObject(region) == FALSE)
+            {
+                observation.regionKind =
+                    NativeWindowRegionKind::metadataUnknown;
+                observation.classificationMetadataKnown = false;
+                if (simpleBoundsApplied)
+                {
+                    observation.desktopBoundsPixels = {
+                        static_cast<SceneUnit>(bounds.left),
+                        static_cast<SceneUnit>(bounds.top),
+                        static_cast<SceneUnit>(bounds.right),
+                        static_cast<SceneUnit>(bounds.bottom)};
+                }
+                state.degraded = true;
+            }
         }
         else
         {
+            observation.regionKind = NativeWindowRegionKind::metadataUnknown;
             observation.classificationMetadataKnown = false;
             state.degraded = true;
         }

@@ -1,10 +1,12 @@
 #include "DisplayRegistry.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1533,16 +1535,17 @@ void TestTaskbarRegionGeometry(TestContext &test)
                "fullscreen popup evidence participates in the atomic taskbar epoch");
 
     const yuki::windows::TaskbarFullscreenPopupEvidence completeEvidence{
-        true, true, true, true, true};
+        true, true, true, true, true, true};
     test.check(yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
                    completeEvidence),
                "complete auto-hide visibility and Z-order evidence proves a fullscreen popup");
-    for (std::size_t missing = 0; missing < 5U; ++missing)
+    for (std::size_t missing = 0; missing < 6U; ++missing)
     {
         auto incomplete = completeEvidence;
         bool *facts[] = {&incomplete.autoHideRegistered,
                          &incomplete.shellWindowVisible,
                          &incomplete.hasVisibleCarrier,
+                         &incomplete.carrierFullyExposed,
                          &incomplete.foregroundCoversDisplay,
                          &incomplete.taskbarAboveForeground};
         *facts[missing] = false;
@@ -1693,6 +1696,195 @@ void TestTaskbarRegionGeometry(TestContext &test)
                "fullscreen popup evidence cannot exist without a visible carrier");
 }
 
+void TestTaskbarFullscreenExposure(TestContext &test)
+{
+    using yuki::windows::TaskbarDockEdge;
+    using yuki::windows::TaskbarExposureState;
+    using yuki::windows::TaskbarGeometryRecord;
+    using yuki::windows::TaskbarRegionKind;
+
+    auto display = MakeDisplay(
+        L"popup-secondary", {-1080, -324, 0, 1596}, 144, false);
+    display.id = yuki::DisplayId{4100};
+
+    const auto makeRecord = [&display](TaskbarDockEdge edge,
+                                       RECT effective) {
+        const bool horizontal = edge == TaskbarDockEdge::top ||
+            edge == TaskbarDockEdge::bottom;
+        const RECT local = horizontal ? RECT{0, 0, 1080, 60}
+                                      : RECT{0, 0, 60, 1920};
+        RECT outer = effective;
+        switch (edge)
+        {
+        case TaskbarDockEdge::top:
+            outer.top = effective.bottom - 60;
+            break;
+        case TaskbarDockEdge::bottom:
+            outer.bottom = effective.top + 60;
+            break;
+        case TaskbarDockEdge::left:
+            outer.left = effective.right - 60;
+            break;
+        case TaskbarDockEdge::right:
+            outer.right = effective.left + 60;
+            break;
+        case TaskbarDockEdge::none:
+            break;
+        }
+        return TaskbarGeometryRecord{false,
+                                     outer,
+                                     TaskbarRegionKind::simpleRegion,
+                                     local,
+                                     effective,
+                                     display.id,
+                                     edge,
+                                     true,
+                                     false};
+    };
+    const auto exposure = [&display](const TaskbarGeometryRecord &record) {
+        return yuki::windows::EvaluateTaskbarFullscreenExposure(record,
+                                                                 display);
+    };
+
+    const std::array edgeCases{
+        std::tuple{TaskbarDockEdge::bottom,
+                   RECT{-1080, 1536, 0, 1596},
+                   RECT{-1080, 1595, 0, 1596},
+                   RECT{-1080, 1594, 0, 1596},
+                   RECT{-1080, 1566, 0, 1596},
+                   RECT{-1080, 1537, 0, 1596},
+                   RECT{-1080, 1538, 0, 1596}},
+        std::tuple{TaskbarDockEdge::top,
+                   RECT{-1080, -324, 0, -264},
+                   RECT{-1080, -324, 0, -323},
+                   RECT{-1080, -324, 0, -322},
+                   RECT{-1080, -324, 0, -294},
+                   RECT{-1080, -324, 0, -265},
+                   RECT{-1080, -324, 0, -266}},
+        std::tuple{TaskbarDockEdge::left,
+                   RECT{-1080, -324, -1020, 1596},
+                   RECT{-1080, -324, -1079, 1596},
+                   RECT{-1080, -324, -1078, 1596},
+                   RECT{-1080, -324, -1050, 1596},
+                   RECT{-1080, -324, -1021, 1596},
+                   RECT{-1080, -324, -1022, 1596}},
+        std::tuple{TaskbarDockEdge::right,
+                   RECT{-60, -324, 0, 1596},
+                   RECT{-1, -324, 0, 1596},
+                   RECT{-2, -324, 0, 1596},
+                   RECT{-30, -324, 0, 1596},
+                   RECT{-59, -324, 0, 1596},
+                   RECT{-58, -324, 0, 1596}}};
+
+    for (const auto &[edge,
+                      full,
+                      onePixel,
+                      twoPixels,
+                      partial,
+                      roundedOne,
+                      roundedTwo] :
+         edgeCases)
+    {
+        const auto fullExposure = exposure(makeRecord(edge, full));
+        const auto onePixelExposure = exposure(makeRecord(edge, onePixel));
+        const auto twoPixelExposure = exposure(makeRecord(edge, twoPixels));
+        const auto partialExposure = exposure(makeRecord(edge, partial));
+        const auto roundedOneExposure = exposure(makeRecord(edge, roundedOne));
+        const auto roundedTwoExposure = exposure(makeRecord(edge, roundedTwo));
+        test.check(fullExposure.fullyExposed() &&
+                       fullExposure.nominalThicknessPixels == 60 &&
+                       fullExposure.visibleThicknessPixels == 60,
+                   "each dock edge accepts a completely exposed taskbar");
+        test.check(onePixelExposure.state ==
+                           TaskbarExposureState::hiddenWakeStrip &&
+                       twoPixelExposure.state ==
+                           TaskbarExposureState::hiddenWakeStrip,
+                   "one- and two-pixel auto-hide wake strips are never popups");
+        test.check(partialExposure.state ==
+                       TaskbarExposureState::transitional,
+                   "a partially expanded taskbar remains transitional");
+        test.check(roundedOneExposure.fullyExposed() &&
+                       roundedOneExposure.visibleThicknessPixels == 59 &&
+                       roundedTwoExposure.fullyExposed() &&
+                       roundedTwoExposure.visibleThicknessPixels == 58,
+                   "one or two physical pixels of rounding loss are accepted");
+    }
+
+    const auto bottomThreePixelsShort = makeRecord(
+        TaskbarDockEdge::bottom, {-1080, 1539, 0, 1596});
+    test.check(exposure(bottomThreePixelsShort).state ==
+                   TaskbarExposureState::transitional,
+               "three missing physical pixels exceed the exposure tolerance");
+
+    auto wrongDisplay = display;
+    wrongDisplay.id = yuki::DisplayId{4101};
+    test.check(yuki::windows::EvaluateTaskbarFullscreenExposure(
+                   makeRecord(TaskbarDockEdge::bottom,
+                              {-1080, 1536, 0, 1596}),
+                   wrongDisplay)
+                   .state == TaskbarExposureState::invalid,
+               "popup exposure cannot cross DisplayId ownership");
+    test.check(yuki::windows::EvaluateTaskbarFullscreenExposure(
+                   makeRecord(TaskbarDockEdge::bottom,
+                              {-1080, 1537, 0, 1596}),
+                   display,
+                   3)
+                   .state == TaskbarExposureState::invalid,
+               "the public seam cannot relax exposure beyond two physical pixels");
+
+    const auto isPopup = [&display](const TaskbarGeometryRecord &record) {
+        const auto expanded =
+            yuki::windows::EvaluateTaskbarFullscreenExposure(record, display);
+        return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+            {true, true, record.hasCarrier, expanded.fullyExposed(), true, true});
+    };
+    const auto hidden = makeRecord(
+        TaskbarDockEdge::bottom, {-1080, 1595, 0, 1596});
+    const auto expanded = makeRecord(
+        TaskbarDockEdge::bottom, {-1080, 1536, 0, 1596});
+    test.check(!isPopup(hidden) && isPopup(expanded) && !isPopup(hidden),
+               "hidden-expanded-hidden native geometry proves a 0-1-0 popup transition");
+
+    auto invalidWakePopup = hidden;
+    invalidWakePopup.explicitlyVisibleAboveFullscreen = true;
+    auto invalidTransitionPopup = bottomThreePixelsShort;
+    invalidTransitionPopup.explicitlyVisibleAboveFullscreen = true;
+    auto validRoundedPopup = makeRecord(
+        TaskbarDockEdge::bottom, {-1080, 1538, 0, 1596});
+    validRoundedPopup.explicitlyVisibleAboveFullscreen = true;
+    test.check(!yuki::windows::ValidateTaskbarGeometryObservation(
+                    std::vector{invalidWakePopup}, std::vector{display})
+                    .succeeded() &&
+                   !yuki::windows::ValidateTaskbarGeometryObservation(
+                    std::vector{invalidTransitionPopup},
+                    std::vector{display})
+                    .succeeded() &&
+                   yuki::windows::ValidateTaskbarGeometryObservation(
+                    std::vector{validRoundedPopup}, std::vector{display})
+                    .succeeded(),
+               "the atomic taskbar boundary rejects wake/transition popup bits and accepts proven exposure");
+
+    const yuki::windows::TaskbarFullscreenPopupEvidence completeEvidence{
+        true, true, true, true, true, true};
+    test.check(yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+                   completeEvidence),
+               "all six native facts are required for a fullscreen popup");
+    for (std::size_t missing = 0; missing < 6U; ++missing)
+    {
+        auto incomplete = completeEvidence;
+        bool *facts[] = {&incomplete.autoHideRegistered,
+                         &incomplete.shellWindowVisible,
+                         &incomplete.hasVisibleCarrier,
+                         &incomplete.carrierFullyExposed,
+                         &incomplete.foregroundCoversDisplay,
+                         &incomplete.taskbarAboveForeground};
+        *facts[missing] = false;
+        test.check(!yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+                        incomplete),
+                   "missing any popup evidence fact remains conservative");
+    }
+}
+
 void TestLiveEnumeration(TestContext &test)
 {
     const DPI_AWARENESS_CONTEXT threadContext =
@@ -1768,6 +1960,7 @@ int main()
     TestTransitions(test);
     TestTaskbarTopologyCoherence(test);
     TestTaskbarRegionGeometry(test);
+    TestTaskbarFullscreenExposure(test);
     TestLiveEnumeration(test);
     return test.finish();
 }
