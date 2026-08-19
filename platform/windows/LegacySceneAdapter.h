@@ -23,6 +23,7 @@ struct SystemSceneObstacle
     DisplayId     displayId;
     RECT          desktopRect = {};
     bool          canCarrySnow = true;
+    bool          explicitlyVisibleAboveFullscreen = false;
 };
 
 struct DisplayTaskbarSceneState

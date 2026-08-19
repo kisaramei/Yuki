@@ -200,7 +200,29 @@ struct TaskbarGeometryRecord
     DisplayId         displayId{};
     TaskbarDockEdge   edge = TaskbarDockEdge::none;
     bool              hasCarrier = false;
+    // Windows-only proof that this auto-hide Shell surface is currently
+    // exposed above the foreground fullscreen window on its own display.
+    // False is the safe default for normal, hidden, transitional, or
+    // unprovable taskbars. It participates in the atomic taskbar epoch.
+    bool              explicitlyVisibleAboveFullscreen = false;
 };
+
+struct TaskbarFullscreenPopupEvidence
+{
+    bool autoHideRegistered = false;
+    bool shellWindowVisible = false;
+    bool hasVisibleCarrier = false;
+    bool foregroundCoversDisplay = false;
+    bool taskbarAboveForeground = false;
+};
+
+[[nodiscard]] constexpr bool IsExplicitTaskbarPopupAboveFullscreen(
+    const TaskbarFullscreenPopupEvidence &evidence) noexcept
+{
+    return evidence.autoHideRegistered && evidence.shellWindowVisible &&
+        evidence.hasVisibleCarrier && evidence.foregroundCoversDisplay &&
+        evidence.taskbarAboveForeground;
+}
 
 struct TaskbarObservationValidationResult
 {

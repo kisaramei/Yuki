@@ -1524,8 +1524,32 @@ void TestTaskbarRegionGeometry(TestContext &test)
         yuki::windows::TaskbarDockEdge::bottom,
         true};
     test.check(!yuki::windows::TaskbarGeometrySetsEqual(
-                   std::vector{insetRecord}, std::vector{fullRecord}),
+                    std::vector{insetRecord}, std::vector{fullRecord}),
                "a region change with an unchanged outer taskbar rect invalidates the transaction");
+    TaskbarGeometryRecord popupRecord = fullRecord;
+    popupRecord.explicitlyVisibleAboveFullscreen = true;
+    test.check(!yuki::windows::TaskbarGeometrySetsEqual(
+                    std::vector{fullRecord}, std::vector{popupRecord}),
+               "fullscreen popup evidence participates in the atomic taskbar epoch");
+
+    const yuki::windows::TaskbarFullscreenPopupEvidence completeEvidence{
+        true, true, true, true, true};
+    test.check(yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+                   completeEvidence),
+               "complete auto-hide visibility and Z-order evidence proves a fullscreen popup");
+    for (std::size_t missing = 0; missing < 5U; ++missing)
+    {
+        auto incomplete = completeEvidence;
+        bool *facts[] = {&incomplete.autoHideRegistered,
+                         &incomplete.shellWindowVisible,
+                         &incomplete.hasVisibleCarrier,
+                         &incomplete.foregroundCoversDisplay,
+                         &incomplete.taskbarAboveForeground};
+        *facts[missing] = false;
+        test.check(!yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(
+                        incomplete),
+                   "missing native popup evidence remains conservative");
+    }
     TaskbarGeometryRecord primaryRecord = fullRecord;
     primaryRecord.primary = true;
     const std::vector firstOrder{insetRecord, primaryRecord};
@@ -1661,6 +1685,12 @@ void TestTaskbarRegionGeometry(TestContext &test)
                    std::vector{hiddenRecord}, autoHideTopology)
                    .succeeded(),
                "a no-carrier auto-hide row remains a valid non-empty raw observation");
+    TaskbarGeometryRecord impossiblePopup = hiddenRecord;
+    impossiblePopup.explicitlyVisibleAboveFullscreen = true;
+    test.check(!yuki::windows::ValidateTaskbarGeometryObservation(
+                    std::vector{impossiblePopup}, autoHideTopology)
+                    .succeeded(),
+               "fullscreen popup evidence cannot exist without a visible carrier");
 }
 
 void TestLiveEnumeration(TestContext &test)

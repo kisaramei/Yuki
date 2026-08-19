@@ -138,17 +138,30 @@ LRESULT CALLBACK ChildFixtureWindowProc(HWND window,
     if (window == nullptr)
         return nullptr;
 
-    // Give the cross-process fixture an explicit simple rectangle. Some
-    // Windows builds do not expose an implicit "no region" result through
-    // GetWindowRgn across a process boundary; an explicit SIMPLE region keeps
-    // classification metadata authoritative without changing its shape.
-    HRGN region = CreateRectRgn(0, 0, width, height);
-    if (region == nullptr || SetWindowRgn(window, region, FALSE) == FALSE)
+    // Index zero is deliberately shaped so the real-HWND fixture also locks
+    // the conservative COMPLEXREGION path. Every other window intentionally
+    // does not call SetWindowRgn: GetWindowRgn returns ERROR for this ordinary
+    // implicit rectangle, which must remain an application carrier.
+    if (index == 0U)
     {
-        if (region != nullptr)
-            static_cast<void>(DeleteObject(region));
-        static_cast<void>(DestroyWindow(window));
-        return nullptr;
+        HRGN region = CreateRectRgn(0, 0, width, height);
+        HRGN hole = CreateRectRgn(width / 3,
+                                  height / 3,
+                                  (width * 2) / 3,
+                                  (height * 2) / 3);
+        if (region == nullptr || hole == nullptr ||
+            CombineRgn(region, region, hole, RGN_DIFF) != COMPLEXREGION ||
+            SetWindowRgn(window, region, FALSE) == FALSE)
+        {
+            if (region != nullptr)
+                static_cast<void>(DeleteObject(region));
+            if (hole != nullptr)
+                static_cast<void>(DeleteObject(hole));
+            static_cast<void>(DestroyWindow(window));
+            return nullptr;
+        }
+        // A successful SetWindowRgn transfers region ownership to USER.
+        static_cast<void>(DeleteObject(hole));
     }
 
     state.windows.push_back(window);
@@ -569,16 +582,21 @@ void TestRealChildProcessFixture()
 
     const FixtureWindow rear = FindByIndex(windows, 98U);
     const FixtureWindow front = FindByIndex(windows, 99U);
-    Expect(rear.handle != nullptr && front.handle != nullptr,
+    const FixtureWindow shaped = FindByIndex(windows, 0U);
+    Expect(rear.handle != nullptr && front.handle != nullptr &&
+               shaped.handle != nullptr,
            "functional fixture windows are addressable by stable titles");
-    if (rear.handle == nullptr || front.handle == nullptr)
+    if (rear.handle == nullptr || front.handle == nullptr ||
+        shaped.handle == nullptr)
         return;
 
     static_cast<void>(DwmFlush());
     Rect rearBounds;
     Rect frontBounds;
+    Rect shapedBounds;
     Expect(QueryDwmBounds(rear.handle, rearBounds) &&
-               QueryDwmBounds(front.handle, frontBounds),
+               QueryDwmBounds(front.handle, frontBounds) &&
+               QueryDwmBounds(shaped.handle, shapedBounds),
            "real child HWNDs expose authoritative DWM frame bounds");
 
     WindowSceneProvider provider;
@@ -593,11 +611,15 @@ void TestRealChildProcessFixture()
                                                            rearBounds);
     const NativeWindowSceneInput *frontInput = FindByBounds(initial,
                                                             frontBounds);
+    const NativeWindowSceneInput *shapedInput = FindByBounds(initial,
+                                                             shapedBounds);
     Expect(initial.enumerationSucceeded,
            "real EnumWindows capture completes atomically");
-    Expect(rearInput != nullptr && frontInput != nullptr,
+    Expect(rearInput != nullptr && frontInput != nullptr &&
+               shapedInput != nullptr,
            "provider captures child HWNDs through EnumWindows and DWM");
-    if (rearInput == nullptr || frontInput == nullptr)
+    if (rearInput == nullptr || frontInput == nullptr ||
+        shapedInput == nullptr)
         return;
 
     const WindowId rearId = rearInput->id;
@@ -606,8 +628,47 @@ void TestRealChildProcessFixture()
            "EnumWindows capture preserves child front-to-back Z order");
     Expect(frontInput->role == WindowRole::application &&
                rearInput->role == WindowRole::application &&
-               frontInput->canCarrySnow && rearInput->canCarrySnow,
-           "WS_EX_NOACTIVATE ordinary windows remain application carriers");
+               frontInput->canCarrySnow && rearInput->canCarrySnow &&
+               frontInput->participatesInWindowMode &&
+               rearInput->participatesInWindowMode,
+           "cross-process windows without SetWindowRgn remain application carriers");
+    Expect(shapedInput->role == WindowRole::application &&
+               !shapedInput->canCarrySnow &&
+               !shapedInput->participatesInWindowMode,
+           "a real COMPLEXREGION window remains a conservative non-carrier");
+
+    NativeDisplayRecord carrierDisplay;
+    carrierDisplay.monitorRect = {
+        static_cast<LONG>(std::floor(frontBounds.left - 4.0F)),
+        static_cast<LONG>(std::floor(frontBounds.top - 4.0F)),
+        static_cast<LONG>(std::ceil(frontBounds.right + 4.0F)),
+        static_cast<LONG>(std::ceil(frontBounds.bottom + 4.0F))};
+    carrierDisplay.workRect = carrierDisplay.monitorRect;
+    carrierDisplay.dpi = USER_DEFAULT_SCREEN_DPI;
+    carrierDisplay.scale = 1.0F;
+    carrierDisplay.logicalSize = {
+        static_cast<SceneUnit>(carrierDisplay.monitorRect.right -
+                               carrierDisplay.monitorRect.left),
+        static_cast<SceneUnit>(carrierDisplay.monitorRect.bottom -
+                               carrierDisplay.monitorRect.top)};
+    carrierDisplay.primary = true;
+    carrierDisplay.deviceName = L"YUKI_M4_1_CARRIER_DISPLAY";
+    carrierDisplay.stableKey = L"YUKI_M4_1_CARRIER_DISPLAY";
+    yuki::windows::DisplayRegistry carrierRegistry;
+    [[maybe_unused]] const auto carrierDiff =
+        carrierRegistry.reconcile({carrierDisplay});
+    const auto carrierScene = yuki::windows::BuildWindowSceneSnapshot(
+        carrierRegistry, initial);
+    const bool hasOrdinaryCarrier = !carrierScene.displays.empty() &&
+        std::any_of(carrierScene.displays.front().fragments.begin(),
+                    carrierScene.displays.front().fragments.end(),
+                    [frontInput](const yuki::WindowFragment &fragment) {
+                        return fragment.id == frontInput->id &&
+                            fragment.canCarrySnow &&
+                            !fragment.visibleTopSpans.empty();
+                    });
+    Expect(hasOrdinaryCarrier,
+           "ordinary no-region HWND produces a visible top Carrier fragment");
     Expect(frontInput->accuracy == GeometryAccuracy::exact &&
                rearInput->accuracy == GeometryAccuracy::exact,
            "DWM geometry and child-process identity are exact");

@@ -431,6 +431,38 @@ int main()
     test.check(secondarySystemCarrier == snapshot.carriers.end(),
                "fullscreen scene cannot treat a generic taskbar observation as a proven popup");
 
+    std::vector<yuki::windows::SystemSceneObstacle> popupSystem =
+        systemObstacles;
+    popupSystem[1].explicitlyVisibleAboveFullscreen = true;
+    const yuki::DesktopSnapshot popupSnapshot = adapter.BuildSnapshot(
+        registry,
+        windowScene,
+        popupSystem,
+        POINT{},
+        false,
+        123456790);
+    test.check(CountCarrierId(popupSnapshot, secondarySystem) == 1U &&
+                   CountCarrierId(
+                       popupSnapshot,
+                       yuki::windows::MakeWindowTopCarrierId(
+                           fullscreenWindow.id, secondaryDisplay->id)) == 0U,
+               "fullscreen-ground publishes only an explicitly proven auto-hide taskbar popup plus ground");
+
+    std::vector<yuki::windows::SystemSceneObstacle> primaryPopupOnly =
+        systemObstacles;
+    primaryPopupOnly[0].explicitlyVisibleAboveFullscreen = true;
+    const yuki::DesktopSnapshot hiddenAgain = adapter.BuildSnapshot(
+        registry,
+        windowScene,
+        primaryPopupOnly,
+        POINT{},
+        false,
+        123456791);
+    test.check(CountCarrierId(hiddenAgain, secondarySystem) == 0U,
+               "popup-to-hidden transition removes the fullscreen taskbar carrier on the next atomic snapshot");
+    test.check(CountCarrierId(hiddenAgain, primarySystem) == 1U,
+               "popup evidence is isolated by DisplayId and normal mode remains unchanged");
+
     yuki::WindowSceneSnapshot normalSystemScene = windowScene;
     normalSystemScene.displays[1].mode = yuki::DisplaySceneMode::normal;
     normalSystemScene.displays[1].fragments.clear();
@@ -440,7 +472,7 @@ int main()
         systemObstacles,
         POINT{},
         false,
-        123456790);
+        123456792);
     const auto mappedSecondarySystem = std::find_if(
         normalSystemSnapshot.carriers.begin(),
         normalSystemSnapshot.carriers.end(),
@@ -474,11 +506,11 @@ int main()
     const yuki::DesktopSnapshot fallback = adapter.BuildSnapshot(
         registry,
         failedScene,
-        systemObstacles,
+        popupSystem,
         POINT{},
         false,
         223456789);
-    test.check(fallback.revision == 3U && !fallback.pointer.valid,
+    test.check(fallback.revision == 5U && !fallback.pointer.valid,
                "later failed capture advances revision and clears invalid pointer");
     test.check(!fallback.windowObservationValid &&
                    fallback.windowStates.empty(),

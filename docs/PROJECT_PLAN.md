@@ -1,6 +1,6 @@
 # Yuki 项目总规划（Windows 优先）
 
-> 状态：M4 窗口场景已完成并通过验收，M5 尚未开始｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
+> 状态：M4.1 窗口场景修补已完成并通过验收，M5 尚未开始｜最后更新：2026-08-19｜当前工作名：Yuki / Desktop Snow｜当前主平台：Windows｜后续平台：macOS（Windows 版本稳定后启动正式移植）
 
 本文档是项目的产品与工程实施总纲。后续实现会话应先阅读本文，再按里程碑顺序工作。若代码实现与本文的目标行为冲突，应先确认是实现缺陷还是产品决策发生了变化；确认变更后，要同步更新本文、测试和必要的 ADR（架构决策记录）。
 
@@ -1207,7 +1207,7 @@ Windows 1.0 + Mac-0 通过后启动 M10 macOS 正式移植
 
 目标：彻底修复当前单巨窗/混合坐标模型。
 
-状态：M3.2.1 已于 2026-08-19 正式封板，M4 可开始但尚未实现。M3.1 物理验收基线与 M3.2/M3.2.1 自动化、soak、deadline checkpoint 均已纳入版本控制。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md`、`evidence/M3_2_ACCEPTANCE.md` 与 ADR 0002。
+状态：M3.2.1 已于 2026-08-19 正式封板；其后 M4 与 M4.1 也已实现并验收，M5 尚未开始。M3.1 物理验收基线与 M3.2/M3.2.1 自动化、soak、deadline checkpoint 均已纳入版本控制。项目所有者批准：2 秒硬门限约束可信 DisplayRegistry/Overlay 拓扑收敛；Shell 任务栏 readiness 是独立异步指标，要求 `stale=0`、程序持续存活且最终恢复，不承诺 2 秒。详见 `M3_HANDOFF.md`、`evidence/M3_2_ACCEPTANCE.md` 与 ADR 0002。
 
 - [x] 实现 `DisplayRegistry`，枚举显示器与稳定会话 ID；显示记录上限 256，stable-key 历史绑定上限 512，只淘汰 inactive LRU。
 - [x] 在创建任何 HWND 前启用 Per-Monitor V2：manifest 是主路径；仅在 manifest 未生效时调用进程级 setter 作为 fallback。setter 在 manifest 已设置时可能返回 access denied，最终只以实际有效 DPI context 断言为判断依据。
@@ -1249,23 +1249,23 @@ M3.2/M3.2.1 明确支持边界：正常运行期的分辨率、DPI、主屏、�
 - [x] 采集 DWM 扩展边界、cloaked、可见、最小化与真实前到后 Z 序；查询不可信时显式降级。
 - [x] 建立 WindowId/CarrierId generation 与有界墓碑机制；按序消费 destroy/create identity epoch 提示，多个可见片段共享同一 Carrier。
 - [x] 除 Windows provider 内按序更新 identity epoch 的失效提示外，WinEvent 只标 dirty；完整快照 + SceneTracker diff 是核心唯一状态源，1 秒全扫校正。
-- [x] 为窗口分别生成 canCarry/occludes/fullscreen 三种角色和分类理由；未知分类只保守遮挡，不承载或触发全屏。
+- [x] 为窗口分别生成 canCarry/occludes/fullscreen 三种角色和分类理由；未知分类只保守遮挡，不承载或触发全屏。M4.1 明确把 `GetWindowRgn()==ERROR` 解释为常见的“未设置显式 Region”普通矩形，不再单独降级；复杂 Region 及真正的类名/样式/HRGN 元数据失败仍保守。
 - [x] 在核心实现半开区间减法、规范化与可见顶边算法。
 - [x] 计算向上增长的分段可见高度上限；M4 只发布平坦顶边，未实现 M5 高度场。
 - [x] 实现每屏独立 normal / fullscreen-ground / ground-fallback 几何判定。
-- [x] 保留 M3 主/副任务栏 Region/readiness；WinEvent 触发 180 ms 合并门，当前批次失败发布零旧任务栏 Carrier。
+- [x] 保留 M3 主/副任务栏 Region/readiness；WinEvent 触发 180 ms 合并门，当前批次失败发布零旧任务栏 Carrier。M4.1 将 per-display auto-hide AppBar 注册、实际可见 Carrier、前景全屏覆盖与原生 Z 序组合成显式 popup 证据；fullscreen-ground 只接受这类 System Carrier。
 - [x] 使用公开 `IVirtualDesktopManager` 做 best-effort workspace 过滤；能力不可用/查询失败显式降级，`workspaceHidden` 保持 WindowId。
 - [x] 建立纯函数 fixtures、真实 child-process HWND fixture 与 `scene_probe` 调试工具。
 
-状态（2026-08-19）：功能与统一验收均通过；M5 未开始。核心只接收 display-local SceneUnit，Windows 桌面物理像素裁剪与混合 DPI 投影留在平台 adapter。Scene provider 按 12 ms 合并窗口事件、捕获失败后以 1 秒低频重试并发布 ground-only，不每帧 `EnumWindows`。身份表上限 4096、事件提示上限 256、原生观察与发布窗口上限 4096；任何容量压力都整批失败，不发布部分场景。
+状态（2026-08-19，M4.1）：功能与统一验收均通过；M5 未开始。核心只接收 display-local SceneUnit，Windows 桌面物理像素裁剪与混合 DPI 投影留在平台 adapter。Scene provider 按 12 ms 合并窗口事件、捕获失败后以 1 秒低频重试并发布 ground-only，不每帧 `EnumWindows`。身份表上限 4096、事件提示上限 256、原生观察与发布窗口上限 4096；任何容量压力都整批失败，不发布部分场景。
 
-自动化与当前观测：三套工具链均 clean-first 零警告、CTest 8/8；Release 直接测试为 210 core、15 SceneTracker lifecycle、667 display、143 retry、122 provider、29 adapter、34 真实 HWND fixture checks。100 个真实 child-process HWND 的同步 capture + build 为 p95 0.631 ms、p99 0.635 ms，低于 4/8 ms 门，因此不触发 M4.5。Release `scene_probe` 在当前双屏得到 2 displays、WinEvent hook active、虚拟桌面 capability available；唯一前景窗口因原生分类元数据不完整被正确标为 approximate/不可承载。60 秒 soak 为 PASS、1272 帧、invalid=0、window scene captures/failures=62/0、hook 1/1、资源配平。
+M4.1 自动化与当前观测：三套工具链均 configure + clean-first、零警告，CTest 8/8；Release 直接测试为 210 core、15 SceneTracker lifecycle、675 display、143 retry、122 provider、32 adapter、36 真实 HWND fixture checks。fixture 中 99 个完全不调用 `SetWindowRgn` 的普通跨进程窗口成为 application Carrier，另一个真实复杂 Region 仍不可承载；100-window 同步 capture + build 为 p95 1.425 ms、p99 1.683 ms，仍低于 4/8 ms 门，不触发 M4.5。Release `scene_probe` 在当前双屏得到 2 displays、WinEvent hook active、虚拟桌面 capability available；当前普通窗口为 exact application、`carries=1`，快照 health=healthy。seed `20260818` 的 60 秒 soak 为 PASS、1270 帧、invalid=0、window scene captures/failures=60/0、hook 1/1、任务栏 ready/stale=0、资源配平。
 
 退出标准：
 
 - 2–3 个重叠窗口的所有可见顶边片段与夹具一致。
 - 移动、缩放、最大化、最小化、关闭后没有幽灵 Carrier。
-- 自动隐藏任务栏事件的纯状态机最坏约 213 ms（180 ms 门 + 33 ms controller tick）；本轮没有重新人工切换自动隐藏模式，接触几何沿用已验收的当前 `GetWindowRgn` 批次，不把该项写成新的物理操作证据。
+- 自动隐藏任务栏事件的纯状态机最坏约 213 ms（180 ms 门 + 33 ms controller tick）；自动化覆盖隐藏→显露→隐藏、fullscreen-ground 发布门与主副屏 DisplayId 隔离。本轮没有人工切换自动隐藏模式，因此不把 popup 检测写成新的物理操作证据。
 - 当前单 frame 线程的同步 full scene rebuild（100 个窗口夹具）暂定 p95 ≤ 4 ms、p99 ≤ 8 ms，并单独计入帧统计；不得使用无超时的跨进程 `SendMessage`/同步查询。若实测无法达到，M4 本身可以按功能完成，但必须触发下面的 M4.5，M4.5 完成前不得进入 M5。
 
 ### M4.5：条件性异步场景构建

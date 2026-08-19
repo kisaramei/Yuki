@@ -28,6 +28,7 @@
 #include <cwchar>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -37,8 +38,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ole32.lib")
-// shell32.lib 通常是默认链接的，如果报错请加上 #pragma comment(lib,
-// "shell32.lib")
+#pragma comment(lib, "shell32.lib")
 
 // --- 托盘图标相关的定义 ---
 #define WM_TRAYICON      (WM_USER + 1)  // 自定义消息 ID
@@ -409,6 +409,151 @@ void SetTaskbarRegionFailure(
         effectiveRect};
 }
 
+[[nodiscard]] const yuki::windows::NativeDisplayRecord *FindTaskbarDisplay(
+    std::span<const yuki::windows::NativeDisplayRecord> displays,
+    yuki::DisplayId displayId) noexcept
+{
+    const auto found = std::find_if(
+        displays.begin(), displays.end(), [displayId](const auto &display) {
+            return display.id == displayId;
+        });
+    return found == displays.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] UINT AppBarEdgeFromTaskbarEdge(
+    yuki::windows::TaskbarDockEdge edge) noexcept
+{
+    switch (edge)
+    {
+    case yuki::windows::TaskbarDockEdge::top:
+        return ABE_TOP;
+    case yuki::windows::TaskbarDockEdge::bottom:
+        return ABE_BOTTOM;
+    case yuki::windows::TaskbarDockEdge::left:
+        return ABE_LEFT;
+    case yuki::windows::TaskbarDockEdge::right:
+        return ABE_RIGHT;
+    case yuki::windows::TaskbarDockEdge::none:
+        break;
+    }
+    return (std::numeric_limits<UINT>::max)();
+}
+
+[[nodiscard]] bool IsWindowAboveInNativeZOrder(HWND candidate,
+                                                HWND reference) noexcept
+{
+    if (candidate == nullptr || reference == nullptr ||
+        candidate == reference)
+    {
+        return false;
+    }
+    for (HWND current = GetTopWindow(nullptr); current != nullptr;
+         current = GetWindow(current, GW_HWNDNEXT))
+    {
+        if (current == candidate)
+            return true;
+        if (current == reference)
+            return false;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ForegroundCoversDisplay(
+    HWND foreground,
+    const yuki::windows::NativeDisplayRecord &display) noexcept
+{
+    if (foreground == nullptr || IsWindowVisible(foreground) == FALSE ||
+        IsIconic(foreground) != FALSE)
+    {
+        return false;
+    }
+    BOOL cloaked = FALSE;
+    if (FAILED(DwmGetWindowAttribute(foreground,
+                                     DWMWA_CLOAKED,
+                                     &cloaked,
+                                     static_cast<DWORD>(sizeof(cloaked)))) ||
+        cloaked != FALSE)
+    {
+        return false;
+    }
+    RECT frame{};
+    if (FAILED(DwmGetWindowAttribute(
+            foreground,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &frame,
+            static_cast<DWORD>(sizeof(frame)))))
+    {
+        return false;
+    }
+
+    constexpr LONG tolerance = 2;
+    const RECT monitor = display.monitorRect;
+    if (frame.left > monitor.left + tolerance ||
+        frame.top > monitor.top + tolerance ||
+        frame.right < monitor.right - tolerance ||
+        frame.bottom < monitor.bottom - tolerance)
+    {
+        return false;
+    }
+    const LONG intersectionLeft = (std::max)(frame.left, monitor.left);
+    const LONG intersectionTop = (std::max)(frame.top, monitor.top);
+    const LONG intersectionRight = (std::min)(frame.right, monitor.right);
+    const LONG intersectionBottom = (std::min)(frame.bottom, monitor.bottom);
+    const double coveredWidth = static_cast<double>(
+        (std::max)(0L, intersectionRight - intersectionLeft));
+    const double coveredHeight = static_cast<double>(
+        (std::max)(0L, intersectionBottom - intersectionTop));
+    const double monitorWidth = static_cast<double>(
+        monitor.right - monitor.left);
+    const double monitorHeight = static_cast<double>(
+        monitor.bottom - monitor.top);
+    return monitorWidth > 0.0 && monitorHeight > 0.0 &&
+        coveredWidth * coveredHeight >=
+            monitorWidth * monitorHeight * 0.99;
+}
+
+[[nodiscard]] bool IsRegisteredAutoHideTaskbar(
+    HWND taskbar,
+    const yuki::windows::NativeDisplayRecord &display,
+    yuki::windows::TaskbarDockEdge edge) noexcept
+{
+    const UINT appBarEdge = AppBarEdgeFromTaskbarEdge(edge);
+    if (appBarEdge == (std::numeric_limits<UINT>::max)())
+        return false;
+
+    APPBARDATA stateData{};
+    stateData.cbSize = static_cast<DWORD>(sizeof(stateData));
+    stateData.hWnd = taskbar;
+    if ((SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) == 0U)
+        return false;
+
+    APPBARDATA ownerData{};
+    ownerData.cbSize = static_cast<DWORD>(sizeof(ownerData));
+    ownerData.uEdge = appBarEdge;
+    ownerData.rc = display.monitorRect;
+    const HWND owner = reinterpret_cast<HWND>(
+        SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &ownerData));
+    return owner == taskbar;
+}
+
+[[nodiscard]] bool ProveTaskbarPopupAboveFullscreen(
+    HWND taskbar,
+    const yuki::windows::TaskbarCarrierGeometryResult &carrier,
+    std::span<const yuki::windows::NativeDisplayRecord> displays) noexcept
+{
+    const yuki::windows::NativeDisplayRecord *display =
+        FindTaskbarDisplay(displays, carrier.displayId);
+    const HWND foreground = GetForegroundWindow();
+    const yuki::windows::TaskbarFullscreenPopupEvidence evidence{
+        display != nullptr &&
+            IsRegisteredAutoHideTaskbar(taskbar, *display, carrier.edge),
+        IsWindowVisible(taskbar) != FALSE,
+        carrier.hasCarrier,
+        display != nullptr && ForegroundCoversDisplay(foreground, *display),
+        IsWindowAboveInNativeZOrder(taskbar, foreground)};
+    return yuki::windows::IsExplicitTaskbarPopupAboveFullscreen(evidence);
+}
+
 BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
 {
     if (!IsWindowVisible(window))
@@ -544,7 +689,10 @@ BOOL CALLBACK EnumerateVisibleTaskbarWindow(HWND window, LPARAM contextValue)
         carrier.effectiveRect,
         carrier.displayId,
         carrier.edge,
-        carrier.hasCarrier});
+        carrier.hasCarrier,
+        ProveTaskbarPopupAboveFullscreen(window,
+                                         carrier,
+                                         context.displays)});
     return TRUE;
 }
 
@@ -728,6 +876,7 @@ void LogTaskbarRegionGeometry(
         L"taskbar_region session=%llu capture=%llu index=%zu total=%zu "
         L"stage=verified context=%ls source=window_region class=%ls "
         L"kind=%ls status=success error=0 carrier=%u edge=%ls "
+        L"fullscreen_popup=%u "
         L"outer=(%ld,%ld)-(%ld,%ld) "
         L"local=(%ld,%ld)-(%ld,%ld) "
         L"effective=(%ld,%ld)-(%ld,%ld) inset=(%ld,%ld,%ld,%ld) "
@@ -741,6 +890,7 @@ void LogTaskbarRegionGeometry(
         TaskbarRegionKindName(geometry.regionKind),
         geometry.hasCarrier ? 1u : 0u,
         TaskbarDockEdgeName(geometry.edge),
+        geometry.explicitlyVisibleAboveFullscreen ? 1u : 0u,
         geometry.outerRect.left,
         geometry.outerRect.top,
         geometry.outerRect.right,
@@ -770,7 +920,7 @@ std::uint64_t LogTaskbarRegionCapture(
         LogMessage(
             L"taskbar_region session=%llu capture=%llu index=0 total=0 "
             L"stage=verified context=%ls source=none class=none kind=none "
-            L"status=empty error=0 carrier=0 edge=none "
+            L"status=empty error=0 carrier=0 edge=none fullscreen_popup=0 "
             L"outer=(0,0)-(0,0) local=(0,0)-(0,0) "
             L"effective=(0,0)-(0,0) inset=(0,0,0,0) display=0",
             static_cast<unsigned long long>(g_sessionToken),
@@ -852,6 +1002,8 @@ struct VerifiedObstacleCapture
         hash = mix(hash, geometry.displayId.value);
         hash = mix(hash, static_cast<std::uint64_t>(geometry.edge));
         hash = mix(hash, geometry.hasCarrier ? 1u : 0u);
+        hash = mix(hash,
+                   geometry.explicitlyVisibleAboveFullscreen ? 1u : 0u);
         records.push_back(hash);
     }
     std::sort(records.begin(), records.end());
@@ -938,7 +1090,8 @@ struct VerifiedObstacleCapture
             {1U,
              taskbar.displayId,
              taskbar.effectiveCarrierRect,
-             true});
+             true,
+             taskbar.explicitlyVisibleAboveFullscreen});
     }
     capture.captureSequence =
         LogTaskbarRegionCapture(logContext, capture.taskbarGeometries);

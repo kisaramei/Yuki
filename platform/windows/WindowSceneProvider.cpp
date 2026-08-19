@@ -1262,11 +1262,13 @@ struct WindowSceneProvider::Impl
         {
             const int regionType = GetWindowRgn(window, region);
             observation.nonRectangular = regionType == COMPLEXREGION;
-            if (regionType == ERROR)
-            {
-                observation.classificationMetadataKnown = false;
-                state.degraded = true;
-            }
+            // GetWindowRgn returns ERROR both for a real failure and for the
+            // overwhelmingly common case where a rectangular top-level
+            // window has no explicit window region. The API provides no
+            // reliable discriminator (GetLastError is not a contract here),
+            // so ERROR alone means "implicit rectangle". Class/style query
+            // failures and HRGN allocation failures remain conservative.
+            // COMPLEXREGION is the only result that proves a shaped window.
             static_cast<void>(DeleteObject(region));
         }
         else

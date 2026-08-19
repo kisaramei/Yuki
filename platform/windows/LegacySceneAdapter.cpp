@@ -83,12 +83,15 @@ constexpr std::uint64_t kGroundDomain    = 0x47524F554E440003ULL;
 void AppendSystemCarriers(
     DesktopSnapshot                       &snapshot,
     const NativeDisplayRecord             &display,
-    std::span<const SystemSceneObstacle> systemObstacles)
+    std::span<const SystemSceneObstacle> systemObstacles,
+    bool requireExplicitFullscreenPopup)
 {
     for (const SystemSceneObstacle &obstacle : systemObstacles)
     {
         if (obstacle.stableKey == 0U ||
-            !(obstacle.displayId == display.id))
+            !(obstacle.displayId == display.id) ||
+            (requireExplicitFullscreenPopup &&
+             !obstacle.explicitlyVisibleAboveFullscreen))
         {
             continue;
         }
@@ -398,12 +401,25 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
             displayScene->mode == DisplaySceneMode::normal)
         {
             // System carriers are supplied only after the outer readiness
-            // policy accepts them. A generic taskbar observation cannot prove
-            // that an auto-hidden bar is currently above a fullscreen app, so
-            // fullscreen-ground and ground-fallback intentionally publish only
-            // screen ground. A future explicit popup fact may narrow this.
-            AppendSystemCarriers(snapshot, display, systemObstacles);
+            // policy accepts them. Normal mode does not need the stricter
+            // fullscreen popup proof.
+            AppendSystemCarriers(snapshot,
+                                 display,
+                                 systemObstacles,
+                                 false);
             AppendWindowTopCarriers(snapshot, display, *displayScene);
+        }
+        else if (!groundFallback &&
+                 displayScene->mode == DisplaySceneMode::fullscreenGround)
+        {
+            // A taskbar is the sole fullscreen exception, and only when the
+            // native Shell/AppBar capture atomically proves that an auto-hide
+            // surface is actually exposed above this display's fullscreen
+            // foreground. Ordinary taskbars and window carriers stay hidden.
+            AppendSystemCarriers(snapshot,
+                                 display,
+                                 systemObstacles,
+                                 true);
         }
 
         // Every trusted display has a permanent fallback support. This is

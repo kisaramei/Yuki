@@ -1069,7 +1069,8 @@ TaskbarObservationValidationResult ValidateTaskbarGeometryObservation(
                        IsValidDisplayRecord(display);
             });
         if (owner == displays.end() || record.edge == TaskbarDockEdge::none ||
-            (record.hasCarrier != IsNonEmptyRect(record.effectiveCarrierRect)))
+            (record.hasCarrier != IsNonEmptyRect(record.effectiveCarrierRect)) ||
+            (record.explicitlyVisibleAboveFullscreen && !record.hasCarrier))
         {
             return {TaskbarCarrierStatus::invalidObservation, index};
         }
@@ -1127,7 +1128,8 @@ bool TaskbarGeometrySetsEqual(
             entry.effectiveCarrierRect.right,
             entry.effectiveCarrierRect.bottom,
             static_cast<int>(entry.edge),
-            entry.hasCarrier};
+            entry.hasCarrier,
+            entry.explicitlyVisibleAboveFullscreen};
     };
     const auto less = [&key](const TaskbarGeometryRecord &lhs,
                              const TaskbarGeometryRecord &rhs) {
