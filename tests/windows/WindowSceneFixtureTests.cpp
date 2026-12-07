@@ -1095,6 +1095,52 @@ void TestRealChildProcessFixture()
            "fixture returns to exactly 100 windows before timing");
     if (windows.size() == kInitialWindowCount)
         RunPerformanceReport(provider, windows);
+
+    // Keep added resize and minimize animations outside the established
+    // 100-window performance fixture's geometry and timing sequence.
+    RECT beforeResize{};
+    Expect(GetWindowRect(rear.handle, &beforeResize) != FALSE,
+           "fixture obtains the child HWND size before resizing");
+    Expect(SetWindowPos(rear.handle,
+                        nullptr,
+                        0,
+                        0,
+                        beforeResize.right - beforeResize.left + 80,
+                        beforeResize.bottom - beforeResize.top + 40,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE,
+           "fixture can resize a real child HWND");
+    static_cast<void>(DwmFlush());
+    Rect resizedBounds;
+    Expect(WaitUntil(
+               [&]() {
+                   return QueryDwmBounds(rear.handle, resizedBounds) &&
+                       !BoundsNear(resizedBounds, movedBounds);
+               },
+               2000),
+           "DWM publishes the child HWND resize");
+    const WindowSceneCapture resized = provider.capture({});
+    const NativeWindowSceneInput *resizedRear = FindByBounds(resized,
+                                                            resizedBounds);
+    Expect(resizedRear != nullptr && resizedRear->id == rearId,
+           "real resize updates bounds without changing WindowId");
+
+    static_cast<void>(ShowWindowAsync(rear.handle, SW_SHOWMINNOACTIVE));
+    Expect(WaitUntil(
+               [&]() { return IsIconic(rear.handle) != FALSE; },
+               2000),
+           "child HWND minimization becomes observable");
+    const WindowSceneCapture minimized = provider.capture({});
+    Expect(!ContainsId(minimized, rearId),
+           "minimized child HWND is excluded from the committed scene");
+    static_cast<void>(ShowWindowAsync(rear.handle, SW_SHOWNOACTIVATE));
+    Expect(WaitUntil(
+               [&]() { return IsIconic(rear.handle) == FALSE &&
+                   IsWindowVisible(rear.handle) != FALSE; },
+               2000),
+           "child HWND restores without activation");
+    const WindowSceneCapture restored = provider.capture({});
+    Expect(ContainsId(restored, rearId),
+           "identity-only minimized capture preserves WindowId on restore");
 }
 
 }  // namespace

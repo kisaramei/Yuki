@@ -5,7 +5,7 @@ project(Yuki LANGUAGES CXX)
 include(CTest)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 function(yuki_enable_strict_warnings target)
   if(
@@ -42,6 +42,8 @@ add_library(
   yuki_core
   STATIC
     core/src/config/SnowConfig.cpp
+    core/src/dreamy/DreamySnowConfig.cpp
+    core/src/dreamy/DreamySnowEngine.cpp
     core/src/scene/SceneTracker.cpp
     core/src/simulation/DeterministicRng.cpp
     core/src/simulation/FixedStepScheduler.cpp
@@ -56,6 +58,8 @@ target_sources(
     BASE_DIRS core/include
     FILES
       core/include/yuki/config/SnowConfig.h
+      core/include/yuki/dreamy/DreamySnowConfig.h
+      core/include/yuki/dreamy/DreamySnowEngine.h
       core/include/yuki/geometry/Types.h
       core/include/yuki/render/RenderFrame.h
       core/include/yuki/scene/SceneTracker.h
@@ -83,7 +87,9 @@ if(WIN32)
       snow/src/Main.cpp
       snow/res/snow.rc
       platform/windows/Yuki.manifest
+      platform/windows/AppSettings.cpp
       platform/windows/DisplayRegistry.cpp
+      platform/windows/DreamySnowRenderer.cpp
       platform/windows/LegacySceneAdapter.cpp
       platform/windows/WindowSceneProvider.cpp
       platform/windows/D2DParticleRenderer.cpp
@@ -103,6 +109,9 @@ if(WIN32)
     PRIVATE
       yuki_core
       d2d1
+      d3d11
+      dxgi
+      dcomp
       dwmapi
       comctl32
       shell32
@@ -147,6 +156,13 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+  add_executable(yuki_dreamy_snow_tests tests/core/DreamySnowTests.cpp)
+  target_compile_features(yuki_dreamy_snow_tests PRIVATE cxx_std_20)
+  target_link_libraries(yuki_dreamy_snow_tests PRIVATE yuki_core)
+  yuki_enable_strict_warnings(yuki_dreamy_snow_tests)
+  add_test(NAME yuki_dreamy_snow_tests COMMAND yuki_dreamy_snow_tests)
+  set_tests_properties(yuki_dreamy_snow_tests PROPERTIES LABELS "core;dreamy")
+
   add_executable(yuki_core_tests tests/core/CoreTests.cpp)
   target_compile_features(yuki_core_tests PRIVATE cxx_std_20)
   target_link_libraries(yuki_core_tests PRIVATE yuki_core)

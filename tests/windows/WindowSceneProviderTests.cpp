@@ -459,37 +459,50 @@ void TestCaptureAtomicityAndHealth()
     const auto visibleCapture = filteredContinuity.captureSynthetic(
         std::span(&visible, 1),
         true);
+    auto unknownWorkspaceHidden = visible;
+    unknownWorkspaceHidden.visible = false;
+    const auto unknownWorkspaceHiddenCapture = filteredContinuity.captureSynthetic(
+        std::span(&unknownWorkspaceHidden, 1),
+        true);
     auto hiddenObservation = visible;
     hiddenObservation.visible = false;
+    hiddenObservation.workspaceVisibilityKnown = true;
+    hiddenObservation.desktopBoundsPixels = {};
     const auto hiddenCapture = filteredContinuity.captureSynthetic(
         std::span(&hiddenObservation, 1),
         true);
     auto minimizedObservation = visible;
     minimizedObservation.minimized = true;
+    minimizedObservation.workspaceVisibilityKnown = true;
+    minimizedObservation.desktopBoundsPixels = {};
     const auto minimizedCapture = filteredContinuity.captureSynthetic(
         std::span(&minimizedObservation, 1),
         true);
     auto cloakedObservation = visible;
     cloakedObservation.cloaked = true;
+    cloakedObservation.workspaceVisibilityKnown = true;
+    cloakedObservation.desktopBoundsPixels = {};
     const auto cloakedCapture = filteredContinuity.captureSynthetic(
         std::span(&cloakedObservation, 1),
         true);
     const auto restoredCapture = filteredContinuity.captureSynthetic(
         std::span(&visible, 1),
         true);
-    Expect(hiddenCapture.windows.empty() && minimizedCapture.windows.empty() &&
+    Expect(unknownWorkspaceHiddenCapture.windows.empty() &&
+               hiddenCapture.windows.empty() && minimizedCapture.windows.empty() &&
                cloakedCapture.windows.empty(),
            "filtered native observations emit no scene windows");
     Expect(restoredCapture.windows.front().id ==
                visibleCapture.windows.front().id,
-           "hidden/minimized/cloaked observations keep identity alive");
+           "identity-only hidden/minimized/cloaked observations keep identity alive");
 
     auto own = one;
     own.identity.processId = 999;
+    own.desktopBoundsPixels = {};
     const auto ownOnly = provider.captureSynthetic(std::span(&own, 1), true);
     Expect(ownOnly.health == SnapshotHealth::healthy &&
                ownOnly.windows.empty(),
-           "self-only enumeration is a valid empty scene");
+           "identity-only self enumeration is a valid empty scene");
 
     const auto degradedNative = provider.captureSynthetic(
         std::span(&one, 1),
@@ -734,6 +747,115 @@ void TestEventCoalescingAndPeriodicReconcile()
     Expect(!provider.beginImmediateRefresh(201).has_value(),
            "provider immediate wrapper rejects a second in-flight capture");
     provider.finishScheduledRefresh(true, 202);
+}
+
+void TestExplicitMoveSizeLifecycle()
+{
+    WindowSceneProvider provider({}, 999);
+    std::vector<NativeWindowObservation> windows{
+        MakeObservation(50, 5, 500), MakeObservation(60, 6, 600)};
+    const auto captureAt = [&](std::uint64_t now, bool succeeds = true) {
+        const auto request = provider.beginImmediateRefresh(now);
+        const auto capture = provider.captureSynthetic(
+            windows, succeeds, false, request ? &*request : nullptr,
+            WorkspaceVisibilityCapability::available, now);
+        provider.finishScheduledRefresh(capture.health != SnapshotHealth::failed,
+                                        now);
+        return capture;
+    };
+    const auto initial = captureAt(0);
+    const auto firstId = initial.windows.front().id;
+    provider.recordEvent({NativeWindowEventKind::location, 50, 5, 10});
+    provider.recordEvent({NativeWindowEventKind::moveSizeEnd, 50, 5, 11});
+    Expect(!captureAt(11).windows.front().motionActive,
+           "location or END without START never infers an interactive move");
+
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 50, 5, 20});
+    Expect(provider.millisecondsUntilScheduledRefresh(20) == 0,
+           "explicit START requests an immediate scene refresh");
+    const auto moving = captureAt(20);
+    Expect(moving.windows[0].motionActive &&
+               !moving.windows[1].motionActive &&
+               moving.windows[0].id == firstId,
+           "START suppresses only its stable window owner");
+    provider.recordEvent({NativeWindowEventKind::moveSizeEnd, 50, 5, 100});
+    Expect(captureAt(100).windows[0].motionActive &&
+               provider.millisecondsUntilScheduledRefresh(199) == 1,
+           "END keeps support inactive until 100 ms of stable geometry");
+    provider.recordEvent({NativeWindowEventKind::location, 50, 5, 150});
+    Expect(captureAt(162).windows[0].motionActive &&
+               provider.millisecondsUntilScheduledRefresh(249) == 1,
+           "a settling location update extends the stability deadline");
+    const auto settledRequest = provider.beginScheduledRefresh(250);
+    Expect(settledRequest.has_value(),
+           "settling expiry wakes capture before periodic reconciliation");
+    const auto settled = provider.captureSynthetic(
+        windows, true, false, settledRequest ? &*settledRequest : nullptr,
+        WorkspaceVisibilityCapability::available, 250);
+    provider.finishScheduledRefresh(true, 250);
+    Expect(!settled.windows[0].motionActive &&
+               settled.windows[0].id == firstId,
+           "a stable successful capture resumes the same window after END");
+
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 50, 5, 300});
+    static_cast<void>(captureAt(300));
+    const auto failed = captureAt(400, false);
+    Expect(failed.health == SnapshotHealth::failed && failed.windows.empty() &&
+               captureAt(500).windows[0].motionActive,
+           "capture failure neither invents an END nor expires an active move");
+    provider.recordEvent({NativeWindowEventKind::moveSizeEnd, 50, 5, 510});
+    static_cast<void>(captureAt(510));
+    static_cast<void>(captureAt(610, false));
+    Expect(provider.millisecondsUntilScheduledRefresh(611) == 999,
+           "failed settling capture respects retry cooldown instead of busy polling");
+    Expect(!captureAt(710).windows[0].motionActive,
+           "only a successful post-settle observation republishes stationary support");
+
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 50, 5, 800});
+    static_cast<void>(captureAt(800));
+    provider.recordEvent({NativeWindowEventKind::destroy, 50, 5, 810});
+    provider.recordEvent({NativeWindowEventKind::create, 50, 5, 811});
+    const auto reused = captureAt(823);
+    Expect(reused.windows[0].id != firstId &&
+               !reused.windows[0].motionActive,
+           "destroy/create clears motion before a recycled HWND gains a new identity");
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 50, 5, 900});
+    static_cast<void>(captureAt(900));
+    windows[0].identity.processCreationTime = 999;
+    Expect(!captureAt(920).windows[0].motionActive,
+           "process-identity reuse cannot inherit a prior owner's move state");
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 60, 6, 1000});
+    static_cast<void>(captureAt(1000));
+    windows.pop_back();
+    static_cast<void>(captureAt(1010));
+    windows.push_back(MakeObservation(60, 6, 600));
+    Expect(!captureAt(1020).windows[1].motionActive,
+           "successful native absence retires orphaned motion state");
+    provider.recordEvent({NativeWindowEventKind::moveSizeStart, 50, 5, 1100});
+    provider.recordEvent({NativeWindowEventKind::moveSizeEnd, 50, 5, 1110});
+    Expect(captureAt(1300).windows[0].motionActive &&
+               captureAt(1301).windows[0].motionActive &&
+               provider.millisecondsUntilScheduledRefresh(1399) == 1 &&
+               !captureAt(1400).windows[0].motionActive,
+           "a late short move survives a second capture until its stable publication window completes");
+
+    WindowSceneProviderLimits boundedLimits;
+    boundedLimits.capturedWindowCapacity = 1;
+    WindowSceneProvider bounded(boundedLimits, 999);
+    for (std::uint64_t token = 1; token <= 20; ++token)
+        bounded.recordEvent({NativeWindowEventKind::moveSizeStart, token, 5, 1});
+    Expect(bounded.motionBindingCount() == 1U,
+           "motion event storage obeys the captured-window capacity");
+    const auto boundedObservation = MakeObservation(1, 5, 500);
+    const auto boundedCapture = bounded.captureSynthetic(
+        std::span(&boundedObservation, 1), true, false, nullptr,
+        WorkspaceVisibilityCapability::available, 2);
+    Expect(boundedCapture.health == SnapshotHealth::degraded &&
+               boundedCapture.windows.front().motionActive,
+           "motion overload is degraded without evicting the confirmed owner");
+    static_cast<void>(bounded.captureSynthetic({}, true));
+    Expect(bounded.motionBindingCount() == 0U,
+           "a successful empty observation clears bounded motion history");
 }
 
 void TestTaskbarEventRefreshGate()
@@ -1080,15 +1202,20 @@ void TestRealHwndFixture()
 
 }  // namespace
 
-int main()
+int main(int argumentCount, char **arguments)
 {
     TestClassificationAndFiltering();
     TestStableIdentityAndBounds();
     TestCaptureAtomicityAndHealth();
     TestEventCoalescingAndPeriodicReconcile();
+    TestExplicitMoveSizeLifecycle();
     TestTaskbarEventRefreshGate();
     TestDeterministicReplay();
-    TestRealHwndFixture();
+    if (argumentCount != 2 ||
+        std::string_view(arguments[1]) != "--synthetic-only")
+    {
+        TestRealHwndFixture();
+    }
 
     if (g_failures != 0)
     {

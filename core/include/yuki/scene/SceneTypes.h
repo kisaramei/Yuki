@@ -3,6 +3,7 @@
 #include "yuki/geometry/Types.h"
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace yuki
@@ -95,6 +96,11 @@ struct CarrierSurface
     // owner has all of its top spans suppressed by fullscreen or complete
     // occlusion policy. A retired owner still releases its snow normally.
     WindowId  ownerWindowId{};
+    // Complete physical support extent, independent of its visible spans.
+    // An empty range preserves the legacy bounds-only contract.
+    Range     physicalHorizontal{};
+    SceneUnit visibleHeightLimit =
+        (std::numeric_limits<SceneUnit>::infinity)();
 };
 
 struct PointerSample
@@ -102,6 +108,16 @@ struct PointerSample
     bool      valid = false;
     DisplayId displayId;
     Vec2      position;
+};
+
+struct WindowOverhangRect
+{
+    WindowId  windowId;
+    DisplayId displayId;
+    Rect      bounds;
+
+    friend constexpr bool operator==(const WindowOverhangRect &,
+                                     const WindowOverhangRect &) = default;
 };
 
 enum class WindowPresence : std::uint8_t
@@ -139,10 +155,22 @@ struct WindowSnowSupportSnapshot
     WindowId               windowId;
     DisplayId              displayId;
     WindowSnowSupportState state = WindowSnowSupportState::ineligible;
+    bool                   motionActive = false;
+    Range                  physicalHorizontal{};
+    SceneUnit              physicalTop =
+        (std::numeric_limits<SceneUnit>::quiet_NaN)();
 
     friend constexpr bool operator==(
-        const WindowSnowSupportSnapshot &,
-        const WindowSnowSupportSnapshot &) = default;
+        const WindowSnowSupportSnapshot &lhs,
+        const WindowSnowSupportSnapshot &rhs)
+    {
+        return lhs.windowId == rhs.windowId && lhs.displayId == rhs.displayId &&
+            lhs.state == rhs.state && lhs.motionActive == rhs.motionActive &&
+            lhs.physicalHorizontal == rhs.physicalHorizontal &&
+            (lhs.physicalTop == rhs.physicalTop ||
+             (lhs.physicalTop != lhs.physicalTop &&
+              rhs.physicalTop != rhs.physicalTop));
+    }
 };
 
 struct DesktopSnapshot
@@ -163,7 +191,8 @@ struct DesktopSnapshot
     // Valid atomically with windowStates.  At most one record may exist for
     // each (windowId, displayId) pair.
     std::vector<WindowSnowSupportSnapshot> windowSnowSupports;
-    PointerSample                pointer;
+    std::vector<WindowOverhangRect>        windowOverhangs;
+    PointerSample                          pointer;
 };
 
 struct PointerState
@@ -177,15 +206,16 @@ struct PointerState
 
 struct TrackedScene
 {
-    std::uint64_t                revision             = 0;
-    std::int64_t                 timestampNanoseconds = 0;
-    std::vector<DisplaySnapshot> displays;
-    std::vector<DisplayTransition> displayTransitions;
-    std::vector<CarrierSurface>  carriers;
-    bool                         windowObservationValid = false;
-    std::vector<WindowStateSnapshot> windowStates;
+    std::uint64_t                          revision             = 0;
+    std::int64_t                           timestampNanoseconds = 0;
+    std::vector<DisplaySnapshot>           displays;
+    std::vector<DisplayTransition>         displayTransitions;
+    std::vector<CarrierSurface>            carriers;
+    bool                                   windowObservationValid = false;
+    std::vector<WindowStateSnapshot>       windowStates;
     std::vector<WindowSnowSupportSnapshot> windowSnowSupports;
-    PointerState                 pointer;
+    std::vector<WindowOverhangRect>        windowOverhangs;
+    PointerState                           pointer;
 };
 
 }  // namespace yuki

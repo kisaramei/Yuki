@@ -138,6 +138,10 @@ WindowSceneEventReason WindowSceneRefreshScheduler::reasonFor(
         return WindowSceneEventReason::zOrder;
     case NativeWindowEventKind::calibration:
         return WindowSceneEventReason::calibration;
+    case NativeWindowEventKind::moveSizeStart:
+    case NativeWindowEventKind::moveSizeEnd:
+        return WindowSceneEventReason::motion |
+               WindowSceneEventReason::geometry;
     }
     return WindowSceneEventReason::calibration;
 }
@@ -186,6 +190,12 @@ void WindowSceneRefreshScheduler::requestCalibration(
                               nowMilliseconds}));
 }
 
+void WindowSceneRefreshScheduler::setMotionSettleDeadline(
+    std::uint64_t deadlineMilliseconds) noexcept
+{
+    motionSettleDeadlineMilliseconds_ = deadlineMilliseconds;
+}
+
 bool WindowSceneRefreshScheduler::dirty() const noexcept
 {
     return pending_.dirty;
@@ -219,12 +229,15 @@ std::uint64_t WindowSceneRefreshScheduler::millisecondsUntilDue(
         ? SaturatingAdd(lastCompletedAtMilliseconds_,
                         periodicReconcileMilliseconds_)
         : 0;
-    std::uint64_t dueAt = periodicDueAt;
+    std::uint64_t dueAt = std::min(periodicDueAt,
+                                 motionSettleDeadlineMilliseconds_);
     if (pending_.dirty)
     {
         const std::uint64_t eventDueAt = SaturatingAdd(
             pending_.firstObservedAtMilliseconds,
-            coalesceMilliseconds_);
+            HasWindowSceneEventReason(pending_.reasons,
+                                      WindowSceneEventReason::motion)
+                ? 0 : coalesceMilliseconds_);
         dueAt = std::min(dueAt, eventDueAt);
     }
     dueAt = std::max(dueAt, retryNotBeforeMilliseconds_);
@@ -817,6 +830,94 @@ WindowClassification ClassifyNativeWindow(
 
 struct WindowSceneProvider::Impl
 {
+    struct MotionState
+    {
+        NativeWindowToken nativeToken = 0;
+        WindowId windowId;
+        std::uint32_t processId = 0;
+        bool dragging = true;
+        std::uint64_t settleAtMilliseconds = 0;
+        bool published = false;
+    };
+
+    // Only explicit native move/size events enter this state machine. A
+    // geometry difference, failed capture, or lone END never invents a drag.
+    void recordMotionEvent(const NativeWindowEvent &event) noexcept
+    {
+        if (event.nativeToken == 0)
+            return;
+        auto found = std::find_if(motions.begin(), motions.end(),
+                                 [&event](const MotionState &state) {
+                                     return state.nativeToken == event.nativeToken;
+                                 });
+        switch (event.kind)
+        {
+        case NativeWindowEventKind::moveSizeStart:
+            if (found != motions.end())
+            {
+                *found = {event.nativeToken, found->windowId,
+                          event.processId, true, 0, false};
+            }
+            else if (motions.size() < limits.capturedWindowCapacity)
+            {
+                // Storage is reserved before native hooks are installed, so
+                // the noexcept event callback never allocates for a motion.
+                motions.push_back({event.nativeToken, {}, event.processId,
+                                   true, 0, false});
+            }
+            else
+            {
+                // The next full observation owns capacity recovery. Never
+                // evict a confirmed moving owner in response to a new event.
+                motionCapacityPressure = true;
+            }
+            break;
+        case NativeWindowEventKind::moveSizeEnd:
+            if (found != motions.end() &&
+                (event.processId == 0 || found->processId == 0 ||
+                 event.processId == found->processId))
+            {
+                found->dragging = false;
+                found->settleAtMilliseconds =
+                    SaturatingAdd(event.observedAtMilliseconds, 100);
+            }
+            break;
+        case NativeWindowEventKind::location:
+            if (found != motions.end() && !found->dragging &&
+                (event.processId == 0 || found->processId == 0 ||
+                 event.processId == found->processId))
+            {
+                found->settleAtMilliseconds = std::max(
+                    found->settleAtMilliseconds,
+                    SaturatingAdd(event.observedAtMilliseconds, 100));
+            }
+            break;
+        case NativeWindowEventKind::create:
+        case NativeWindowEventKind::destroy:
+            if (found != motions.end() &&
+                (event.processId == 0 || found->processId == 0 ||
+                 event.processId == found->processId))
+            {
+                motions.erase(found);
+            }
+            break;
+        default:
+            break;
+        }
+        updateMotionDeadline();
+    }
+
+    void updateMotionDeadline() noexcept
+    {
+        auto deadline = (std::numeric_limits<std::uint64_t>::max)();
+        for (const MotionState &state : motions)
+        {
+            if (!state.dragging)
+                deadline = std::min(deadline, state.settleAtMilliseconds);
+        }
+        scheduler.setMotionSettleDeadline(deadline);
+    }
+
     struct HookOwnerSlot
     {
         HWINEVENTHOOK hook = nullptr;
@@ -831,6 +932,7 @@ struct WindowSceneProvider::Impl
             processCreationTimes;
         std::vector<NativeWindowObservation> observations;
         HWND foreground = nullptr;
+        std::uint32_t shellProcessId = 0;
         std::uint32_t zOrder = 0;
         bool degraded = false;
         bool capacityPressure = false;
@@ -858,6 +960,7 @@ struct WindowSceneProvider::Impl
             std::max<std::size_t>(limits.eventIdentityHintCapacity, 1U);
         limits.capturedWindowCapacity =
             std::max<std::size_t>(limits.capturedWindowCapacity, 1U);
+        motions.reserve(limits.capturedWindowCapacity);
 
         const HRESULT desktopResult = CoCreateInstance(
             CLSID_VirtualDesktopManager,
@@ -970,6 +1073,12 @@ struct WindowSceneProvider::Impl
         case EVENT_SYSTEM_MINIMIZEEND:
             kind = NativeWindowEventKind::restore;
             break;
+        case EVENT_SYSTEM_MOVESIZESTART:
+            kind = NativeWindowEventKind::moveSizeStart;
+            break;
+        case EVENT_SYSTEM_MOVESIZEEND:
+            kind = NativeWindowEventKind::moveSizeEnd;
+            break;
         default:
             return;
         }
@@ -994,6 +1103,7 @@ struct WindowSceneProvider::Impl
         void *contextToCall = nullptr;
         {
             std::scoped_lock lock(schedulerMutex);
+            recordMotionEvent(nativeEvent);
             if (scheduler.record(nativeEvent))
             {
                 wakeToCall = wake;
@@ -1027,6 +1137,7 @@ struct WindowSceneProvider::Impl
             {EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE},
             {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
             {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
+            {EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND},
         };
 
         for (const HookRange range : ranges)
@@ -1187,6 +1298,14 @@ struct WindowSceneProvider::Impl
 
         observation.explicitlyIgnored =
             state.ignored.contains(observation.identity.nativeToken);
+        if (observation.explicitlyIgnored ||
+            observation.identity.processId == currentProcessId)
+        {
+            // Preserve native identity continuity without querying scene
+            // geometry for windows that can never enter this provider.
+            state.observations.push_back(observation);
+            return true;
+        }
         observation.visible = IsWindowVisible(window) != FALSE;
         observation.minimized = IsIconic(window) != FALSE;
 
@@ -1223,6 +1342,15 @@ struct WindowSceneProvider::Impl
                     WorkspaceVisibilityCapability::degraded;
                 state.degraded = true;
             }
+        }
+
+        if (!(observation.workspaceVisibilityKnown && observation.workspaceHidden) &&
+            (!observation.visible || observation.minimized || observation.cloaked))
+        {
+            // Only a confirmed other-workspace window overrides these
+            // visibility exclusions during capture. All others need identity only.
+            state.observations.push_back(observation);
+            return true;
         }
 
         RECT bounds{};
@@ -1270,14 +1398,45 @@ struct WindowSceneProvider::Impl
             state.degraded = true;
         }
         observation.desktopHost = ClassEquals(classView, L"Progman") ||
-            ClassEquals(classView, L"WorkerW");
+            ClassEquals(classView, L"WorkerW") ||
+            ClassEquals(classView, L"XamlExplorerHostIslandWindow") ||
+            ClassEquals(classView, L"XamlExplorerHostIslandWindow_WASDK") ||
+            ClassEquals(classView, L"TopLevelWindowForOverflowXamlIsland") ||
+            ClassEquals(classView, L"ForegroundStaging") ||
+            ClassEquals(classView, L"SysDragImage") ||
+            ClassEquals(classView, L"EdgeUiInputTopWndClass") ||
+            ClassEquals(classView, L"EdgeUiInputWndClass") ||
+            ClassEquals(classView, L"FancyZones_ZoneWindow");
         observation.taskbar = ClassEquals(classView, L"Shell_TrayWnd") ||
             ClassEquals(classView, L"Shell_SecondaryTrayWnd");
         observation.menu = ClassEquals(classView, L"#32768");
         observation.notification =
             ClassEquals(classView, L"tooltips_class32") ||
             ClassEquals(classView, L"Xaml_WindowedPopupClass") ||
-            ClassEquals(classView, L"NotifyIconOverflowWindow");
+            ClassEquals(classView, L"NotifyIconOverflowWindow") ||
+            ClassEquals(classView, L"PopupHost") ||
+            ClassEquals(classView, L"Microsoft.UI.Content.PopupWindowSiteBridge");
+
+        if (!observation.desktopHost && !observation.taskbar &&
+            !observation.menu && state.shellProcessId != 0 &&
+            observation.identity.processId == state.shellProcessId &&
+            !ClassEquals(classView, L"CabinetWClass") &&
+            !ClassEquals(classView, L"ExploreWClass"))
+        {
+            SetLastError(ERROR_SUCCESS);
+            const LONG_PTR windowStyle = GetWindowLongPtrW(window, GWL_STYLE);
+            if (windowStyle == 0 && GetLastError() != ERROR_SUCCESS)
+            {
+                observation.classificationMetadataKnown = false;
+                state.degraded = true;
+            }
+            else if ((windowStyle & static_cast<LONG_PTR>(WS_POPUP)) != 0 &&
+                     (windowStyle &
+                      static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME)) == 0)
+            {
+                observation.desktopHost = true;
+            }
+        }
 
         SetLastError(ERROR_SUCCESS);
         const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -1424,7 +1583,8 @@ struct WindowSceneProvider::Impl
         bool nativeQueriesDegraded,
         const WindowSceneRefreshRequest *refreshRequest,
         WorkspaceVisibilityCapability workspaceCapability,
-        bool forceIdentityUnverified)
+        bool forceIdentityUnverified,
+        std::uint64_t nowMilliseconds)
     {
         ++revision;
         WindowSceneCapture capture;
@@ -1449,10 +1609,14 @@ struct WindowSceneProvider::Impl
                 refreshRequest->identityHistoryUncertain);
         }
         candidateIdentities.beginEnumeration();
+        std::scoped_lock motionLock(schedulerMutex);
+        auto candidateMotions = motions;
+        candidateMotions.reserve(limits.capturedWindowCapacity);
+        std::unordered_set<NativeWindowToken> observedMotionTokens;
         capture.windows.reserve(
             std::min(observations.size(), limits.capturedWindowCapacity));
         bool identityDegraded = false;
-        bool captureDegraded = nativeQueriesDegraded ||
+        bool captureDegraded = nativeQueriesDegraded || motionCapacityPressure ||
             forceIdentityUnverified ||
             (refreshRequest != nullptr &&
              refreshRequest->identityHistoryUncertain);
@@ -1464,6 +1628,43 @@ struct WindowSceneProvider::Impl
             // Mark it live before classification so restore does not churn ID.
             const WindowIdentityAssignment identity =
                 candidateIdentities.assign(observation.identity);
+            bool motionActive = false;
+            const auto motion = std::find_if(
+                candidateMotions.begin(), candidateMotions.end(),
+                [&observation](const MotionState &state) {
+                    return state.nativeToken == observation.identity.nativeToken;
+                });
+            if (motion != candidateMotions.end())
+            {
+                const bool sameIdentity =
+                    (motion->windowId.value == 0 ||
+                     motion->windowId == identity.id) &&
+                    (motion->processId == 0 ||
+                     motion->processId == observation.identity.processId);
+                if (sameIdentity &&
+                    (motion->dragging || !motion->published ||
+                     nowMilliseconds < motion->settleAtMilliseconds))
+                {
+                    if (!motion->dragging && !motion->published &&
+                        nowMilliseconds >= motion->settleAtMilliseconds)
+                    {
+                        // Publication precedes the controller's fixed step.
+                        // Keep a late first START/END capture observable across
+                        // another native refresh before any simulation step.
+                        motion->settleAtMilliseconds =
+                            SaturatingAdd(nowMilliseconds, 100);
+                    }
+                    motion->windowId = identity.id;
+                    motion->processId = observation.identity.processId;
+                    motion->published = true;
+                    observedMotionTokens.insert(observation.identity.nativeToken);
+                    motionActive = true;
+                }
+                else
+                {
+                    candidateMotions.erase(motion);
+                }
+            }
 
             // A window on another virtual workspace is commonly reported as
             // cloaked (and may also look hidden/minimized) even though its
@@ -1514,6 +1715,7 @@ struct WindowSceneProvider::Impl
                 observation.workspaceHidden;
             window.occludesSnow = classification.occludesSnow;
             window.canCarrySnow = classification.canCarrySnow;
+            window.motionActive = motionActive;
             window.participatesInWindowMode =
                 classification.participatesInWindowMode;
             window.foreground = observation.foreground;
@@ -1536,6 +1738,12 @@ struct WindowSceneProvider::Impl
             return capture;
         }
         identities = std::move(candidateIdentities);
+        std::erase_if(candidateMotions, [&observedMotionTokens](const auto &entry) {
+            return !observedMotionTokens.contains(entry.nativeToken);
+        });
+        motions = std::move(candidateMotions);
+        motionCapacityPressure = false;
+        updateMotionDeadline();
         capture.health = captureDegraded || identityDegraded
             ? SnapshotHealth::degraded
             : SnapshotHealth::healthy;
@@ -1549,7 +1757,9 @@ struct WindowSceneProvider::Impl
     WindowSceneRefreshScheduler scheduler;
     WakeCallback wake = nullptr;
     void *wakeContext = nullptr;
-    std::array<HWINEVENTHOOK, 3> hooks{};
+    std::array<HWINEVENTHOOK, 4> hooks{};
+    std::vector<MotionState> motions;
+    bool motionCapacityPressure = false;
     std::size_t hookCount = 0;
     std::atomic<std::uint32_t> callbacksInFlight{0};
     std::atomic<bool> stopping{true};
@@ -1596,6 +1806,7 @@ bool WindowSceneProvider::recordEvent(
     bool transitioned = false;
     {
         std::scoped_lock lock(impl_->schedulerMutex);
+        impl_->recordMotionEvent(event);
         transitioned = impl_->scheduler.record(event);
         if (transitioned)
         {
@@ -1655,6 +1866,12 @@ WindowSceneCapture WindowSceneProvider::capture(
     Impl::EnumerationState state;
     state.owner = impl_.get();
     state.foreground = GetForegroundWindow();
+    if (const HWND shellWindow = GetShellWindow(); shellWindow != nullptr)
+    {
+        DWORD shellPid = 0;
+        if (GetWindowThreadProcessId(shellWindow, &shellPid) != 0)
+            state.shellProcessId = static_cast<std::uint32_t>(shellPid);
+    }
     state.workspaceVisibilityCapability =
         impl_->workspaceVisibilityCapability;
     if (state.workspaceVisibilityCapability ==
@@ -1686,7 +1903,8 @@ WindowSceneCapture WindowSceneProvider::capture(
             true,
             nullptr,
             state.workspaceVisibilityCapability,
-            true);
+            true,
+            static_cast<std::uint64_t>(GetTickCount64()));
         // EnumWindows itself completed, but the bounded observation could not
         // be represented atomically. Preserve that diagnostic distinction.
         failed.enumerationSucceeded = true;
@@ -1703,7 +1921,8 @@ WindowSceneCapture WindowSceneProvider::capture(
         state.degraded,
         refreshRequest,
         state.workspaceVisibilityCapability,
-        !monitoringActive);
+        !monitoringActive,
+        static_cast<std::uint64_t>(GetTickCount64()));
     return capture;
 }
 
@@ -1712,14 +1931,16 @@ WindowSceneCapture WindowSceneProvider::captureSynthetic(
     bool enumerationSucceeded,
     bool nativeQueriesDegraded,
     const WindowSceneRefreshRequest *refreshRequest,
-    WorkspaceVisibilityCapability workspaceVisibilityCapability)
+    WorkspaceVisibilityCapability workspaceVisibilityCapability,
+    std::uint64_t nowMilliseconds)
 {
     return impl_->captureSynthetic(observations,
                                    enumerationSucceeded,
                                    nativeQueriesDegraded,
                                    refreshRequest,
-                                   workspaceVisibilityCapability,
-                                   false);
+                                    workspaceVisibilityCapability,
+                                    false,
+                                    nowMilliseconds);
 }
 
 std::size_t WindowSceneProvider::identityBindingCount() const noexcept
@@ -1731,6 +1952,12 @@ std::size_t WindowSceneProvider::queuedIdentityHintCount() const noexcept
 {
     std::scoped_lock lock(impl_->schedulerMutex);
     return impl_->scheduler.queuedIdentityHintCount();
+}
+
+std::size_t WindowSceneProvider::motionBindingCount() const noexcept
+{
+    std::scoped_lock lock(impl_->schedulerMutex);
+    return impl_->motions.size();
 }
 
 }  // namespace yuki::windows

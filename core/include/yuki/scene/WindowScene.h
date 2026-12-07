@@ -150,6 +150,7 @@ struct WindowSceneInput
 
     friend constexpr bool operator==(const WindowSceneInput &,
                                      const WindowSceneInput &) = default;
+    bool motionActive = false;
 };
 
 struct WindowFragment
@@ -177,6 +178,7 @@ struct WindowFragment
 
     friend bool operator==(const WindowFragment &,
                            const WindowFragment &) = default;
+    bool motionActive = false;
 };
 
 struct DisplayWindowScene
@@ -494,6 +496,7 @@ namespace window_scene_detail
             fragment.role        = window->role;
             fragment.occludesSnow = window->occludesSnow;
             fragment.canCarrySnow = window->canCarrySnow;
+            fragment.motionActive = window->motionActive;
             fragment.participatesInWindowMode =
                 window->participatesInWindowMode;
             fragment.foreground          = window->foreground;

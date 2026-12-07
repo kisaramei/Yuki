@@ -74,6 +74,7 @@
       "configurePreset": "windows-clangcl-debug",
       "configuration": "Debug",
       "targets": [
+        "yuki_dreamy_snow_tests",
         "yuki_core_tests",
         "yuki_scene_tracker_window_tests",
         "yuki_windows",

@@ -131,6 +131,8 @@ void SceneTracker::reconcileWindows(const DesktopSnapshot &snapshot,
             if (support.windowId.value == 0U ||
                 support.displayId.value == 0U ||
                 !ValidWindowSnowSupportState(support.state) ||
+                (support.motionActive &&
+                 support.state != WindowSnowSupportState::ineligible) ||
                 !ContainsDisplayId(snapshot.displays, support.displayId) ||
                 owner == nullptr ||
                 owner->presence != WindowPresence::active)
@@ -298,6 +300,19 @@ TrackedScene SceneTracker::reconcile(const DesktopSnapshot &snapshot)
     scene.displayTransitions   = snapshot.displayTransitions;
     scene.carriers             = snapshot.carriers;
     reconcileWindows(snapshot, scene);
+    if (scene.windowObservationValid)
+    {
+        scene.windowOverhangs.reserve(snapshot.windowOverhangs.size());
+        for (const WindowOverhangRect &overhang : snapshot.windowOverhangs)
+        {
+            if (overhang.windowId.value != 0U &&
+                ContainsDisplayId(snapshot.displays, overhang.displayId) &&
+                isFinite(overhang.bounds) && !overhang.bounds.empty())
+            {
+                scene.windowOverhangs.push_back(overhang);
+            }
+        }
+    }
 
     const bool pointerDisplayExists =
         std::any_of(snapshot.displays.begin(),

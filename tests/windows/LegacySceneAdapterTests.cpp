@@ -1,4 +1,6 @@
 #include "LegacySceneAdapter.h"
+#include "FullscreenPausePolicy.h"
+#include "UpdateChecker.h"
 
 #include <algorithm>
 #include <cmath>
@@ -134,9 +136,196 @@ class TestContext
 }
 }  // namespace
 
+void TestPhysicalSupportAndMotion(TestContext &test)
+{
+    yuki::windows::DisplayRegistry registry;
+    static_cast<void>(registry.reconcile({
+        MakeDisplay(L"motion", RECT{0, 0, 1000, 800}, 96U, true)}));
+    const auto displayId = registry.records().front().id;
+    yuki::windows::NativeWindowSceneInput rear;
+    rear.id = {301};
+    rear.desktopBoundsPixels = {100.0f, 300.0f, 900.0f, 700.0f};
+    rear.zOrder = 1;
+    rear.role = yuki::WindowRole::application;
+    yuki::windows::NativeWindowSceneInput front = rear;
+    front.id = {302};
+    front.desktopBoundsPixels = {300.0f, 200.0f, 700.0f, 350.0f};
+    front.zOrder = 0;
+    yuki::windows::LegacySceneAdapter adapter;
+    const auto build = [&](std::vector<yuki::windows::NativeWindowSceneInput> windows) {
+        yuki::windows::WindowSceneCapture capture;
+        capture.health = yuki::SnapshotHealth::healthy;
+        capture.enumerationSucceeded = true;
+        capture.windows = std::move(windows);
+        return adapter.BuildSnapshot(
+            registry, yuki::windows::BuildWindowSceneSnapshot(registry, capture),
+            {}, POINT{}, false, 1);
+    };
+    const auto partial = build({front, rear});
+    const auto rearId = yuki::windows::MakeWindowTopCarrierId(rear.id, displayId);
+    std::vector<const yuki::CarrierSurface *> rearSpans;
+    for (const auto &carrier : partial.carriers)
+    {
+        if (carrier.id == rearId)
+            rearSpans.push_back(&carrier);
+    }
+    const auto support = FindWindowSnowSupport(partial, rear.id, displayId);
+    test.check(rearSpans.size() == 2U && support != nullptr &&
+                   support->physicalHorizontal == yuki::Range{100.0f, 900.0f} &&
+                   support->physicalTop == 300.0f &&
+                   std::all_of(rearSpans.begin(), rearSpans.end(), [](const auto *c) {
+                       return c->physicalHorizontal == yuki::Range{100.0f, 900.0f};
+                   }),
+               "partial occlusion retains one complete physical outline across both visible carriers");
+    front.desktopBoundsPixels.bottom = 299.0f;
+    const auto narrowGap = build({front, rear});
+    test.check(std::any_of(narrowGap.carriers.begin(), narrowGap.carriers.end(),
+                          [rearId](const auto &carrier) {
+                              return carrier.id == rearId &&
+                                  carrier.bounds.left == 300.0f &&
+                                  carrier.bounds.right == 700.0f &&
+                                  carrier.visibleHeightLimit == 1.0f;
+                          }),
+               "one-DIP clearance survives adaptation for exact snow clipping");
+    rear.motionActive = true;
+    const auto moving = build({front, rear});
+    const auto movingSupport = FindWindowSnowSupport(moving, rear.id, displayId);
+    test.check(movingSupport != nullptr && movingSupport->motionActive &&
+                   movingSupport->state == yuki::WindowSnowSupportState::ineligible &&
+                   movingSupport->physicalHorizontal == yuki::Range{100.0f, 900.0f} &&
+                   CountCarrierId(moving, rearId) == 0U,
+               "explicit native motion reaches an ineligible support fact and suppresses landing carriers");
+    rear.motionActive = false;
+    const auto stable = build({rear});
+    const auto stableSupport = FindWindowSnowSupport(stable, rear.id, displayId);
+    test.check(stableSupport != nullptr && !stableSupport->motionActive &&
+                   stableSupport->state == yuki::WindowSnowSupportState::eligibleVisible &&
+                   CountCarrierId(stable, rearId) == 1U,
+               "stationary confirmation restores the same carrier identity");
+
+    yuki::WindowFragment clipped;
+    clipped.id = rear.id;
+    clipped.displayId = displayId;
+    clipped.frameLocal = rear.desktopBoundsPixels;
+    clipped.coverageLocal = clipped.frameLocal;
+    clipped.hasPhysicalTopEdge = true;
+    clipped.visibleTopSpans = {{{0.0f, 1000.0f}, 17.0f}};
+    yuki::DisplayWindowScene displayScene;
+    displayScene.id = displayId;
+    displayScene.fragments = {clipped};
+    yuki::WindowSceneSnapshot oldSpanScene;
+    oldSpanScene.health = yuki::SnapshotHealth::healthy;
+    oldSpanScene.activeWindowIds = {rear.id};
+    oldSpanScene.displays = {displayScene};
+    const auto clippedSnapshot = adapter.BuildSnapshot(
+        registry, oldSpanScene, {}, POINT{}, false, 2);
+    const auto clippedCarrier = std::find_if(
+        clippedSnapshot.carriers.begin(), clippedSnapshot.carriers.end(),
+        [rearId](const auto &carrier) { return carrier.id == rearId; });
+    test.check(clippedCarrier != clippedSnapshot.carriers.end() &&
+                   clippedCarrier->bounds.left == 100.0f &&
+                   clippedCarrier->bounds.right == 900.0f &&
+                   clippedCarrier->visibleHeightLimit == 17.0f,
+               "legacy wide spans are clipped to the physical owner edge before publication");
+
+    // Regression: Windows 11 Snap Layouts / layered / tool / transparent overlays
+    // spanning the upper screen during a window drag must NEVER enter windowOverhangs
+    // (which drive DreamySnowRenderer's window cutout masks), while real opaque
+    // application windows keep their windowOverhangs mask smoothly even during drag.
+    yuki::windows::NativeWindowSceneInput snapBarOverlay;
+    snapBarOverlay.id = {309};
+    snapBarOverlay.desktopBoundsPixels = {0.0f, 0.0f, 1000.0f, 420.0f};
+    snapBarOverlay.zOrder = 0;
+    snapBarOverlay.role = yuki::WindowRole::tool;
+    snapBarOverlay.occludesSnow = true;
+    snapBarOverlay.canCarrySnow = false;
+    snapBarOverlay.participatesInWindowMode = false;
+    snapBarOverlay.accuracy = yuki::GeometryAccuracy::approximate;
+    snapBarOverlay.approximationReason =
+        yuki::ApproximationReason::toolWindow |
+        yuki::ApproximationReason::layered;
+
+    yuki::windows::NativeWindowSceneInput draggedApp = rear;
+    draggedApp.motionActive = true;
+    draggedApp.zOrder = 1;
+
+    const auto dragWithSnapBar = build({snapBarOverlay, draggedApp});
+    const bool snapBarMasked = std::any_of(
+        dragWithSnapBar.windowOverhangs.begin(),
+        dragWithSnapBar.windowOverhangs.end(),
+        [&snapBarOverlay](const yuki::WindowOverhangRect &ov) {
+            return ov.windowId == snapBarOverlay.id;
+        });
+    const bool draggedAppMasked = std::any_of(
+        dragWithSnapBar.windowOverhangs.begin(),
+        dragWithSnapBar.windowOverhangs.end(),
+        [&draggedApp](const yuki::WindowOverhangRect &ov) {
+            return ov.windowId == draggedApp.id;
+        });
+    test.check(!snapBarMasked && draggedAppMasked,
+               "top-of-screen Snap Bar / non-application overlays never mask upper-screen snow while real dragged app windows stay masked");
+}
+
+void TestMultiMonitorFullscreenAndPowerPolicy(TestContext &test)
+{
+    yuki::WindowSceneSnapshot dualScene{};
+    dualScene.health = yuki::SnapshotHealth::healthy;
+
+    yuki::DisplayWindowScene primaryFs{};
+    primaryFs.id   = yuki::DisplayId{1};
+    primaryFs.mode = yuki::DisplaySceneMode::fullscreenGround;
+
+    yuki::DisplayWindowScene secondaryNormal{};
+    secondaryNormal.id   = yuki::DisplayId{2};
+    secondaryNormal.mode = yuki::DisplaySceneMode::normal;
+
+    dualScene.displays = {primaryFs, secondaryNormal};
+
+    test.check(yuki::windows::IsDisplayFullscreenSuppressed(
+                   yuki::DisplayId{1}, dualScene, true) &&
+                   !yuki::windows::IsDisplayFullscreenSuppressed(
+                       yuki::DisplayId{2}, dualScene, true),
+               "multi-monitor fullscreen suppresses only the fullscreen display while secondary monitor keeps snowing");
+
+    yuki::windows::RuntimeSuspendInputs activeDual{};
+    test.check(!yuki::windows::ShouldSuspendSnowSimulation(dualScene, activeDual) &&
+                   !yuki::windows::ShouldIdleMainLoopCadence(dualScene, activeDual),
+               "simulation and 60fps cadence stay active when at least one monitor is not fullscreen");
+
+    test.check(!yuki::windows::IsDisplayFullscreenSuppressed(
+                   yuki::DisplayId{1}, dualScene, false),
+               "disabling pauseOnFullscreen allows snow over fullscreen displays");
+
+    dualScene.displays[1].mode       = yuki::DisplaySceneMode::fullscreenGround;
+    activeDual.allSuppressedCleared = false;
+    test.check(yuki::windows::ShouldSuspendSnowSimulation(dualScene, activeDual) &&
+                   !yuki::windows::ShouldIdleMainLoopCadence(dualScene, activeDual),
+               "when all monitors enter fullscreen, cadence runs one clear pass before sleeping");
+
+    activeDual.allSuppressedCleared = true;
+    test.check(yuki::windows::ShouldIdleMainLoopCadence(dualScene, activeDual),
+               "once all fullscreen overlays are cleared, main loop drops to zero-power idle cadence");
+
+    dualScene.displays[0].mode = yuki::DisplaySceneMode::normal;
+    dualScene.displays[1].mode = yuki::DisplaySceneMode::normal;
+    yuki::windows::RuntimeSuspendInputs lockedInputs{};
+    lockedInputs.sessionLocked = true;
+    test.check(yuki::windows::ShouldSuspendSnowSimulation(dualScene, lockedInputs) &&
+                   yuki::windows::ShouldIdleMainLoopCadence(dualScene, lockedInputs),
+               "session lock immediately suspends simulation and idles cadence");
+
+    yuki::windows::RuntimeSuspendInputs sleepInputs{};
+    sleepInputs.displayPoweredOff = true;
+    test.check(yuki::windows::ShouldSuspendSnowSimulation(dualScene, sleepInputs) &&
+                   yuki::windows::ShouldIdleMainLoopCadence(dualScene, sleepInputs),
+               "display power-off immediately suspends simulation and idles cadence");
+}
+
 int main()
 {
     TestContext test;
+    TestPhysicalSupportAndMotion(test);
+    TestMultiMonitorFullscreenAndPowerPolicy(test);
 
     yuki::windows::DisplayRegistry registry;
     const auto secondary = MakeDisplay(
@@ -1016,6 +1205,38 @@ int main()
                "system CarrierId remains stable when its rectangle moves");
     test.check(CountCarrierId(moved, windowCarrier) == 2U,
                "window CarrierId remains stable across complete scene rebuilds");
+
+    const auto vCurrent = yuki::windows::ParseSemanticVersion("v2.2.0");
+    const auto vHigher  = yuki::windows::ParseSemanticVersion("V2.3");
+    const auto vPatch   = yuki::windows::ParseSemanticVersion("2.2.1-beta");
+    const auto vInvalid = yuki::windows::ParseSemanticVersion("latest");
+    test.check(vCurrent.has_value() && vHigher.has_value() &&
+                   vPatch.has_value() && !vInvalid.has_value() &&
+                   *vCurrent == yuki::windows::SemanticVersion{2, 2, 0} &&
+                   *vHigher == yuki::windows::SemanticVersion{2, 3, 0} &&
+                   *vPatch > *vCurrent && *vHigher > *vPatch,
+               "ParseSemanticVersion handles v/V prefixes, 2-part tags, and three-way SemVer ordering");
+
+    constexpr std::string_view kGiteeReleaseJson =
+        R"({"id":1024,"tag_name":"v2.3.0","target_commitish":"master","name":"Yuki v2.3.0","body":"1. Taskbar minimize\r\n2. Dual-source update"})";
+    const auto giteeParsed =
+        yuki::windows::ParseReleaseJsonPayload(kGiteeReleaseJson);
+    test.check(giteeParsed.has_value() && giteeParsed->tagName == "v2.3.0" &&
+                   giteeParsed->version > *vCurrent &&
+                   giteeParsed->htmlUrl.empty() &&
+                   giteeParsed->notes == "1. Taskbar minimize\n2. Dual-source update",
+               "ParseReleaseJsonPayload extracts Gitee API v5 release fields and unescapes CRLF notes");
+
+    constexpr std::string_view kGitHubReleaseJson =
+        R"({"html_url":"https://github.com/kisaramei/Yuki/releases/tag/v2.4.1","tag_name":"v2.4.1","name":"Release 2.4.1","body":"Zero-CRT portable release"})";
+    const auto githubParsed =
+        yuki::windows::ParseReleaseJsonPayload(kGitHubReleaseJson);
+    test.check(githubParsed.has_value() &&
+                   githubParsed->version ==
+                       yuki::windows::SemanticVersion{2, 4, 1} &&
+                   githubParsed->htmlUrl ==
+                       "https://github.com/kisaramei/Yuki/releases/tag/v2.4.1",
+               "ParseReleaseJsonPayload extracts GitHub REST API html_url and tag_name");
 
     return test.finish();
 }

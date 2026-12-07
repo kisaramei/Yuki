@@ -1,15 +1,18 @@
 # M4.4 交接记录：按窗口/显示器精确承雪状态
 
+> 当前路线更新（2026-10-02）：用户明确否定连续白色雪面，当前只做 [独立颗粒体积碰撞与堆积验证](../tools/grain-prototype/README.md)，颗粒视觉尚未获得用户认可。高度场 ADR 0004、旧 R0–R4 及下文后续规划均保留为历史；本文 checkpoint、实现和验收数据不改写。有效目标见 [PROJECT_PLAN.md 顶部](PROJECT_PLAN.md)。
+
 > 日期：2026-08-19
 > 基线：`6171d1e2e6a6b9465627f5dbde2a0b40ba3c84c3`（M4.3 checkpoint）
 > M4.4 checkpoint：`7fad8a0449165338bcf4d1e0d5033596ff4446a9`（`M4.4: track per-display window snow support`）
-> 范围：修复 Window carrier 缺席原因的 P1 推断错误，建立精确 `(WindowId, DisplayId)` 四态与原子 LKG 语义；该 checkpoint 正式封板 M4，不包含 M5 实现
+> 范围：修复 Window carrier 缺席原因的 P1 推断错误，建立精确 `(WindowId, DisplayId)` 四态与原子 LKG 语义；该 checkpoint 正式封板 M4
+> 后续决策：2026-08-29 起以 `codex/m4-polish` 为产品补全分支；旧 M5/M6 连续雪堆路线取消，当前活动需求以 `PROJECT_PLAN.md` 为准
 
 ## 1. 当前结论
 
 M4.3 已在基线提交完成 checkpoint，其自动化、Release soak、任务栏转换和用户视觉证据继续完整保存在 `docs/evidence/M4_3_ACCEPTANCE.md`。后续代码审阅发现一个新的 P1：M4.3 仍通过“这个 `WindowId` 在整个场景是否存在任意 Carrier”和每屏 broad suppression 反推某一块屏为什么没有 Window carrier。该推断不是 `(WindowId, DisplayId)` 级事实，会在跨屏窗口、真实 eligibility 丧失和捕获失败之间混淆生命周期。
 
-M4.4 已改为显式四态支持事实，并增加相应回归测试。最终三工具链 configure + clean-first build、CTest、直接测试、真实 HWND fixture、ContractTest、Release scene probe 与 60 秒 Release soak 均已通过，且生成了新的可追溯 Release 产物。M4.4 功能/自动验收 PASS，没有技术阻断；checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板，M5 可以开始。
+M4.4 已改为显式四态支持事实，并增加相应回归测试。最终三工具链 configure + clean-first build、CTest、直接测试、真实 HWND fixture、ContractTest、Release scene probe 与 60 秒 Release soak 均已通过，且生成了新的可追溯 Release 产物。M4.4 功能/自动验收 PASS，没有技术阻断；checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建，M4 正式封板。2026-08-29 的新产品决策不再进入旧 M5/M6，而是从该 checkpoint 开始完成拖窗行为、产品外壳、性能可靠性和发布工程。
 
 ## 2. P1 根因
 
@@ -113,4 +116,4 @@ M4.3 checkpoint `6171d1e` 仍是真实提交；其三工具链、fixture、Relea
 
 M4.4 不要求重跑 M3 A-F。副屏 fullscreen popup、虚拟桌面、Explorer restart、3/4 屏和 4K 仍是此前未执行的人工覆盖；除非本轮实际完成并记录，否则不得写成已验证。
 
-M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建；该 checkpoint 创建后工作区为干净状态。M4 正式封板，M5 可以开始。副屏 fullscreen popup、虚拟桌面、Explorer restart、3/4 屏和 4K 仍为非阻断、未执行的人工覆盖，不得写成已验证。
+M4.4 checkpoint `7fad8a0449165338bcf4d1e0d5033596ff4446a9` 已创建；该 checkpoint 创建后工作区为干净状态。M4 正式封板，并成为 `codex/m4-polish` 的代码基线。副屏 fullscreen popup、虚拟桌面、Explorer restart、3/4 屏和 4K 仍为非阻断、未执行的人工覆盖，不得写成已验证。

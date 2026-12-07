@@ -111,10 +111,11 @@ constexpr std::uint64_t kGroundDomain    = 0x47524F554E440003ULL;
         return std::nullopt;
     }
 
-    const SceneUnit left = std::clamp(
-        span.horizontal.begin, 0.0f, display.logicalSize.width);
-    const SceneUnit right = std::clamp(
-        span.horizontal.end, 0.0f, display.logicalSize.width);
+    const SceneUnit left = std::max({span.horizontal.begin,
+                                     fragment.frameLocal.left, 0.0f});
+    const SceneUnit right = std::min({span.horizontal.end,
+                                      fragment.frameLocal.right,
+                                      display.logicalSize.width});
     const SceneUnit top = fragment.frameLocal.top;
     const SceneUnit bottom = std::nextafter(
         top, display.logicalSize.height);
@@ -161,7 +162,7 @@ constexpr std::uint64_t kGroundDomain    = 0x47524F554E440003ULL;
     // Eligibility is a per-window/per-display native fact. It deliberately
     // wins over a broad fullscreen suppression policy so a layered, tool, or
     // shaped window cannot keep previously landed snow dormant forever.
-    if (!HasSnowEligiblePhysicalTop(display, fragment))
+    if (fragment.motionActive || !HasSnowEligiblePhysicalTop(display, fragment))
         return WindowSnowSupportState::ineligible;
 
     if (displayScene.mode == DisplaySceneMode::fullscreenGround)
@@ -227,10 +228,11 @@ void NormalizeWindowSnowSupports(DesktopSnapshot &snapshot)
             unique.back().windowId == support.windowId &&
             unique.back().displayId == support.displayId)
         {
-            if (WindowSnowSupportPriority(support.state) >
+            if (support.motionActive ||
+                WindowSnowSupportPriority(support.state) >
                 WindowSnowSupportPriority(unique.back().state))
             {
-                unique.back().state = support.state;
+                unique.back() = support;
             }
             continue;
         }
@@ -312,7 +314,8 @@ void AppendWindowTopCarriers(DesktopSnapshot          &snapshot,
 
     for (const WindowFragment &fragment : displayScene.fragments)
     {
-        if (!HasPublishableWindowTopCarrier(display, fragment))
+        if (fragment.motionActive ||
+            !HasPublishableWindowTopCarrier(display, fragment))
             continue;
 
         const CarrierId carrierId =
@@ -332,7 +335,12 @@ void AppendWindowTopCarriers(DesktopSnapshot          &snapshot,
                  display.id,
                  *bounds,
                  true,
-                 fragment.id});
+                 fragment.id,
+                 {std::clamp(fragment.frameLocal.left,
+                             0.0f, display.logicalSize.width),
+                  std::clamp(fragment.frameLocal.right,
+                             0.0f, display.logicalSize.width)},
+                 span.visibleHeightLimit});
         }
     }
 }
@@ -430,6 +438,7 @@ std::vector<WindowSceneInput> ProjectNativeWindowScene(
             local.workspaceHidden = native.workspaceHidden;
             local.occludesSnow = native.occludesSnow;
             local.canCarrySnow = native.canCarrySnow;
+            local.motionActive = native.motionActive;
             local.participatesInWindowMode =
                 native.participatesInWindowMode;
             local.foreground = native.foreground;
@@ -603,7 +612,13 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
                      display.id,
                      ClassifyWindowSnowSupport(display,
                                                *displayScene,
-                                               fragment)});
+                                               fragment),
+                     fragment.motionActive,
+                     {std::clamp(fragment.frameLocal.left,
+                                 0.0f, display.logicalSize.width),
+                      std::clamp(fragment.frameLocal.right,
+                                 0.0f, display.logicalSize.width)},
+                     fragment.frameLocal.top});
             }
         }
         if (!groundFallback &&
@@ -617,6 +632,25 @@ DesktopSnapshot LegacySceneAdapter::BuildSnapshot(
                                  systemObstacles,
                                  false);
             AppendWindowTopCarriers(snapshot, display, *displayScene);
+            for (const WindowFragment &fragment : displayScene->fragments)
+            {
+                // Only genuine opaque rectangular application windows may cut out
+                // airborne snow or shield ground. Transparent/layered/tool/SnapBar
+                // overlays (canCarrySnow == false) must never mask out upper-screen
+                // snow during window drags, while real application windows remain
+                // smoothly masked even while moving.
+                if (fragment.id.value == 0U ||
+                    !(fragment.displayId == display.id) ||
+                    !fragment.occludesSnow || !fragment.canCarrySnow ||
+                    fragment.role != WindowRole::application ||
+                    !isFinite(fragment.coverageLocal) ||
+                    fragment.coverageLocal.empty())
+                {
+                    continue;
+                }
+                snapshot.windowOverhangs.push_back(
+                    {fragment.id, display.id, fragment.coverageLocal});
+            }
         }
         else if (!groundFallback &&
                  displayScene->mode == DisplaySceneMode::fullscreenGround)

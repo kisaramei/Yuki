@@ -306,6 +306,59 @@ void TestPerDisplaySnowSupportFacts()
     Expect(scene.windowStates.empty() && scene.windowSnowSupports.empty(),
            "tracker reset clears exact snow-support LKG with identity history");
 }
+
+void TestMotionAndPhysicalGeometry()
+{
+    using State = yuki::WindowSnowSupportState;
+    yuki::SceneTracker tracker;
+    const yuki::WindowSnowSupportSnapshot stationary{
+        {80}, {1}, State::eligibleVisible, false, {10.0f, 90.0f}, 30.0f};
+    auto input = Snapshot(1, true,
+                          {{{80}, yuki::WindowPresence::active}}, {stationary});
+    input.carriers.push_back(
+        {{8}, {1}, {10.0f, 30.0f, 40.0f, 30.001f}, true,
+         {80}, {10.0f, 90.0f}, 1.0f});
+    auto scene = tracker.reconcile(input);
+    Expect(FindSupport(scene, 80, 1) != nullptr &&
+               *FindSupport(scene, 80, 1) == stationary &&
+               scene.carriers.front().physicalHorizontal ==
+                   yuki::Range{10.0f, 90.0f} &&
+               scene.carriers.front().visibleHeightLimit == 1.0f,
+           "tracker preserves physical support extent and per-span clipping height");
+    scene = tracker.reconcile(Snapshot(2, false, {}));
+    const auto failedStationary = FindSupport(scene, 80, 1);
+    Expect(failedStationary != nullptr && !failedStationary->motionActive &&
+               failedStationary->state == State::eligibleSuppressed &&
+               failedStationary->physicalHorizontal == stationary.physicalHorizontal,
+           "failed geometry capture preserves shape without inventing motion");
+    auto moving = stationary;
+    moving.state = State::ineligible;
+    moving.motionActive = true;
+    scene = tracker.reconcile(Snapshot(3, true,
+        {{{80}, yuki::WindowPresence::active}}, {moving}));
+    Expect(FindSupport(scene, 80, 1) != nullptr &&
+               *FindSupport(scene, 80, 1) == moving,
+           "explicit motion is propagated as ineligible rather than dormant");
+    scene = tracker.reconcile(Snapshot(4, false, {}));
+    Expect(FindSupport(scene, 80, 1) != nullptr &&
+               *FindSupport(scene, 80, 1) == moving,
+           "failed capture does not invent motion completion");
+    auto contradictory = stationary;
+    contradictory.motionActive = true;
+    scene = tracker.reconcile(Snapshot(5, true,
+        {{{80}, yuki::WindowPresence::active}}, {contradictory}));
+    Expect(!scene.windowObservationValid &&
+               *FindSupport(scene, 80, 1) == moving,
+           "a moving yet eligible support is rejected atomically");
+    scene = tracker.reconcile(Snapshot(6, true,
+        {{{80}, yuki::WindowPresence::active}}, {stationary}));
+    Expect(scene.windowObservationValid &&
+               *FindSupport(scene, 80, 1) == stationary,
+           "confirmed stationary support resumes after native settling");
+    const yuki::WindowSnowSupportSnapshot legacy{{1}, {1}, State::eligibleVisible};
+    Expect(legacy == legacy,
+           "unspecified legacy physical geometry retains reflexive equality");
+}
 }  // namespace
 
 int main()
@@ -314,6 +367,7 @@ int main()
     TestNormalizationResetAndCapacity();
     TestDeterministicReplay();
     TestPerDisplaySnowSupportFacts();
+    TestMotionAndPhysicalGeometry();
     if (g_failures != 0)
     {
         std::cerr << "FAILED: " << g_failures << " of " << g_checks

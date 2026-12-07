@@ -1,14 +1,20 @@
-﻿// Main.cpp : 定义应用程序的入口点。
+// Main.cpp : 定义应用程序的入口点。
 
 #include "framework.h"
 #include "snow.h"
+#include "AppSettings.h"
 #include "D2DParticleRenderer.h"
 #include "DisplayRefreshRetry.h"
 #include "DisplayRegistry.h"
+#include "DreamySnowRenderer.h"
+#include "FullscreenPausePolicy.h"
 #include "LegacySceneAdapter.h"
 #include "TaskbarSceneReadiness.h"
+#include "ThemeConsoleWindow.h"
+#include "UpdateChecker.h"
 #include "WindowSceneProvider.h"
 #include "yuki/config/SnowConfig.h"
+#include "yuki/dreamy/DreamySnowEngine.h"
 #include "yuki/scene/SceneTracker.h"
 #include "yuki/scene/WindowScene.h"
 #include "yuki/simulation/FixedStepScheduler.h"
@@ -17,8 +23,10 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -35,18 +43,23 @@
 #include <vector>
 
 #pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "wtsapi32.lib")
 
 // --- 托盘图标相关的定义 ---
-#define WM_TRAYICON      (WM_USER + 1)  // 自定义消息 ID
-#define ID_TRAY_ICON     1001           // 图标 ID
-#define IDM_TRAY_EXIT    1002           // 菜单：退出
-#define IDT_TIMER_SNOW   1004           // 雪花刷新定时器
+#define WM_TRAYICON             (WM_USER + 1)
+#define WM_OPEN_SETTINGS_REMOTE (WM_USER + 2)
+#define ID_TRAY_ICON            1001
+#define IDM_TRAY_EXIT           1002
+#define IDT_TIMER_SNOW          1004
 #define IDT_TIMER_DISPLAY_RETRY 1005
-#define IDT_TIMER_WINDOW_SCENE 1006
+#define IDT_TIMER_WINDOW_SCENE  1006
 
 using SteadyClock = std::chrono::steady_clock;
 
@@ -72,9 +85,13 @@ NOTIFYICONDATA g_nid = {};  // --- 露露叶新增：托盘图标数据结构 --
 
 struct OverlayWindow
 {
-    yuki::DisplayId                         displayId;
-    HWND                                    window = nullptr;
-    yuki::windows::D2DParticleRenderer      renderer;
+    yuki::DisplayId                    displayId;
+    HWND                               window = nullptr;
+    yuki::windows::D2DParticleRenderer renderer;
+    yuki::RenderFrame                  frame;
+    yuki::windows::DreamySnowRenderer  dreamyRenderer;
+    yuki::DreamyRenderFrame            dreamyFrame;
+    bool                               suppressedCleared = false;
 };
 
 yuki::windows::DisplayRegistry              g_displayRegistry;
@@ -99,12 +116,19 @@ yuki::windows::TaskbarEventRefreshGate        g_taskbarEventRefreshGate;
 
 struct AppOptions
 {
-    bool          hasRandomSeed = false;
-    std::uint32_t randomSeed    = 0;
-    std::uint32_t soakSeconds   = 0;
+    bool          hasRandomSeed      = false;
+    std::uint32_t randomSeed         = 0;
+    std::uint32_t soakSeconds        = 0;
     bool          showM3DebugOverlay = false;
+    bool          legacySnow         = false;
+    bool          silentStart        = false;
+    std::uint32_t quitAfterSeconds   = 0;
 
-    bool IsM1Soak() const { return soakSeconds > 0; }
+    [[nodiscard]] bool IsM1Soak() const noexcept { return soakSeconds > 0; }
+    [[nodiscard]] bool useDreamyMode() const noexcept
+    {
+        return !IsM1Soak() && !legacySnow;
+    }
 };
 
 struct FrameStatistics
@@ -118,7 +142,19 @@ struct FrameStatistics
     ULONGLONG     maximumTickMs   = 0;
 };
 
-AppOptions     g_appOptions;
+AppOptions                 g_appOptions;
+yuki::DreamySnowEngine     g_dreamyEngine;
+yuki::windows::AppSettings g_appSettings;
+yuki::windows::AppSettings g_savedSettingsBaseline;
+std::filesystem::path             g_settingsPath;
+yuki::windows::ThemeConsoleWindow g_themeConsole;
+yuki::windows::AsyncUpdateCoordinator g_updateCoordinator;
+bool                              g_sessionLocked        = false;
+bool                       g_displayPoweredOff    = false;
+bool                       g_wtsSessionRegistered = false;
+HPOWERNOTIFY               g_displayPowerNotify   = nullptr;
+UINT                       g_taskbarCreatedMessage = 0;
+HANDLE                     g_singleInstanceMutex   = nullptr;
 FrameStatistics g_frameStatistics;
 HANDLE         g_logFile       = INVALID_HANDLE_VALUE;
 std::uint64_t  g_logBytes      = 0;
@@ -244,17 +280,25 @@ void    CleanupWindowResources(HWND window);
 constexpr wchar_t kOverlayWindowClass[] = L"YukiDisplayOverlayClass";
 constexpr UINT WM_REFRESH_DISPLAYS = WM_APP + 42;
 constexpr UINT WM_WINDOW_SCENE_DIRTY = WM_APP + 43;
+constexpr UINT WM_APP_UPDATE_RESULT = WM_APP + 44;
 
 // 全局设置状态
 HWND  g_hSettingsDlg            = nullptr;  // 记录设置窗口是不是开着
-int   g_snowCount               = 1000;     // 记住当前的雪量
-float g_snowSpeed               = 1.0f;     // 记住当前的速度
-float g_snowWind                = 0.0f;     // 记住当前的风力
-bool  g_bEnableMouseInteraction = false;    // 交互功能开关，默认关闭
+int   g_snowCount               = 1000;     // 兼容 M1 soak 计数
+float g_snowSpeed               = 1.0f;
+float g_snowWind                = 0.15f;
+bool  g_bEnableMouseInteraction = true;     // 默认开启鼠标交互
 
 namespace
 {
 constexpr std::uint64_t kMaximumLogBytes = 1024 * 1024;
+
+void ResetFrameClock() noexcept
+{
+    g_previousFrameTime    = SteadyClock::now();
+    g_hasPreviousFrameTime = true;
+    g_fixedStepScheduler.reset();
+}
 
 [[nodiscard]] bool WindowSceneSnapshotIsCoherent() noexcept;
 
@@ -1636,6 +1680,28 @@ bool ParseOptions()
             continue;
         }
 
+        if (std::wcscmp(arguments[i], L"--legacy-snow") == 0)
+        {
+            g_appOptions.legacySnow = true;
+            continue;
+        }
+
+        if (std::wcscmp(arguments[i], L"--silent") == 0 ||
+            std::wcscmp(arguments[i], L"--autostart") == 0)
+        {
+            g_appOptions.silentStart = true;
+            continue;
+        }
+
+        value = ReadOptionValue(argumentCount, arguments, i, L"--quit-after");
+        if (value)
+        {
+            if (!TryParseUnsigned(value, &g_appOptions.quitAfterSeconds) ||
+                g_appOptions.quitAfterSeconds == 0)
+                valid = false;
+            continue;
+        }
+
         valid = false;
     }
 
@@ -1651,7 +1717,10 @@ bool ParseOptions()
 void DiscardDeviceResources()
 {
     for (const auto &overlay : g_overlays)
+    {
         overlay->renderer.DiscardDeviceResources();
+        overlay->dreamyRenderer.DiscardDeviceResources();
+    }
 }
 
 void DiscardAllGraphicsResources()
@@ -1659,15 +1728,84 @@ void DiscardAllGraphicsResources()
     DestroyAllOverlays();
 }
 
+[[nodiscard]] bool AreAllFullscreenOverlaysCleared() noexcept
+{
+    for (const auto &overlay : g_overlays)
+    {
+        if (yuki::windows::IsDisplayFullscreenSuppressed(
+                overlay->displayId,
+                g_windowSceneSnapshot,
+                g_appSettings.pauseOnFullscreen) &&
+            !overlay->suppressedCleared)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] yuki::windows::RuntimeSuspendInputs MakeRuntimeSuspendInputs() noexcept
+{
+    yuki::windows::RuntimeSuspendInputs inputs{};
+    inputs.userPaused               = g_appSettings.paused;
+    inputs.pauseOnFullscreenEnabled = g_appSettings.pauseOnFullscreen;
+    inputs.sessionLocked            = g_sessionLocked;
+    inputs.displayPoweredOff        = g_displayPoweredOff;
+    inputs.allSuppressedCleared     = AreAllFullscreenOverlaysCleared();
+    return inputs;
+}
+
 HRESULT RenderOverlays()
 {
     HRESULT firstFailure = S_OK;
     for (const auto &overlay : g_overlays)
     {
-        yuki::RenderFrame frame =
-            g_simulation.buildRenderFrame(overlay->displayId);
-        frame.showDisplayDebugOverlay = g_appOptions.showM3DebugOverlay;
-        const HRESULT result = overlay->renderer.Render(overlay->window, frame);
+        if (g_appOptions.useDreamyMode())
+        {
+            const bool suppressed =
+                yuki::windows::IsDisplayFullscreenSuppressed(
+                    overlay->displayId,
+                    g_windowSceneSnapshot,
+                    g_appSettings.pauseOnFullscreen);
+            if (suppressed)
+            {
+                if (!overlay->suppressedCleared)
+                {
+                    overlay->dreamyFrame = {};
+                    for (const auto &disp : g_trackedScene.displays)
+                    {
+                        if (disp.id == overlay->displayId)
+                        {
+                            overlay->dreamyFrame.logicalSize = disp.logicalSize;
+                            break;
+                        }
+                    }
+                    const HRESULT clearHr = overlay->dreamyRenderer.Render(
+                        overlay->window, overlay->dreamyFrame);
+                    if (SUCCEEDED(clearHr))
+                        overlay->suppressedCleared = true;
+                    else if (SUCCEEDED(firstFailure))
+                        firstFailure = clearHr;
+                }
+                continue;
+            }
+
+            overlay->suppressedCleared = false;
+            g_dreamyEngine.buildRenderFrame(overlay->displayId,
+                                            overlay->dreamyFrame);
+            overlay->dreamyFrame.showDisplayDebugOverlay =
+                g_appOptions.showM3DebugOverlay;
+            const HRESULT result = overlay->dreamyRenderer.Render(
+                overlay->window, overlay->dreamyFrame);
+            if (FAILED(result) && SUCCEEDED(firstFailure))
+                firstFailure = result;
+            continue;
+        }
+
+        overlay->frame = g_simulation.buildRenderFrame(overlay->displayId);
+        overlay->frame.showDisplayDebugOverlay = g_appOptions.showM3DebugOverlay;
+        const HRESULT result = overlay->renderer.Render(overlay->window,
+                                                        overlay->frame);
         if (FAILED(result) && SUCCEEDED(firstFailure))
             firstFailure = result;
     }
@@ -1700,6 +1838,12 @@ bool AllOverlayResourcesActive()
         return false;
     for (const auto &overlay : g_overlays)
     {
+        if (g_appOptions.useDreamyMode())
+        {
+            if (!overlay->dreamyRenderer.GetStats().active)
+                return false;
+            continue;
+        }
         const auto stats = overlay->renderer.GetStats();
         if (!stats.factoryActive || !stats.renderTargetActive ||
             !stats.bitmapActive)
@@ -2024,6 +2168,7 @@ void DestroyAllOverlays()
     for (auto &overlay : g_overlays)
     {
         overlay->renderer.DiscardAllResources();
+        overlay->dreamyRenderer.DiscardAllResources();
         const auto stats = overlay->renderer.GetStats();
         if (overlay->window && IsWindow(overlay->window))
         {
@@ -2049,16 +2194,18 @@ void DestroyAllOverlays()
 
 void ApplySnowConfig()
 {
+    g_appSettings.snow = yuki::normalizeDreamySnowConfig(g_appSettings.snow);
+    g_dreamyEngine.setConfig(g_appSettings.snow);
+
     g_snowConfig.flakeCount = static_cast<std::uint32_t>(g_snowCount);
-    g_snowConfig.fallSpeedScale = g_snowSpeed;
-    g_snowConfig.windStrength = g_snowWind;
-    g_snowConfig.pointerInteractionEnabled = g_bEnableMouseInteraction;
+    g_snowConfig.fallSpeedScale = g_appSettings.snow.fallSpeedScale;
+    g_snowConfig.windStrength = g_appSettings.snow.windStrength;
+    g_snowConfig.pointerInteractionEnabled =
+        g_appSettings.snow.pointerInteractionEnabled;
     g_simulation.setConfig(g_snowConfig);
-    if (!g_snowConfig.pointerInteractionEnabled ||
-        g_snowConfig.flakeCount == 0)
+    if (!g_appSettings.snow.pointerInteractionEnabled &&
+        !g_snowConfig.pointerInteractionEnabled)
     {
-        // Movement sampled while input has no consumer must not be replayed
-        // after interaction or particles are enabled again.
         g_sceneTracker.consumePointerMovement();
     }
 }
@@ -2138,6 +2285,7 @@ CurrentIgnoredWindowTokens()
     };
     append(g_controllerWindow);
     append(g_hSettingsDlg);
+    append(g_themeConsole.hwnd());
     for (const auto &overlay : g_overlays)
         append(overlay->window);
     return ignored;
@@ -2186,13 +2334,18 @@ void PublishWindowSceneCapture(
     g_windowSceneWindowCount = capture.windows.size();
     g_windowSceneFragmentCount = fragmentCount;
     g_windowSceneVisibleSpanCount = spanCount;
+    const auto motionActiveCount = static_cast<std::size_t>(std::count_if(
+        capture.windows.begin(), capture.windows.end(),
+        [](const yuki::windows::NativeWindowSceneInput &window) {
+            return window.motionActive;
+        }));
 
     LogMessage(
         L"window_scene_capture session=%llu revision=%llu source=%ls "
         L"health=%ls enumeration=%u windows=%zu fragments=%zu spans=%zu "
         L"normal=%zu fullscreen_ground=%zu ground_fallback=%zu "
         L"workspace_capability=%ls workspace_hidden=%zu "
-        L"identity_bindings=%zu queued_hints=%zu hook_active=%u "
+        L"identity_bindings=%zu queued_hints=%zu hook_active=%u motion_active=%zu "
         L"elapsed_ms=%llu",
         static_cast<unsigned long long>(g_sessionToken),
         static_cast<unsigned long long>(capture.revision),
@@ -2215,6 +2368,7 @@ void PublishWindowSceneCapture(
             ? g_windowSceneProvider->queuedIdentityHintCount()
             : 0U,
         g_windowSceneHookActive ? 1u : 0u,
+        motionActiveCount,
         static_cast<unsigned long long>(elapsedMilliseconds));
 }
 
@@ -2541,7 +2695,10 @@ void ReconcileCurrentDesktop()
         pointer,
         pointerValid,
         timestamp));
-    g_simulation.reconcileDisplayTopology(g_trackedScene);
+    if (g_appOptions.useDreamyMode())
+        g_dreamyEngine.reconcileDisplayTopology(g_trackedScene);
+    else
+        g_simulation.reconcileDisplayTopology(g_trackedScene);
     g_sceneEpochVerified = true;
 }
 
@@ -2573,6 +2730,34 @@ void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
         g_frameStatistics.intervalStartMs = tick;
     if (tick - g_frameStatistics.intervalStartMs < 10000)
         return;
+
+    if (g_appOptions.useDreamyMode())
+    {
+        const yuki::DreamyEngineStats ds = g_dreamyEngine.stats();
+        const double avgMs =
+            g_frameStatistics.frameCount == 0
+                ? 0.0
+                : g_frameStatistics.totalWorkMs /
+                      static_cast<double>(g_frameStatistics.frameCount);
+        LogMessage(L"dreamy_stats frames=%llu work_avg_ms=%.3f work_max_ms=%.3f "
+                   L"displays=%zu airborne=%zu sand_grains=%zu roof_grains=%zu "
+                   L"avalanche=%zu paused=%u",
+                   static_cast<unsigned long long>(g_frameStatistics.frameCount),
+                   avgMs,
+                   g_frameStatistics.maximumWorkMs,
+                   ds.displayCount,
+                   ds.airborneFlakeCount,
+                   ds.sandGrainCount,
+                   ds.roofGrainCount,
+                   ds.avalancheCount,
+                   g_appSettings.paused ? 1u : 0u);
+        g_frameStatistics.frameCount      = 0;
+        g_frameStatistics.totalWorkMs     = 0.0;
+        g_frameStatistics.maximumWorkMs   = 0.0;
+        g_frameStatistics.maximumTickMs   = 0;
+        g_frameStatistics.intervalStartMs = tick;
+        return;
+    }
 
     const yuki::SimulationStats simulationStats = g_simulation.stats();
     const yuki::windows::D2DParticleRendererStats rendererStats =
@@ -2626,13 +2811,147 @@ void RecordFrame(HWND hWnd, double workMilliseconds, ULONGLONG tick)
 // ---------------------------------------------------------
 //  设置窗口的处理函数 (非模态版)
 // ---------------------------------------------------------
+void SyncSettingsDialogControls(HWND hDlg)
+{
+    const auto &s = g_appSettings.snow;
+    SendDlgItemMessageW(hDlg,
+                        IDC_COMBO_PALETTE,
+                        CB_SETCURSEL,
+                        static_cast<WPARAM>(s.palette),
+                        0);
+    const int densityPos =
+        std::clamp(static_cast<int>(std::lround(s.densityScale * 20.0f)), 0, 50);
+    const int speedPos =
+        std::clamp(static_cast<int>(std::lround(s.fallSpeedScale * 20.0f)), 5, 50);
+    const int windPos = std::clamp(
+        static_cast<int>(std::lround(s.windStrength * 10.0f)) + 20, 0, 40);
+    const int heightPos =
+        std::clamp(static_cast<int>(std::lround(s.maxPileHeightDip)), 8, 56);
+    const int crystalPos =
+        std::clamp(static_cast<int>(s.crystalCount), 0, 36);
+
+    SendDlgItemMessageW(hDlg, IDC_SLIDER_COUNT, TBM_SETPOS, TRUE, densityPos);
+    SendDlgItemMessageW(hDlg, IDC_SLIDER_SPEED, TBM_SETPOS, TRUE, speedPos);
+    SendDlgItemMessageW(hDlg, IDC_SLIDER_WIND, TBM_SETPOS, TRUE, windPos);
+    SendDlgItemMessageW(hDlg, IDC_SLIDER_HEIGHT, TBM_SETPOS, TRUE, heightPos);
+    SendDlgItemMessageW(hDlg, IDC_SLIDER_CRYSTALS, TBM_SETPOS, TRUE, crystalPos);
+
+    CheckDlgButton(hDlg,
+                   IDC_CHECK_MOUSE,
+                   s.pointerInteractionEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg,
+                   IDC_CHECK_ACCUM,
+                   s.accumulationEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hDlg,
+                   IDC_CHECK_MELT,
+                   s.bottomMeltEnabled ? BST_CHECKED : BST_UNCHECKED);
+
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%d%%", densityPos * 5);
+    SetDlgItemTextW(hDlg, IDC_LABEL_COUNT, buf);
+    swprintf_s(buf, L"%.2fx", static_cast<double>(speedPos) / 20.0);
+    SetDlgItemTextW(hDlg, IDC_LABEL_SPEED, buf);
+    swprintf_s(buf, L"%.1f", static_cast<double>(windPos - 20) / 10.0);
+    SetDlgItemTextW(hDlg, IDC_LABEL_WIND, buf);
+    swprintf_s(buf, L"%ddp", heightPos);
+    SetDlgItemTextW(hDlg, IDC_LABEL_HEIGHT, buf);
+    swprintf_s(buf, L"%d颗", crystalPos);
+    SetDlgItemTextW(hDlg, IDC_LABEL_CRYSTALS, buf);
+}
+
+void ReadSettingsDialogAndPreview(HWND hDlg)
+{
+    auto &s = g_appSettings.snow;
+    const LRESULT sel =
+        SendDlgItemMessageW(hDlg, IDC_COMBO_PALETTE, CB_GETCURSEL, 0, 0);
+    if (sel == 1)
+        s.palette = yuki::DreamyPalette::y2kDreamy;
+    else if (sel == 2)
+        s.palette = yuki::DreamyPalette::pureIce;
+    else if (sel == 3)
+        s.palette = yuki::DreamyPalette::warmGlow;
+    else
+        s.palette = yuki::DreamyPalette::twilightSnowscape;
+
+    const int densityPos = static_cast<int>(
+        SendDlgItemMessageW(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0));
+    const int speedPos = static_cast<int>(
+        SendDlgItemMessageW(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0));
+    const int windPos = static_cast<int>(
+        SendDlgItemMessageW(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0));
+    const int heightPos = static_cast<int>(
+        SendDlgItemMessageW(hDlg, IDC_SLIDER_HEIGHT, TBM_GETPOS, 0, 0));
+    const int crystalPos = static_cast<int>(
+        SendDlgItemMessageW(hDlg, IDC_SLIDER_CRYSTALS, TBM_GETPOS, 0, 0));
+
+    s.densityScale     = static_cast<float>(densityPos) / 20.0f;
+    s.fallSpeedScale   = static_cast<float>(speedPos) / 20.0f;
+    s.windStrength     = static_cast<float>(windPos - 20) / 10.0f;
+    s.maxPileHeightDip = static_cast<float>(std::clamp(heightPos, 8, 56));
+    s.crystalCount     = static_cast<std::uint32_t>(std::clamp(crystalPos, 0, 36));
+    s.pointerInteractionEnabled =
+        IsDlgButtonChecked(hDlg, IDC_CHECK_MOUSE) == BST_CHECKED;
+    s.accumulationEnabled =
+        IsDlgButtonChecked(hDlg, IDC_CHECK_ACCUM) == BST_CHECKED;
+    s.bottomMeltEnabled =
+        IsDlgButtonChecked(hDlg, IDC_CHECK_MELT) == BST_CHECKED;
+
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%d%%", densityPos * 5);
+    SetDlgItemTextW(hDlg, IDC_LABEL_COUNT, buf);
+    swprintf_s(buf, L"%.2fx", static_cast<double>(s.fallSpeedScale));
+    SetDlgItemTextW(hDlg, IDC_LABEL_SPEED, buf);
+    swprintf_s(buf, L"%.1f", static_cast<double>(s.windStrength));
+    SetDlgItemTextW(hDlg, IDC_LABEL_WIND, buf);
+    swprintf_s(buf, L"%ddp", static_cast<int>(std::lround(s.maxPileHeightDip)));
+    SetDlgItemTextW(hDlg, IDC_LABEL_HEIGHT, buf);
+    swprintf_s(buf, L"%u颗", s.crystalCount);
+    SetDlgItemTextW(hDlg, IDC_LABEL_CRYSTALS, buf);
+
+    ApplySnowConfig();
+}
+
+unsigned g_modalSnowTimerRefs = 0;
+bool     g_dlgSizeMoveTimer   = false;
+bool     g_dlgMenuTimer       = false;
+bool     g_dlgComboTimer      = false;
+bool     g_trayMenuTimer      = false;
+bool     g_aboutModalTimer    = false;
+bool     g_updateModalTimer   = false;
+
+void TriggerAsyncUpdateCheck(bool fromConsoleUi)
+{
+    if (!g_controllerWindow)
+        return;
+    (void)g_updateCoordinator.StartCheck(
+        g_controllerWindow, WM_APP_UPDATE_RESULT, fromConsoleUi);
+    g_themeConsole.NotifyUpdateChecking();
+}
+
+void SetModalSnowTimer(bool &slot, bool active) noexcept
+{
+    if (slot == active)
+        return;
+    slot = active;
+    if (!g_appOptions.useDreamyMode() || !g_controllerWindow)
+        return;
+    if (active)
+    {
+        if (g_modalSnowTimerRefs++ == 0U)
+            SetTimer(g_controllerWindow, IDT_TIMER_SNOW, 16, nullptr);
+    }
+    else if (g_modalSnowTimerRefs > 0U && --g_modalSnowTimerRefs == 0U)
+    {
+        KillTimer(g_controllerWindow, IDT_TIMER_SNOW);
+    }
+}
+
 INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
     UNREFERENCED_PARAMETER(lParam);
     switch (message)
     {
     case WM_INITDIALOG: {
-        // === 1. 窗口居中逻辑 (再也不用忍受左上角了) ===
         RECT rcOwner = {};
         RECT rcDlg   = {};
         if (GetWindowRect(GetDesktopWindow(), &rcOwner) &&
@@ -2641,183 +2960,121 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
             const int dlgW    = rcDlg.right - rcDlg.left;
             const int dlgH    = rcDlg.bottom - rcDlg.top;
             const int screenW = rcOwner.right - rcOwner.left;
-            const int screenH = rcOwner.bottom - rcOwner.top;
-            const int x       = (screenW - dlgW) / 2;
-            const int y       = (screenH - dlgH) / 2;
-            SetWindowPos(hDlg, HWND_TOP, x, y, 0, 0, SWP_NOSIZE);
+            const int screenH = rcOwner.bottom - rcDlg.top;
+            UNREFERENCED_PARAMETER(screenH);
+            const int fullH = rcOwner.bottom - rcOwner.top;
+            SetWindowPos(hDlg,
+                         HWND_TOP,
+                         (screenW - dlgW) / 2,
+                         (fullH - dlgH) / 2,
+                         0,
+                         0,
+                         SWP_NOSIZE);
         }
-        else
-        {
-            LogMessage(L"WARNING: settings window centering failed error=%lu",
-                       GetLastError());
-        }
 
-        // === 2. 初始化滑块范围 (更合理的范围) ===
+        SendDlgItemMessageW(hDlg,
+                            IDC_COMBO_PALETTE,
+                            CB_ADDSTRING,
+                            0,
+                            reinterpret_cast<LPARAM>(L"暮色漫雪 · 珠光羽晶 (默认)"));
+        SendDlgItemMessageW(hDlg,
+                            IDC_COMBO_PALETTE,
+                            CB_ADDSTRING,
+                            0,
+                            reinterpret_cast<LPARAM>(L"千禧梦幻 · 冰蓝粉紫"));
+        SendDlgItemMessageW(hDlg,
+                            IDC_COMBO_PALETTE,
+                            CB_ADDSTRING,
+                            0,
+                            reinterpret_cast<LPARAM>(L"清透纯冰 · 蓝白柔光"));
+        SendDlgItemMessageW(hDlg,
+                            IDC_COMBO_PALETTE,
+                            CB_ADDSTRING,
+                            0,
+                            reinterpret_cast<LPARAM>(L"冬日街灯 · 暖金柔光"));
 
-        // [雪量] 范围 0 ~ 20。每格代表 100 片。最大 2000 片。
-        SendDlgItemMessage(
-            hDlg, IDC_SLIDER_COUNT, TBM_SETRANGE, TRUE, MAKELPARAM(0, 20));
-
-        // [速度] 范围 1 ~ 30。代表 0.1x ~ 3.0x。之前是 50 太快了。
-        SendDlgItemMessage(
-            hDlg, IDC_SLIDER_SPEED, TBM_SETRANGE, TRUE, MAKELPARAM(1, 30));
-
-        // [风力] 范围 0 ~ 40。中间是 20。代表 -2.0 ~ +2.0。之前是 -5~+5
-        // 太大了。
-        SendDlgItemMessage(
+        SendDlgItemMessageW(
+            hDlg, IDC_SLIDER_COUNT, TBM_SETRANGE, TRUE, MAKELPARAM(0, 50));
+        SendDlgItemMessageW(
+            hDlg, IDC_SLIDER_SPEED, TBM_SETRANGE, TRUE, MAKELPARAM(5, 50));
+        SendDlgItemMessageW(
             hDlg, IDC_SLIDER_WIND, TBM_SETRANGE, TRUE, MAKELPARAM(0, 40));
+        SendDlgItemMessageW(
+            hDlg, IDC_SLIDER_HEIGHT, TBM_SETRANGE, TRUE, MAKELPARAM(8, 56));
+        SendDlgItemMessageW(
+            hDlg, IDC_SLIDER_CRYSTALS, TBM_SETRANGE, TRUE, MAKELPARAM(0, 36));
 
-        // === 3. 回显当前数据 (注意数学转换) ===
-
-        // 全局变量是 500，滑块位置应该是 500 / 100 = 5
-        SendDlgItemMessage(
-            hDlg, IDC_SLIDER_COUNT, TBM_SETPOS, TRUE, g_snowCount / 100);
-
-        // 速度: 1.0 -> 10
-        SendDlgItemMessage(
-            hDlg, IDC_SLIDER_SPEED, TBM_SETPOS, TRUE, (int)(g_snowSpeed * 10));
-
-        // 风力: 0.0 -> 20 (20是中间点)
-        SendDlgItemMessage(hDlg,
-                           IDC_SLIDER_WIND,
-                           TBM_SETPOS,
-                           TRUE,
-                           (int)(g_snowWind * 10 + 20));
-
-        // 回显鼠标交互开关状态
-        CheckDlgButton(hDlg,
-                       IDC_CHECK_MOUSE,
-                       g_bEnableMouseInteraction ? BST_CHECKED : BST_UNCHECKED);
-
-        // === 4. 更新文字显示 ===
-        wchar_t buf[32];
-        wsprintf(buf, L"%d", g_snowCount);  // 显示实际数量
-        SetDlgItemText(hDlg, IDC_LABEL_COUNT, buf);
-
-        swprintf_s(buf, L"%.1f x", g_snowSpeed);
-        SetDlgItemText(hDlg, IDC_LABEL_SPEED, buf);
-
-        swprintf_s(buf, L"%.1f", g_snowWind);
-        SetDlgItemText(hDlg, IDC_LABEL_WIND, buf);
-
+        g_savedSettingsBaseline = g_appSettings;
+        SyncSettingsDialogControls(hDlg);
         return (INT_PTR)TRUE;
     }
 
-    case WM_HSCROLL:  // 拖动滑块时
-    {
-        // 获取控件的“刻度值”
-        int countPos = static_cast<int>(
-            SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0));
-        int speedPos = static_cast<int>(
-            SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0));
-        int windPos = static_cast<int>(
-            SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0));
+    case WM_ENTERSIZEMOVE:
+        SetModalSnowTimer(g_dlgSizeMoveTimer, true);
+        break;
 
-        // === 数学转换 (刻度 -> 实际值) ===
-        int   realCount = countPos * 100;          // 1格 = 100片
-        float realSpeed = speedPos / 10.0f;        // 10 = 1.0x
-        float realWind  = (windPos - 20) / 10.0f;  // 20 = 0.0, 40 = 2.0
+    case WM_EXITSIZEMOVE:
+        SetModalSnowTimer(g_dlgSizeMoveTimer, false);
+        break;
 
-        // === 更新 UI 文字 ===
-        wchar_t buf[32];
-        wsprintf(buf, L"%d", realCount);
-        SetDlgItemText(hDlg, IDC_LABEL_COUNT, buf);
+    case WM_ENTERMENULOOP:
+        SetModalSnowTimer(g_dlgMenuTimer, true);
+        break;
 
-        swprintf_s(buf, L"%.1f x", realSpeed);
-        SetDlgItemText(hDlg, IDC_LABEL_SPEED, buf);
+    case WM_EXITMENULOOP:
+        SetModalSnowTimer(g_dlgMenuTimer, false);
+        break;
 
-        swprintf_s(buf, L"%.1f", realWind);
-        SetDlgItemText(hDlg, IDC_LABEL_WIND, buf);
-
-        // 实时预览解注这里：
-        // To enable live preview, assign these values to g_snowConfig and call
-        // g_simulation.setConfig(g_snowConfig).
-
+    case WM_HSCROLL:
+        ReadSettingsDialogAndPreview(hDlg);
         return (INT_PTR)TRUE;
-    }
 
     case WM_COMMAND: {
-        if (LOWORD(wParam) == IDC_BTN_RESET)
+        const WORD cmd  = LOWORD(wParam);
+        const WORD code = HIWORD(wParam);
+        if (cmd == IDC_COMBO_PALETTE)
         {
-            // 1. 恢复默认全局变量
-            g_snowCount               = 1000;
-            g_snowSpeed               = 1.0f;
-            g_snowWind                = 0.0f;
-            g_bEnableMouseInteraction = false;
-
-            // 2. 立即应用到引擎 (所见即所得)
-            ApplySnowConfig();
-
-            // 3. 刷新界面控件位置 (让滑块跳回去)
-            SendDlgItemMessage(hDlg,
-                               IDC_SLIDER_COUNT,
-                               TBM_SETPOS,
-                               TRUE,
-                               g_snowCount / 100);  // 500 -> 5
-            SendDlgItemMessage(hDlg,
-                               IDC_SLIDER_SPEED,
-                               TBM_SETPOS,
-                               TRUE,
-                               (int)(g_snowSpeed * 10));  // 1.0 -> 10
-            SendDlgItemMessage(hDlg,
-                               IDC_SLIDER_WIND,
-                               TBM_SETPOS,
-                               TRUE,
-                               (int)(g_snowWind * 10 + 20));  // 0.0 -> 20
-
-            CheckDlgButton(hDlg, IDC_CHECK_MOUSE, BST_UNCHECKED);
-
-            // 4. 刷新界面文字
-            wchar_t buf[32];
-
-            wsprintf(buf, L"%d", g_snowCount);
-            SetDlgItemText(hDlg, IDC_LABEL_COUNT, buf);
-
-            swprintf_s(buf, L"%.1f x", g_snowSpeed);
-            SetDlgItemText(hDlg, IDC_LABEL_SPEED, buf);
-
-            swprintf_s(buf, L"%.1f", g_snowWind);
-            SetDlgItemText(hDlg, IDC_LABEL_WIND, buf);
-
+            if (code == CBN_DROPDOWN)
+                SetModalSnowTimer(g_dlgComboTimer, true);
+            else if (code == CBN_CLOSEUP)
+                SetModalSnowTimer(g_dlgComboTimer, false);
+            else if (code == CBN_SELCHANGE)
+            {
+                ReadSettingsDialogAndPreview(hDlg);
+                return (INT_PTR)TRUE;
+            }
+        }
+        if (cmd == IDC_CHECK_MOUSE || cmd == IDC_CHECK_ACCUM ||
+            cmd == IDC_CHECK_MELT)
+        {
+            ReadSettingsDialogAndPreview(hDlg);
             return (INT_PTR)TRUE;
         }
-        else if (LOWORD(wParam) == IDOK)
+        if (cmd == IDC_BTN_CLEAR_SNOW)
         {
-            // === 点击确定：计算并应用 ===
-            int countPos = static_cast<int>(
-                SendDlgItemMessage(hDlg, IDC_SLIDER_COUNT, TBM_GETPOS, 0, 0));
-            int speedPos = static_cast<int>(
-                SendDlgItemMessage(hDlg, IDC_SLIDER_SPEED, TBM_GETPOS, 0, 0));
-            int windPos = static_cast<int>(
-                SendDlgItemMessage(hDlg, IDC_SLIDER_WIND, TBM_GETPOS, 0, 0));
-
-            // 1. 转换回实际参数
-            int   realCount = countPos * 100;
-            float realSpeed = speedPos / 10.0f;
-            float realWind  = (windPos - 20) / 10.0f;
-
-            // 2. 存入全局变量
-            g_snowCount = realCount;
-            g_snowSpeed = realSpeed;
-            g_snowWind  = realWind;
-
-            // 保存复选框状态
-            if (IsDlgButtonChecked(hDlg, IDC_CHECK_MOUSE) == BST_CHECKED)
-            {
-                g_bEnableMouseInteraction = true;
-            }
-            else
-            {
-                g_bEnableMouseInteraction = false;
-            }
-
-            // 3. 应用到引擎
-            ApplySnowConfig();
-
+            g_dreamyEngine.clearAccumulatedSnow();
             return (INT_PTR)TRUE;
         }
-        else if (LOWORD(wParam) == IDCANCEL)
+        if (cmd == IDC_BTN_RESET)
         {
+            g_appSettings.snow = yuki::DreamySnowConfig{};
+            ApplySnowConfig();
+            SyncSettingsDialogControls(hDlg);
+            return (INT_PTR)TRUE;
+        }
+        if (cmd == IDOK)
+        {
+            ReadSettingsDialogAndPreview(hDlg);
+            g_savedSettingsBaseline = g_appSettings;
+            (void)yuki::windows::SaveAppSettings(g_settingsPath, g_appSettings);
+            DestroyWindow(hDlg);
+            g_hSettingsDlg = nullptr;
+            return (INT_PTR)TRUE;
+        }
+        if (cmd == IDCANCEL)
+        {
+            g_appSettings = g_savedSettingsBaseline;
+            ApplySnowConfig();
             DestroyWindow(hDlg);
             g_hSettingsDlg = nullptr;
             return (INT_PTR)TRUE;
@@ -2826,6 +3083,9 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_NCDESTROY:
+        SetModalSnowTimer(g_dlgSizeMoveTimer, false);
+        SetModalSnowTimer(g_dlgMenuTimer, false);
+        SetModalSnowTimer(g_dlgComboTimer, false);
         if (g_hSettingsDlg == hDlg)
             g_hSettingsDlg = nullptr;
         break;
@@ -2833,25 +3093,43 @@ INT_PTR CALLBACK Settings(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
     return (INT_PTR)FALSE;
 }
 
-// 托盘图标管理函数
+void UpdateNotifyIconTip() noexcept
+{
+    if (!g_nid.hWnd)
+        return;
+    wcscpy_s(g_nid.szTip,
+             g_appSettings.paused
+                 ? L"Yuki 桌面梦幻飘雪 · 已暂停 (双击恢复 / 右键设置)"
+                 : L"Yuki 桌面梦幻飘雪 · 飘雪中 (双击暂停 / 右键设置)");
+    g_nid.uFlags = NIF_TIP;
+    (void)Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+}
+
 void InitNotifyIcon(HWND hWnd)
 {
-    g_nid.cbSize = sizeof(NOTIFYICONDATA);
-    g_nid.hWnd   = hWnd;
-    g_nid.uID    = ID_TRAY_ICON;
-    // NIF_MESSAGE: 允许发送消息, NIF_ICON: 显示图标, NIF_TIP: 显示提示文字
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    g_nid.uCallbackMessage =
-        WM_TRAYICON;  // 当用户点击图标时，发送这个消息给 WndProc
-
-    // 加载图标：优先尝试加载应用图标，如果没有就用系统默认图标
-    g_nid.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(IDI_SNOW));
+    g_nid.cbSize           = sizeof(NOTIFYICONDATA);
+    g_nid.hWnd             = hWnd;
+    g_nid.uID              = ID_TRAY_ICON;
+    g_nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAYICON;
+    const int cxSm         = GetSystemMetrics(SM_CXSMICON);
+    const int cySm         = GetSystemMetrics(SM_CYSMICON);
+    g_nid.hIcon            = static_cast<HICON>(LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_SNOW),
+        IMAGE_ICON,
+        cxSm > 0 ? cxSm : 16,
+        cySm > 0 ? cySm : 16,
+        LR_DEFAULTCOLOR));
+    if (!g_nid.hIcon)
+        g_nid.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(IDI_SNOW));
     if (!g_nid.hIcon)
         g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-
-    // 鼠标悬停时的提示文字
-    wcscpy_s(g_nid.szTip, L"Desktop Snow (右键菜单)");
-
+    wcscpy_s(g_nid.szTip,
+             g_appSettings.paused
+                 ? L"Yuki 桌面梦幻飘雪 · 已暂停 (双击恢复 / 右键设置)"
+                 : L"Yuki 桌面梦幻飘雪 · 飘雪中 (双击暂停 / 右键设置)");
     Shell_NotifyIcon(NIM_ADD, &g_nid);
 }
 
@@ -2862,10 +3140,94 @@ void CleanupWindowResources(HWND hWnd)
     KillTimer(hWnd, IDT_TIMER_SNOW);
     KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
     KillTimer(hWnd, IDT_TIMER_WINDOW_SCENE);
+    if (g_displayPowerNotify != nullptr)
+    {
+        (void)UnregisterPowerSettingNotification(g_displayPowerNotify);
+        g_displayPowerNotify = nullptr;
+    }
+    if (g_wtsSessionRegistered)
+    {
+        (void)WTSUnRegisterSessionNotification(hWnd);
+        g_wtsSessionRegistered = false;
+    }
     StopWindowSceneProvider();
+    g_themeConsole.CloseWithoutRollback();
     if (g_hSettingsDlg && IsWindow(g_hSettingsDlg))
         DestroyWindow(g_hSettingsDlg);
     DeleteNotifyIcon();
+}
+
+BOOL RunDreamyMessageLoop(MSG &message)
+{
+    HANDLE timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer)
+        timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    if (!timer)
+        return -1;
+
+    auto deadline = SteadyClock::now();
+    const auto period = [] {
+        const bool idle = yuki::windows::ShouldIdleMainLoopCadence(
+            g_windowSceneSnapshot, MakeRuntimeSuspendInputs());
+        const double seconds = idle ? 0.5 : (1.0 / 60.0);
+        return std::chrono::duration_cast<SteadyClock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    auto cadence = period();
+
+    for (;;)
+    {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+        {
+            if (message.message == WM_QUIT)
+            {
+                CloseHandle(timer);
+                return 0;
+            }
+            if (!g_hSettingsDlg || !IsDialogMessageW(g_hSettingsDlg, &message))
+            {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if (SteadyClock::now() >= deadline)
+                break;
+        }
+
+        const auto currentCadence = period();
+        if (currentCadence != cadence)
+        {
+            cadence = currentCadence;
+            ResetFrameClock();
+            deadline = SteadyClock::now();
+        }
+        if (SteadyClock::now() >= deadline)
+        {
+            if (g_controllerWindow)
+                SendMessageW(g_controllerWindow, WM_TIMER, IDT_TIMER_SNOW, 0);
+            deadline += cadence;
+            const auto now = SteadyClock::now();
+            if (deadline <= now)
+                deadline += cadence * ((now - deadline) / cadence + 1);
+        }
+
+        const auto remaining = deadline - SteadyClock::now();
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::max<LONGLONG>(
+            1,
+            static_cast<LONGLONG>(std::ceil(
+                std::chrono::duration<double>(remaining).count() * 1.0e7)));
+        if (!SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0) ||
+            MsgWaitForMultipleObjectsEx(
+                1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) ==
+                WAIT_FAILED)
+        {
+            const DWORD error = GetLastError();
+            CloseHandle(timer);
+            SetLastError(error);
+            return -1;
+        }
+    }
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
@@ -2904,11 +3266,38 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     if (!ParseOptions())
     {
         LogMessage(L"ERROR: invalid command line; supported options are "
-                   L"--seed <uint32>, --m1-soak-seconds <seconds>, and "
-                   L"--m3-debug-overlay");
+                   L"--seed <uint32>, --m1-soak-seconds <seconds>, "
+                   L"--m3-debug-overlay, --legacy-snow, --silent, --autostart, "
+                   L"and --quit-after <seconds>");
         ShutdownLogging();
         return 1;
     }
+
+    if (!g_appOptions.IsM1Soak())
+    {
+        g_singleInstanceMutex = CreateMutexW(
+            nullptr, FALSE, L"Local\\YukiDreamySnowSingleInstanceMutex");
+        if (g_singleInstanceMutex != nullptr &&
+            GetLastError() == ERROR_ALREADY_EXISTS)
+        {
+            if (!g_appOptions.silentStart)
+            {
+                if (const HWND existing = FindWindowW(L"SnowWindowClass", nullptr))
+                    PostMessageW(existing, WM_OPEN_SETTINGS_REMOTE, 0, 0);
+            }
+            CloseHandle(g_singleInstanceMutex);
+            g_singleInstanceMutex = nullptr;
+            ShutdownLogging();
+            return 0;
+        }
+    }
+
+    g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+    g_settingsPath          = yuki::windows::DefaultSettingsFilePath();
+    g_appSettings           = yuki::windows::LoadAppSettings(g_settingsPath);
+    g_savedSettingsBaseline = g_appSettings;
+    if (!g_appOptions.IsM1Soak())
+        (void)yuki::windows::SyncStartupShortcutIfPresent();
     if (g_appOptions.IsM1Soak() && g_logFile == INVALID_HANDLE_VALUE)
     {
         LogMessage(L"ERROR: M1 soak requires a writable local log file");
@@ -2978,6 +3367,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
             ? g_appOptions.randomSeed
             : static_cast<std::uint32_t>(std::random_device{}());
     g_simulation.reset(seed, g_trackedScene, g_snowConfig);
+    g_dreamyEngine.setSeed(seed);
+    g_dreamyEngine.setConfig(g_appSettings.snow);
+    g_dreamyEngine.reset(g_trackedScene);
     g_fixedStepScheduler.reset();
     g_previousFrameTime = initialTime;
     g_hasPreviousFrameTime = true;
@@ -2998,10 +3390,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         g_taskbarSceneReadiness.state(),
         g_verifiedTaskbarObservedCount};
     const yuki::SimulationStats initialStats = g_simulation.stats();
-    LogMessage(L"engine_initialized seed=%u particles=%zu displays=%zu",
+    LogMessage(L"engine_initialized seed=%u particles=%zu displays=%zu mode=%ls",
                initialStats.seed,
                initialStats.particleCount,
-               g_displayRegistry.records().size());
+               g_displayRegistry.records().size(),
+               g_appOptions.useDreamyMode() ? L"dreamy_y2k" : L"legacy");
 
     if (!QueryPerformanceFrequency(&g_frameStatistics.frequency) ||
         g_frameStatistics.frequency.QuadPart <= 0)
@@ -3028,14 +3421,24 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
     MSG  msg = {};
     BOOL getMessageResult = FALSE;
 
-    while ((getMessageResult = GetMessage(&msg, nullptr, 0, 0)) > 0)
+    if (g_appOptions.useDreamyMode())
     {
-        // 如果消息是发给非模态对话框的，就让对话框自己处理
-        // 否则才分发给主窗口
-        if (!g_hSettingsDlg || !IsDialogMessage(g_hSettingsDlg, &msg))
+        if (!g_appOptions.silentStart && g_appOptions.quitAfterSeconds == 0 &&
+            g_controllerWindow != nullptr)
         {
-            TranslateMessage(&msg);
-            DispatchMessage(&msg);
+            PostMessageW(g_controllerWindow, WM_COMMAND, IDM_TRAY_SETTING, 0);
+        }
+        getMessageResult = RunDreamyMessageLoop(msg);
+    }
+    else
+    {
+        while ((getMessageResult = GetMessage(&msg, nullptr, 0, 0)) > 0)
+        {
+            if (!g_hSettingsDlg || !IsDialogMessage(g_hSettingsDlg, &msg))
+            {
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
         }
     }
 
@@ -3045,13 +3448,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE     hInstance,
         LogMessage(L"ERROR: GetMessageW failed error=%lu", error);
         g_exitCode = 4;
 
-        // GetMessage 失败不会产生 WM_DESTROY；显式销毁主窗口以复用正常的
-        // timer、设置窗口和托盘清理路径。销毁本身失败时仍执行同一清理。
         if (!IsWindow(g_nid.hWnd) || !DestroyWindow(g_nid.hWnd))
             CleanupWindowResources(g_nid.hWnd);
     }
 
     DiscardAllGraphicsResources();
+    if (g_singleInstanceMutex != nullptr)
+    {
+        CloseHandle(g_singleInstanceMutex);
+        g_singleInstanceMutex = nullptr;
+    }
     const yuki::SimulationStats finalStats = g_simulation.stats();
     const yuki::windows::D2DParticleRendererStats finalRendererStats =
         AggregateRendererStats();
@@ -3460,7 +3866,8 @@ bool RefreshDisplayOverlays(bool initial)
             overlay->displayId = display.id;
             overlay->window = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                    (g_appOptions.useDreamyMode() ? WS_EX_NOREDIRECTIONBITMAP : 0),
                 kOverlayWindowClass,
                 szTitle,
                 WS_POPUP,
@@ -3488,7 +3895,9 @@ bool RefreshDisplayOverlays(bool initial)
             }
             MARGINS margins = {-1, -1, -1, -1};
             const HRESULT frameResult =
-                DwmExtendFrameIntoClientArea(overlay->window, &margins);
+                g_appOptions.useDreamyMode()
+                    ? S_OK
+                    : DwmExtendFrameIntoClientArea(overlay->window, &margins);
             if (FAILED(frameResult))
             {
                 LogMessage(L"WARNING: overlay DWM setup failed hr=0x%08X",
@@ -3779,8 +4188,16 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
         return FALSE;
     }
 
-    // --- 露露叶新增：创建托盘图标 ---
+    // --- 露露叶新增：创建托盘图标与系统状态通知 ---
     InitNotifyIcon(hWnd);
+    if (!g_appOptions.IsM1Soak())
+    {
+        g_wtsSessionRegistered =
+            (WTSRegisterSessionNotification(hWnd, NOTIFY_FOR_THIS_SESSION) !=
+             FALSE);
+        g_displayPowerNotify = RegisterPowerSettingNotification(
+            hWnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
 
     return TRUE;
 }
@@ -3790,6 +4207,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     static ULONGLONG lastCursorErrorLog = 0;
     static ULONGLONG lastRenderErrorLog = 0;
     static unsigned  consecutiveRenderFailures = 0;
+
+    if (g_taskbarCreatedMessage != 0 && message == g_taskbarCreatedMessage)
+    {
+        InitNotifyIcon(hWnd);
+        return 0;
+    }
+    if (message == WM_OPEN_SETTINGS_REMOTE)
+    {
+        SendMessageW(hWnd, WM_COMMAND, IDM_TRAY_SETTING, 0);
+        return 0;
+    }
 
     switch (message)
     {
@@ -3807,6 +4235,42 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             QueueDisplayRefresh(hWnd,
                                 yuki::windows::DisplayRefreshReason::settingChange,
                                 L"WM_SETTINGCHANGE");
+        }
+        break;
+
+    case WM_WTSSESSION_CHANGE:
+        if (wParam == WTS_SESSION_LOCK)
+        {
+            g_sessionLocked = true;
+        }
+        else if (wParam == WTS_SESSION_UNLOCK)
+        {
+            g_sessionLocked = false;
+            ResetFrameClock();
+        }
+        break;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0)
+        {
+            const auto *pbs =
+                reinterpret_cast<const POWERBROADCAST_SETTING *>(lParam);
+            if (IsEqualGUID(pbs->PowerSetting, GUID_CONSOLE_DISPLAY_STATE) &&
+                pbs->DataLength >= sizeof(DWORD))
+            {
+                const DWORD dispState =
+                    *reinterpret_cast<const DWORD *>(pbs->Data);
+                const bool wasOff   = g_displayPoweredOff;
+                g_displayPoweredOff = (dispState == 0U);
+                if (wasOff && !g_displayPoweredOff)
+                    ResetFrameClock();
+            }
+        }
+        else if (wParam == PBT_APMRESUMEAUTOMATIC ||
+                 wParam == PBT_APMRESUMESUSPEND)
+        {
+            g_displayPoweredOff = false;
+            ResetFrameClock();
         }
         break;
 
@@ -4015,15 +4479,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_CREATE:
-        if (!SetTimer(hWnd, IDT_TIMER_SNOW, 33, nullptr))
+        if (!g_appOptions.useDreamyMode() &&
+            !SetTimer(hWnd, IDT_TIMER_SNOW, 33, nullptr))
         {
             LogMessage(L"ERROR: SetTimer failed error=%lu", GetLastError());
             return -1;
         }
-
-        // 正常启动保持原有首次弹出设置窗口的行为；自动 soak 不打扰桌面。
-        if (!g_appOptions.IsM1Soak())
-            PostMessage(hWnd, WM_COMMAND, IDM_TRAY_SETTING, 0);
         break;
 
     case WM_KEYDOWN:
@@ -4039,9 +4500,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_displayRefreshRetry.timerFired(GetTickCount64());
             if (action == yuki::windows::DisplayRefreshAction::none)
                 break;
-            // KillTimer does not remove an already queued WM_TIMER.  Let the
-            // retry state reject a stale/early message before touching the
-            // real deadline timer that still owns this sequence.
             KillTimer(hWnd, IDT_TIMER_DISPLAY_RETRY);
             if (action == yuki::windows::DisplayRefreshAction::terminalExit)
             {
@@ -4063,6 +4521,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         if (wParam == IDT_TIMER_SNOW)
         {
+            if (g_appOptions.quitAfterSeconds != 0 &&
+                GetTickCount64() - g_runStartMs >=
+                    static_cast<ULONGLONG>(g_appOptions.quitAfterSeconds) *
+                        1000ULL)
+            {
+                DestroyWindow(hWnd);
+                break;
+            }
+            if (g_appOptions.useDreamyMode() &&
+                (g_appSettings.paused || g_sessionLocked || g_displayPoweredOff))
+            {
+                ResetFrameClock();
+                RecordFrame(hWnd, 0.0, GetTickCount64());
+                break;
+            }
             LARGE_INTEGER workStart = {};
             QueryPerformanceCounter(&workStart);
             const SteadyClock::time_point frameTime = SteadyClock::now();
@@ -4080,9 +4553,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (!displayRefreshInFlight &&
                 g_taskbarEventRefreshGate.takeIfDue(tick))
             {
-                // WinEvent storms share a single delayed Shell observation.
-                // The 180 ms gate plus the 33 ms controller tick stays below
-                // the 250 ms M4 target without taskbar scans at drag rate.
                 static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
             }
             if (!displayRefreshInFlight &&
@@ -4090,6 +4560,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     tick, g_lastTaskbarSceneCaptureAtMs))
             {
                 static_cast<void>(RefreshTaskbarSceneForCurrentTopology(tick));
+            }
+            if (g_appOptions.useDreamyMode() && !displayRefreshInFlight &&
+                yuki::windows::ShouldIdleMainLoopCadence(
+                    g_windowSceneSnapshot, MakeRuntimeSuspendInputs()))
+            {
+                ResetFrameClock();
+                RecordFrame(hWnd, 0.0, tick);
+                break;
             }
 
             const ULONGLONG elapsedMs = tick - g_runStartMs;
@@ -4160,8 +4638,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                                              pointerSampleValid,
                                              timestampNanoseconds);
             g_trackedScene = g_sceneTracker.reconcile(snapshot);
-            if (!g_snowConfig.pointerInteractionEnabled ||
-                g_snowConfig.flakeCount == 0)
+            const bool pointerEnabled =
+                g_appOptions.useDreamyMode()
+                    ? g_appSettings.snow.pointerInteractionEnabled
+                    : (g_snowConfig.pointerInteractionEnabled &&
+                       g_snowConfig.flakeCount != 0);
+            if (!pointerEnabled)
             {
                 g_sceneTracker.consumePointerMovement();
                 g_trackedScene.pointer.moving = false;
@@ -4180,8 +4662,29 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
             const yuki::FixedStepPlan fixedStepPlan =
                 g_fixedStepScheduler.consume(frameElapsed);
-            for (std::uint32_t step = 0; step < fixedStepPlan.steps; ++step)
-                g_simulation.step(g_trackedScene);
+            if (g_appOptions.useDreamyMode())
+            {
+                const bool suspendSim =
+                    yuki::windows::ShouldSuspendSnowSimulation(
+                        g_windowSceneSnapshot, MakeRuntimeSuspendInputs());
+                if (suspendSim)
+                {
+                    ResetFrameClock();
+                }
+                else if (!displayRefreshInFlight)
+                {
+                    for (std::uint32_t step = 0; step < fixedStepPlan.steps;
+                         ++step)
+                    {
+                        g_dreamyEngine.step(g_trackedScene);
+                    }
+                }
+            }
+            else
+            {
+                for (std::uint32_t step = 0; step < fixedStepPlan.steps; ++step)
+                    g_simulation.step(g_trackedScene);
+            }
             if (fixedStepPlan.steps > 0)
                 g_sceneTracker.consumePointerMovement();
 
@@ -4225,10 +4728,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     }
                 }
 
-                // Direct2D and the graphics stack initialize process handles
-                // lazily on their first successful frames. Capture the soak
-                // baseline only after that warm-up, so shutdown is compared
-                // with the same initialized runtime rather than startup.
                 if (g_appOptions.IsM1Soak() &&
                     !g_systemResourceBaselineAttempted && elapsedMs >= 20000 &&
                     AllOverlayResourcesActive())
@@ -4411,67 +4910,233 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
 
-    // --- 露露叶新增：处理托盘消息 ---
     case WM_TRAYICON:
-        // lParam 包含了具体的鼠标事件 (如 WM_RBUTTONUP, WM_LBUTTONDBLCLK)
+        if (lParam == WM_LBUTTONDBLCLK)
+        {
+            SendMessageW(hWnd, WM_COMMAND, IDM_TRAY_PAUSE, 0);
+            break;
+        }
         if (lParam == WM_RBUTTONUP)
         {
-            // 获取鼠标位置
             POINT pt = {};
             if (!GetCursorPos(&pt))
                 LogMessage(L"WARNING: tray GetCursorPos failed error=%lu",
                            GetLastError());
 
-            // 创建弹出菜单 (Popup Menu)
             HMENU hMenu = CreatePopupMenu();
+            const auto &s = g_appSettings.snow;
+            const bool autoStartOn = yuki::windows::IsStartupShortcutEnabled();
 
-            // 添加菜单项 (这里我们手动添加，不用资源文件，更灵活)
-            // 参数: 菜单句柄, 标志位, 命令ID, 显示的文本
-            AppendMenu(hMenu, MF_STRING, IDM_TRAY_SETTING, L"设置 (Settings)");
-            AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);  // 分隔线
-            AppendMenu(hMenu, MF_STRING, IDM_TRAY_EXIT, L"退出 (Exit)");
+            AppendMenuW(hMenu,
+                        MF_STRING,
+                        IDM_TRAY_PAUSE,
+                        g_appSettings.paused ? L"▶ 继续飘雪" : L"⏸ 暂停飘雪");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-            // 这是一个 Win32 的怪癖：弹出菜单前必须把窗口设为前台，
-            // 否则点击菜单外的地方，菜单不会自动消失。
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (s.palette == yuki::DreamyPalette::twilightSnowscape
+                                 ? MF_CHECKED
+                                 : 0),
+                        IDM_TRAY_PALETTE_TWILIGHT,
+                        L"风格 · 暮色漫雪 (默认)");
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (s.palette == yuki::DreamyPalette::y2kDreamy
+                                 ? MF_CHECKED
+                                 : 0),
+                        IDM_TRAY_PALETTE_Y2K,
+                        L"风格 · 千禧粉紫");
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (s.palette == yuki::DreamyPalette::pureIce
+                                 ? MF_CHECKED
+                                 : 0),
+                        IDM_TRAY_PALETTE_ICE,
+                        L"风格 · 清透纯冰");
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (s.palette == yuki::DreamyPalette::warmGlow
+                                 ? MF_CHECKED
+                                 : 0),
+                        IDM_TRAY_PALETTE_WARM,
+                        L"风格 · 暖金街灯");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (s.pointerInteractionEnabled ? MF_CHECKED : 0),
+                        IDM_TRAY_TOGGLE_MOUSE,
+                        L"鼠标推雪 / 扫雪");
+            AppendMenuW(hMenu,
+                        MF_STRING | (s.accumulationEnabled ? MF_CHECKED : 0),
+                        IDM_TRAY_TOGGLE_ACCUM,
+                        L"雪丘堆积");
+            AppendMenuW(hMenu,
+                        MF_STRING | (s.bottomMeltEnabled ? MF_CHECKED : 0),
+                        IDM_TRAY_TOGGLE_MELT,
+                        L"底部积雪消融");
+            AppendMenuW(hMenu,
+                        MF_STRING |
+                            (g_appSettings.pauseOnFullscreen ? MF_CHECKED : 0),
+                        IDM_TRAY_TOGGLE_FSPAUSE,
+                        L"多屏全屏避让");
+            AppendMenuW(hMenu,
+                        MF_STRING | (autoStartOn ? MF_CHECKED : 0),
+                        IDM_TRAY_TOGGLE_AUTOSTART,
+                        L"开机自动启动 (.lnk)");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+            AppendMenuW(hMenu, MF_STRING, IDM_TRAY_CLEAR_SNOW, L"清空当前积雪");
+            AppendMenuW(hMenu,
+                        MF_STRING,
+                        IDM_TRAY_SETTING,
+                        L"女仆酱的雪花控制台...");
+            AppendMenuW(hMenu,
+                        MF_STRING,
+                        IDM_TRAY_CHECK_UPDATE,
+                        g_updateCoordinator.isChecking()
+                            ? L"正在检查更新..."
+                            : L"检查更新 (Gitee / GitHub)...");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT, L"退出 (Exit)");
+
             SetForegroundWindow(hWnd);
-
-            // 在鼠标位置显示菜单
+            SetModalSnowTimer(g_trayMenuTimer, true);
             TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
-
-            // 用完销毁
+            SetModalSnowTimer(g_trayMenuTimer, false);
             DestroyMenu(hMenu);
         }
         break;
 
     case WM_COMMAND: {
-        int wmId = LOWORD(wParam);
+        const int wmId = LOWORD(wParam);
+        const auto persistAndSyncDialog = [&]() {
+            ApplySnowConfig();
+            UpdateNotifyIconTip();
+            g_savedSettingsBaseline = g_appSettings;
+            (void)yuki::windows::SaveAppSettings(g_settingsPath, g_appSettings);
+            g_themeConsole.SyncFromExternalState();
+            if (g_hSettingsDlg && IsWindow(g_hSettingsDlg))
+                SyncSettingsDialogControls(g_hSettingsDlg);
+        };
         switch (wmId)
         {
-        // 处理托盘菜单的点击
+        case IDM_TRAY_PAUSE:
+            g_appSettings.paused = !g_appSettings.paused;
+            ResetFrameClock();
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_PALETTE_TWILIGHT:
+            g_appSettings.snow.palette = yuki::DreamyPalette::twilightSnowscape;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_PALETTE_Y2K:
+            g_appSettings.snow.palette = yuki::DreamyPalette::y2kDreamy;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_PALETTE_ICE:
+            g_appSettings.snow.palette = yuki::DreamyPalette::pureIce;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_PALETTE_WARM:
+            g_appSettings.snow.palette = yuki::DreamyPalette::warmGlow;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_TOGGLE_ACCUM:
+            g_appSettings.snow.accumulationEnabled =
+                !g_appSettings.snow.accumulationEnabled;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_TOGGLE_MELT:
+            g_appSettings.snow.bottomMeltEnabled =
+                !g_appSettings.snow.bottomMeltEnabled;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_TOGGLE_MOUSE:
+            g_appSettings.snow.pointerInteractionEnabled =
+                !g_appSettings.snow.pointerInteractionEnabled;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_TOGGLE_FSPAUSE:
+            g_appSettings.pauseOnFullscreen = !g_appSettings.pauseOnFullscreen;
+            persistAndSyncDialog();
+            break;
+        case IDM_TRAY_TOGGLE_AUTOSTART: {
+            const bool cur = yuki::windows::IsStartupShortcutEnabled();
+            (void)yuki::windows::SetStartupShortcutEnabled(!cur);
+            g_themeConsole.SyncFromExternalState();
+            break;
+        }
+        case IDM_TRAY_CLEAR_SNOW:
+            g_dreamyEngine.clearAccumulatedSnow();
+            break;
+        case IDM_TRAY_CHECK_UPDATE:
+            TriggerAsyncUpdateCheck(
+                g_themeConsole.isOpen() && !IsIconic(g_themeConsole.hwnd()));
+            break;
         case IDM_TRAY_EXIT:
-            DestroyWindow(hWnd);  // 触发 WM_DESTROY
+            DestroyWindow(hWnd);
             break;
-        case IDM_TRAY_SETTING:
-            /*MessageBox(hWnd,
-                       L"设置功能即将在下一个版本上线！\n请等待女仆酱的更新~",
-                       L"提示",
-                       MB_OK | MB_ICONINFORMATION);*/
-            // 如果窗口还没创建，就创建它
-            if (!g_hSettingsDlg)
+        case IDM_TRAY_SETTING: {
+            if (!g_themeConsole.isOpen())
+                g_savedSettingsBaseline = g_appSettings;
+
+            yuki::windows::ThemeConsoleCallbacks callbacks{};
+            callbacks.liveSettings         = &g_appSettings;
+            callbacks.onLivePreviewChanged = []() {
+                ResetFrameClock();
+                ApplySnowConfig();
+                UpdateNotifyIconTip();
+            };
+            callbacks.onCommitSave = [](bool autoStart) {
+                ResetFrameClock();
+                ApplySnowConfig();
+                UpdateNotifyIconTip();
+                g_savedSettingsBaseline = g_appSettings;
+                (void)yuki::windows::SaveAppSettings(g_settingsPath,
+                                                     g_appSettings);
+                (void)yuki::windows::SetStartupShortcutEnabled(autoStart);
+            };
+            callbacks.onCancelRollback = []() {
+                g_appSettings = g_savedSettingsBaseline;
+                ResetFrameClock();
+                ApplySnowConfig();
+                UpdateNotifyIconTip();
+            };
+            callbacks.onClearSnow = []() {
+                g_dreamyEngine.clearAccumulatedSnow();
+            };
+            callbacks.onModalDragState = [](bool active) {
+                SetModalSnowTimer(g_dlgSizeMoveTimer, active);
+            };
+            callbacks.onRequestUpdateCheck = []() {
+                TriggerAsyncUpdateCheck(true);
+            };
+
+            if (!g_themeConsole.OpenOrFocus(hInst, hWnd, callbacks))
             {
-                g_hSettingsDlg = CreateDialog(
-                    hInst, MAKEINTRESOURCE(IDD_SETTINGS), hWnd, Settings);
-                ShowWindow(g_hSettingsDlg, SW_SHOW);
-            }
-            else
-            {
-                // 如果已经创建了（可能被最小化或挡住了），就把它带到前台
-                SetForegroundWindow(g_hSettingsDlg);
+                LogMessage(
+                    L"WARNING: ThemeConsoleWindow failed, falling back to dialog");
+                if (!g_hSettingsDlg)
+                {
+                    g_hSettingsDlg = CreateDialog(
+                        hInst, MAKEINTRESOURCE(IDD_SETTINGS), hWnd, Settings);
+                    if (g_hSettingsDlg)
+                        ShowWindow(g_hSettingsDlg, SW_SHOW);
+                }
+                else
+                {
+                    SetForegroundWindow(g_hSettingsDlg);
+                }
             }
             break;
+        }
 
         case IDM_ABOUT:
+            SetModalSnowTimer(g_aboutModalTimer, true);
             DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+            SetModalSnowTimer(g_aboutModalTimer, false);
             break;
         case IDM_EXIT:
             DestroyWindow(hWnd);
@@ -4481,6 +5146,82 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
     }
     break;
+
+    case WM_APP_UPDATE_RESULT: {
+        const yuki::windows::UpdateCheckResult res =
+            g_updateCoordinator.ConsumeResult();
+        const bool consoleVisible =
+            g_themeConsole.isOpen() && !IsIconic(g_themeConsole.hwnd());
+        const HWND modalParent = consoleVisible ? g_themeConsole.hwnd() : hWnd;
+
+        if (res.status == yuki::windows::UpdateCheckStatus::updateAvailable)
+        {
+            const std::wstring bubbleMsg =
+                L"发现新版本 " + res.latestTag + L" (" + res.sourceName + L")！";
+            g_themeConsole.NotifyUpdateResult(
+                true, res.latestTag, bubbleMsg.c_str());
+
+            std::wstring prompt = L"发现 Yuki 新版本：" + res.latestTag +
+                                  L"（来源：" + res.sourceName +
+                                  L"，当前版本：v" +
+                                  yuki::windows::kCurrentVersionWide + L"）\n";
+            if (!res.releaseNotes.empty())
+            {
+                prompt += L"\n更新说明：\n" + res.releaseNotes + L"\n";
+            }
+            prompt += L"\n是否立即打开浏览器前往下载页面？";
+
+            SetModalSnowTimer(g_updateModalTimer, true);
+            const int choice = MessageBoxW(modalParent,
+                                           prompt.c_str(),
+                                           L"Yuki 检查更新",
+                                           MB_YESNO | MB_ICONINFORMATION);
+            SetModalSnowTimer(g_updateModalTimer, false);
+
+            if (choice == IDYES && !res.downloadUrl.empty())
+            {
+                ShellExecuteW(nullptr,
+                              L"open",
+                              res.downloadUrl.c_str(),
+                              nullptr,
+                              nullptr,
+                              SW_SHOWNORMAL);
+            }
+        }
+        else if (res.status == yuki::windows::UpdateCheckStatus::upToDate)
+        {
+            g_themeConsole.NotifyUpdateResult(
+                false, {}, L"当前 v2.2 已经是最新版本啦~");
+            if (!res.fromConsoleUi || !consoleVisible)
+            {
+                const std::wstring msg =
+                    std::wstring(L"当前 Yuki v") +
+                    yuki::windows::kCurrentVersionWide + L" 已经是最新版本！";
+                SetModalSnowTimer(g_updateModalTimer, true);
+                MessageBoxW(modalParent,
+                            msg.c_str(),
+                            L"Yuki 检查更新",
+                            MB_OK | MB_ICONINFORMATION);
+                SetModalSnowTimer(g_updateModalTimer, false);
+            }
+        }
+        else
+        {
+            g_themeConsole.NotifyUpdateResult(
+                false, {}, L"连接 Gitee/GitHub 超时，稍后再试~");
+            if (!res.fromConsoleUi || !consoleVisible)
+            {
+                SetModalSnowTimer(g_updateModalTimer, true);
+                MessageBoxW(
+                    modalParent,
+                    L"暂时无法连接 Gitee 或 GitHub 更新源，请检查网络后稍后再试。",
+                    L"Yuki 检查更新",
+                    MB_OK | MB_ICONWARNING);
+                SetModalSnowTimer(g_updateModalTimer, false);
+            }
+        }
+        return 0;
+    }
 
     case WM_PAINT: {
         PAINTSTRUCT ps;

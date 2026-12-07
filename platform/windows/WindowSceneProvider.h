@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -31,6 +32,7 @@ struct NativeWindowSceneInput
     bool foreground = false;
     GeometryAccuracy accuracy = GeometryAccuracy::exact;
     ApproximationReason approximationReason = ApproximationReason::none;
+    bool motionActive = false;
 
     friend constexpr bool operator==(const NativeWindowSceneInput &,
                                      const NativeWindowSceneInput &) = default;
@@ -48,6 +50,8 @@ enum class NativeWindowEventKind : std::uint8_t
     foreground,
     reorder,
     calibration,
+    moveSizeStart,
+    moveSizeEnd,
 };
 
 enum class WindowSceneEventReason : std::uint32_t
@@ -59,6 +63,7 @@ enum class WindowSceneEventReason : std::uint32_t
     foreground  = 1U << 3U,
     zOrder      = 1U << 4U,
     calibration = 1U << 5U,
+    motion      = 1U << 6U,
 };
 
 [[nodiscard]] constexpr WindowSceneEventReason
@@ -117,6 +122,7 @@ class WindowSceneRefreshScheduler
     // coalesce wake messages as well as refresh work.
     bool record(const NativeWindowEvent &event) noexcept;
     void requestCalibration(std::uint64_t nowMilliseconds) noexcept;
+    void setMotionSettleDeadline(std::uint64_t deadlineMilliseconds) noexcept;
 
     [[nodiscard]] bool dirty() const noexcept;
     [[nodiscard]] bool inFlight() const noexcept;
@@ -162,6 +168,8 @@ class WindowSceneRefreshScheduler
     std::uint64_t sequence_ = 0;
     bool hasCompletedRefresh_ = false;
     bool inFlight_ = false;
+    std::uint64_t motionSettleDeadlineMilliseconds_ =
+        (std::numeric_limits<std::uint64_t>::max)();
     Batch pending_;
     Batch active_;
 };
@@ -387,10 +395,12 @@ class WindowSceneProvider
         bool nativeQueriesDegraded = false,
         const WindowSceneRefreshRequest *refreshRequest = nullptr,
         WorkspaceVisibilityCapability workspaceVisibilityCapability =
-            WorkspaceVisibilityCapability::unavailable);
+            WorkspaceVisibilityCapability::unavailable,
+        std::uint64_t nowMilliseconds = 0);
 
     [[nodiscard]] std::size_t identityBindingCount() const noexcept;
     [[nodiscard]] std::size_t queuedIdentityHintCount() const noexcept;
+    [[nodiscard]] std::size_t motionBindingCount() const noexcept;
 
   private:
     struct Impl;
