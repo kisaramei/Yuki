@@ -236,7 +236,7 @@ struct RoofSurface
     std::uint32_t             cols       = 0;
     std::uint32_t             rows       = DreamySnowEngine::kRoofBandRows;
     std::uint32_t             topUsedRow = DreamySnowEngine::kRoofBandRows;
-    std::uint64_t             revision   = 1;
+    std::uint64_t             revision   = 0;
     bool                      dormant    = false;
     bool                      seenInStep = false;
     std::vector<Range>        visibleSpans;
@@ -335,9 +335,10 @@ struct DisplayWorld
     std::uint32_t                  sandCols          = 0;
     std::uint32_t                  sandRows          = DreamySnowEngine::kBottomBandRows;
     std::uint32_t                  topUsedRow        = DreamySnowEngine::kBottomBandRows;
-    std::uint64_t                  bottomRevision    = 1;
+    std::uint64_t                  bottomRevision    = 0;
     std::uint32_t                  stepParity        = 0;
     float                          meltBudget         = 0.0f;
+    float                          meltStepAccumSec   = 0.0f;
     std::size_t                    targetBokeh        = 0;
     std::size_t                    targetFluffs       = 0;
     std::size_t                    targetCrystals     = 0;
@@ -355,6 +356,7 @@ struct DisplayWorld
     std::vector<CrystalParticle>   crystals;
     std::vector<AvalancheParticle> avalanche;
     std::vector<Rect>              overhangs;
+    std::vector<WindowOverhangRect> overhangRecords;
 
     [[nodiscard]] std::uint32_t bottomAllowedRowsAtColumn(
         std::uint32_t gx,
@@ -434,6 +436,49 @@ struct DisplayWorld
     return bestFloor;
 }
 
+[[nodiscard]] float windowInteriorFade(const std::vector<Rect> &overhangs,
+                                       float x, float y) noexcept
+{
+    constexpr float kTitlebarClearZoneDip = 18.0f;
+    constexpr float kEdgeFeatherDip = 24.0f;
+    float bestFade = 0.0f;
+    for (const Rect &r : overhangs)
+    {
+        const float top = r.top + kTitlebarClearZoneDip;
+        if (r.right - r.left <= 8.0f || r.bottom - top <= 8.0f ||
+            x <= r.left || x >= r.right || y <= top || y >= r.bottom)
+        {
+            continue;
+        }
+
+        const float fx = smoothstep01(std::min(x - r.left, r.right - x) /
+                                      kEdgeFeatherDip);
+        const float fy = smoothstep01(std::min(y - top, r.bottom - y) /
+                                      kEdgeFeatherDip);
+        bestFade = std::max(bestFade, fx * fy);
+        if (bestFade == 1.0f)
+            break;
+    }
+    return bestFade;
+}
+
+[[nodiscard]] bool isMaskedByOtherWindow(
+    const std::vector<WindowOverhangRect> &overhangs,
+    WindowId windowId,
+    float x,
+    float y) noexcept
+{
+    for (const WindowOverhangRect &ov : overhangs)
+    {
+        if (ov.windowId != windowId && x >= ov.bounds.left &&
+            x < ov.bounds.right && y >= ov.bounds.top && y < ov.bounds.bottom)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] bool columnShadowedBelow(const std::vector<Rect> &overhangs,
                                        float                    x,
                                        float                    y) noexcept
@@ -457,6 +502,8 @@ struct DreamySnowEngine::Impl
     std::uint32_t             seed = DreamySnowEngine::kDefaultSeed;
     DeterministicRng          rng{DreamySnowEngine::kDefaultSeed};
     std::vector<DisplayWorld> worlds;
+    // Keep revisions distinct when a recreated surface reuses its display or window ID.
+    std::uint64_t             layerRevision = 0;
     std::uint64_t             tickCount = 0;
 
     [[nodiscard]] std::uint32_t maxBottomRows() const noexcept
@@ -876,12 +923,14 @@ struct DreamySnowEngine::Impl
     void updateOverhangs(DisplayWorld &w, const TrackedScene &scene)
     {
         w.overhangs.clear();
+        w.overhangRecords.clear();
         for (const WindowOverhangRect &ov : scene.windowOverhangs)
         {
             if (ov.displayId == w.display.id && isFinite(ov.bounds) &&
                 !ov.bounds.empty())
             {
                 w.overhangs.push_back(ov.bounds);
+                w.overhangRecords.push_back(ov);
             }
         }
     }
@@ -918,7 +967,7 @@ struct DreamySnowEngine::Impl
         }
         w.topUsedRow = w.sandRows;
         if (any)
-            ++w.bottomRevision;
+            w.bottomRevision = ++layerRevision;
     }
 
     void releaseRoofAsAvalanche(DisplayWorld      &w,
@@ -1035,7 +1084,7 @@ struct DreamySnowEngine::Impl
         w.bottomSand[static_cast<std::size_t>(gy) * w.sandCols + gx] =
             shade != 0U ? shade : makeGrainShade(rng);
         w.topUsedRow = std::min(w.topUsedRow, gy);
-        ++w.bottomRevision;
+        w.bottomRevision = ++layerRevision;
     }
 
     [[nodiscard]] bool depositOnRoof(RoofSurface &roof,
@@ -1069,7 +1118,7 @@ struct DreamySnowEngine::Impl
         roof.cells[static_cast<std::size_t>(gy) * roof.cols + gx] =
             shade != 0U ? shade : makeGrainShade(rng);
         roof.topUsedRow = std::min(roof.topUsedRow, gy);
-        ++roof.revision;
+        roof.revision = ++layerRevision;
         return true;
     }
 
@@ -1109,7 +1158,7 @@ struct DreamySnowEngine::Impl
             if (bTrimmed)
             {
                 w.topUsedRow = newTopUsed;
-                ++w.bottomRevision;
+                w.bottomRevision = ++layerRevision;
             }
         }
 
@@ -1137,7 +1186,7 @@ struct DreamySnowEngine::Impl
                 }
             }
             if (trimmed)
-                ++roof.revision;
+                roof.revision = ++layerRevision;
         }
     }
 
@@ -1316,6 +1365,7 @@ struct DreamySnowEngine::Impl
                     static_cast<std::uint32_t>(
                         std::ceil((insetRight - insetLeft) / kSandCellDip)));
                 fresh.rows         = DreamySnowEngine::kRoofBandRows;
+                fresh.revision     = ++layerRevision;
                 fresh.topUsedRow   = fresh.rows;
                 fresh.cells.assign(static_cast<std::size_t>(fresh.cols) * fresh.rows,
                                    0U);
@@ -1535,14 +1585,21 @@ struct DreamySnowEngine::Impl
         if (!config.bottomMeltEnabled || w.topUsedRow >= w.sandRows ||
             w.sandCols == 0U)
         {
+            w.meltStepAccumSec = 0.0f;
             return;
         }
+
+        constexpr float meltIntervalSec = 0.25f;
+        w.meltStepAccumSec += kFixedStepSeconds;
+        if (w.meltStepAccumSec < meltIntervalSec)
+            return;
+        w.meltStepAccumSec -= meltIntervalSec;
         const std::uint32_t maxHeightRows = w.sandRows - w.topUsedRow;
         const std::uint32_t capRows       = maxBottomRows();
         float               grainsPerSec  = 14.0f;
         if (maxHeightRows + 2U >= capRows)
             grainsPerSec = 55.0f;
-        w.meltBudget += grainsPerSec * kFixedStepSeconds;
+        w.meltBudget += grainsPerSec * meltIntervalSec;
         bool meltedAny = false;
         while (w.meltBudget >= 1.0f)
         {
@@ -1561,7 +1618,7 @@ struct DreamySnowEngine::Impl
             }
         }
         if (meltedAny)
-            ++w.bottomRevision;
+            w.bottomRevision = ++layerRevision;
     }
 
     void applyPointerBrush(DisplayWorld &w, const PointerState &pointer)
@@ -1637,7 +1694,7 @@ struct DreamySnowEngine::Impl
                 }
             }
             if (changed)
-                ++w.bottomRevision;
+                w.bottomRevision = ++layerRevision;
         }
 
         for (RoofSurface &roof : w.roofs)
@@ -1696,7 +1753,7 @@ struct DreamySnowEngine::Impl
                 }
             }
             if (changed)
-                ++roof.revision;
+                roof.revision = ++layerRevision;
         }
     }
 
@@ -1716,7 +1773,7 @@ struct DreamySnowEngine::Impl
         else if (std::fabs(nextFloor - w.floorY) > 0.5f)
         {
             w.floorY = nextFloor;
-            ++w.bottomRevision;
+            w.bottomRevision = ++layerRevision;
         }
 
         updateOverhangs(w, scene);
@@ -1894,7 +1951,7 @@ struct DreamySnowEngine::Impl
             else if (f.pos.x > width + kSpawnMarginDip)
                 f.pos.x -= width + kSpawnMarginDip * 2.0f;
 
-            // Stationary window top roof landing (side & behind-window snow passes freely behind window mask!)
+            // Check visible spans on stationary window roofs.
             for (RoofSurface &roof : w.roofs)
             {
                 if (roof.dormant || !roof.spanContainsX(f.pos.x))
@@ -1908,6 +1965,13 @@ struct DreamySnowEngine::Impl
                 if (f.prevPos.y <= surfY + 4.0f &&
                     f.pos.y + f.radius * 0.25f >= surfY)
                 {
+                    if (!config.snowInFrontOfWindows &&
+                        isMaskedByOtherWindow(w.overhangRecords, roof.windowId,
+                                              f.pos.x, surfY - 1.0f))
+                    {
+                        continue;
+                    }
+
                     const std::uint32_t allowed =
                         roof.allowedRowsAtColumn(gx, rCap);
                     if (config.accumulationEnabled && allowed > 0U &&
@@ -1975,7 +2039,8 @@ struct DreamySnowEngine::Impl
                 const float surfY = w.bottomSurfaceYAtColumn(gx);
                 if (f.pos.y >= surfY)
                 {
-                    if (!columnShadowedBelow(w.overhangs, f.pos.x, surfY - 6.0f))
+                    if (config.snowInFrontOfWindows ||
+                        !columnShadowedBelow(w.overhangs, f.pos.x, surfY - 6.0f))
                     {
                         const int grainCount =
                             f.isStarDust
@@ -2083,6 +2148,13 @@ struct DreamySnowEngine::Impl
                 if (c.prevPos.y <= surfY + 5.5f &&
                     c.pos.y + c.radius * 0.22f >= surfY)
                 {
+                    if (!config.snowInFrontOfWindows &&
+                        isMaskedByOtherWindow(w.overhangRecords, roof.windowId,
+                                              c.pos.x, surfY - 1.0f))
+                    {
+                        continue;
+                    }
+
                     const std::uint32_t allowed =
                         roof.allowedRowsAtColumn(gx, rCap);
                     if (config.accumulationEnabled && allowed > 0U &&
@@ -2120,7 +2192,8 @@ struct DreamySnowEngine::Impl
                 const float surfY = w.bottomSurfaceYAtColumn(gx);
                 if (c.pos.y + c.radius * 0.2f >= surfY)
                 {
-                    if (!columnShadowedBelow(w.overhangs, c.pos.x, surfY - 6.0f))
+                    if (config.snowInFrontOfWindows ||
+                        !columnShadowedBelow(w.overhangs, c.pos.x, surfY - 6.0f))
                     {
                         for (int g = 0; g < 6; ++g)
                         {
@@ -2242,7 +2315,7 @@ struct DreamySnowEngine::Impl
                              &w,
                              &roof))
             {
-                ++roof.revision;
+                roof.revision = ++layerRevision;
             }
         }
 
@@ -2254,7 +2327,7 @@ struct DreamySnowEngine::Impl
                          nullptr,
                          nullptr))
         {
-            ++w.bottomRevision;
+            w.bottomRevision = ++layerRevision;
         }
 
         applyBottomMelt(w);
@@ -2324,12 +2397,12 @@ void DreamySnowEngine::clearAccumulatedSnow()
     {
         std::fill(w.bottomSand.begin(), w.bottomSand.end(), std::uint8_t{0});
         w.topUsedRow = w.sandRows;
-        ++w.bottomRevision;
+        w.bottomRevision = ++impl_->layerRevision;
         for (RoofSurface &r : w.roofs)
         {
             std::fill(r.cells.begin(), r.cells.end(), std::uint8_t{0});
             r.topUsedRow = r.rows;
-            ++r.revision;
+            r.revision = ++impl_->layerRevision;
         }
         w.avalanche.clear();
     }
@@ -2371,6 +2444,7 @@ void DreamySnowEngine::reconcileDisplayTopology(const TrackedScene &scene)
         fresh.sandCols   = neededCols;
         fresh.sandRows   = kBottomBandRows;
         fresh.topUsedRow = fresh.sandRows;
+        fresh.bottomRevision = ++impl_->layerRevision;
         fresh.bottomSand.assign(
             static_cast<std::size_t>(fresh.sandCols) * fresh.sandRows, 0U);
         impl_->updateOverhangs(fresh, scene);
@@ -2393,6 +2467,7 @@ void DreamySnowEngine::step(const TrackedScene &scene)
 void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
                                         DreamyRenderFrame &frame) const
 {
+    const bool displayChanged = frame.displayId != displayId;
     frame.displayId      = displayId;
     frame.palette        = impl_->config.palette;
     frame.simulationTick = impl_->tickCount;
@@ -2400,7 +2475,6 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
     frame.fluffs.clear();
     frame.crystals.clear();
     frame.avalanche.clear();
-    frame.roofPiles.clear();
     frame.windowMasks.clear();
 
     const DisplayWorld *w = impl_->findWorld(displayId);
@@ -2412,14 +2486,19 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
         frame.bottomSand.gridWidth       = 0;
         frame.bottomSand.gridHeight      = 0;
         frame.bottomSand.cells.clear();
+        frame.bottomSand.isEmpty = true;
+        frame.roofPiles.clear();
         return;
     }
 
     frame.logicalSize                = w->display.logicalSize;
     frame.pixelSize                  = w->display.pixelSize;
     frame.devicePixelsPerLogicalUnit = w->display.devicePixelsPerLogicalUnit;
-    frame.windowMasks                = w->overhangs;
+    if (!impl_->config.snowInFrontOfWindows)
+        frame.windowMasks = w->overhangs;
 
+    const bool softenAirborne = impl_->config.snowInFrontOfWindows &&
+                                !w->overhangs.empty();
     frame.bokeh.reserve(w->bokeh.size());
     for (const BokehParticle &b : w->bokeh)
     {
@@ -2427,9 +2506,12 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
                                 ? std::atan2(b.speedY * impl_->config.fallSpeedScale,
                                              b.lastVx)
                                 : 0.0f;
+        const float fade = softenAirborne
+                               ? windowInteriorFade(w->overhangs, b.pos.x, b.pos.y)
+                               : 0.0f;
         frame.bokeh.push_back({b.pos,
                                b.radius,
-                               b.opacity * b.retireAlpha,
+                               b.opacity * b.retireAlpha * (1.0f - 0.74f * fade),
                                angle,
                                b.colorIndex,
                                b.isNearLensPuff});
@@ -2483,10 +2565,13 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
             glint = (wave > 0.55f ? (wave - 0.55f) / 0.45f : 0.0f) * f.retireAlpha;
         }
 
+        const float fade = softenAirborne
+                               ? windowInteriorFade(w->overhangs, f.pos.x, f.pos.y)
+                               : 0.0f;
         frame.fluffs.push_back({f.pos,
                                 effRadius,
-                                opacity,
-                                glint,
+                                opacity * (1.0f - 0.62f * fade),
+                                glint * (1.0f - 0.88f * fade),
                                 angleRad,
                                 stretchX,
                                 squashY,
@@ -2505,13 +2590,17 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
                 ? std::pow(std::max(0.0f, std::cos(c.flutterPhase * 1.35f)), 10.0f) *
                       c.retireAlpha
                 : 0.0f;
+        const float fade = softenAirborne
+                               ? windowInteriorFade(w->overhangs, c.pos.x, c.pos.y)
+                               : 0.0f;
         frame.crystals.push_back(
             {c.pos,
              effRadius,
              c.angle,
              tilt,
-             c.settleAlpha * c.retireAlpha * (twilight ? 0.90f : 1.0f),
-             shimmer,
+             c.settleAlpha * c.retireAlpha * (twilight ? 0.90f : 1.0f) *
+                 (1.0f - 0.74f * fade),
+             shimmer * (1.0f - 0.90f * fade),
              c.variant});
     }
 
@@ -2524,19 +2613,33 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
             {a.pos, a.radius, a.isMist ? a.life * 0.48f : 1.0f, a.shade, a.isMist});
     }
 
+    if (displayChanged || frame.bottomSand.revision != w->bottomRevision ||
+        frame.bottomSand.gridWidth != w->sandCols ||
+        frame.bottomSand.gridHeight != w->sandRows ||
+        frame.bottomSand.cells.size() != w->bottomSand.size())
+    {
+        frame.bottomSand.cells = w->bottomSand;
+    }
     frame.bottomSand.originY    = w->bottomBandOriginY();
     frame.bottomSand.cellDip    = kSandCellDip;
     frame.bottomSand.gridWidth  = w->sandCols;
     frame.bottomSand.gridHeight = w->sandRows;
     frame.bottomSand.revision   = w->bottomRevision;
-    frame.bottomSand.cells      = w->bottomSand;
+    frame.bottomSand.isEmpty    = w->topUsedRow >= w->sandRows;
 
-    frame.roofPiles.reserve(w->roofs.size());
+    std::size_t roofCount = 0;
     for (const RoofSurface &r : w->roofs)
     {
         if (r.dormant || r.topUsedRow >= r.rows)
             continue;
-        DreamyRoofPile pile;
+        if (roofCount == frame.roofPiles.size())
+            frame.roofPiles.emplace_back();
+        DreamyRoofPile &pile = frame.roofPiles[roofCount++];
+        if (displayChanged || pile.windowId != r.windowId ||
+            pile.revision != r.revision || pile.cells.size() != r.cells.size())
+        {
+            pile.cells = r.cells;
+        }
         pile.windowId     = r.windowId;
         pile.leftDip      = r.leftDip;
         pile.baseYDip     = r.topDip;
@@ -2545,9 +2648,8 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
         pile.gridHeight   = r.rows;
         pile.revision     = r.revision;
         pile.visibleSpans = r.visibleSpans;
-        pile.cells        = r.cells;
-        frame.roofPiles.push_back(std::move(pile));
     }
+    frame.roofPiles.resize(roofCount);
 }
 
 DreamyEngineStats DreamySnowEngine::stats() const noexcept

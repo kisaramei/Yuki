@@ -1,4 +1,8 @@
 #include "DisplayRegistry.h"
+#include "WindowsAppHost.h"
+#include "WindowsPlatformContracts.h"
+
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <array>
@@ -2135,6 +2139,53 @@ void TestShellTaskbarImplicitRegion(TestContext &test)
                "implicit Region origin participates in validation and the atomic taskbar epoch");
 }
 
+void TestWindowsPlatformContracts(TestContext &test)
+{
+    using namespace yuki::windows;
+
+    WindowsLogger logger;
+    OverlayWindowHost overlayHost;
+    WindowsOverlayBackendAdapter overlayAdapter(overlayHost, logger);
+    yuki::platform::IOverlayBackend &overlay = overlayAdapter;
+    const yuki::AppRuntime runtime;
+    const yuki::WindowSceneSnapshot windowScene;
+    test.check(overlay.areAllFullscreenOverlaysCleared(windowScene, true) &&
+                   overlay.renderAll(runtime, windowScene, false),
+               "overlay contract renders and clears an empty host");
+    overlay.discardDeviceResources();
+    overlay.destroyAll();
+
+    TrayAndPowerMonitor monitor;
+    const std::filesystem::path noSettingsFile;
+    WindowsSystemServicesAdapter systemAdapter(monitor, noSettingsFile);
+    yuki::platform::ISystemServices &system = systemAdapter;
+    test.check(system.loadSettings() == yuki::AppSettings{} &&
+                   !system.saveSettings(yuki::AppSettings{}) &&
+                   !system.isSessionLocked(),
+               "system contract delegates settings and session state");
+    (void)monitor.handleSessionChange(WTS_SESSION_LOCK);
+    test.check(system.isSessionLocked() && !system.openExternalUrl({}),
+               "system contract observes session changes and rejects an empty URL");
+
+    WindowsAppHost app;
+    WindowsConsoleShellAdapter consoleAdapter(app);
+    yuki::platform::IConsoleShell &console = consoleAdapter;
+    test.check(!console.openOrFocusConsole(),
+               "console contract requires a running Windows controller");
+    console.notifyUpdateChecking();
+    console.notifyUpdateResult(true, "v2.3.0", "Update available.");
+    console.closeConsoleWithoutRollback();
+
+    WindowsDesktopSceneBackendAdapter desktopAdapter(app);
+    yuki::platform::IDesktopSceneBackend &desktop = desktopAdapter;
+    const auto capture = desktop.captureScene(1234);
+    test.check(capture.desktop.timestampNanoseconds == 1234 &&
+                   capture.desktop.displays.size() == desktop.displayCount() &&
+                   capture.windowScene == desktop.windowSceneSnapshot() &&
+                   !capture.topologyRefreshInFlight && !desktop.refreshTopology(true),
+               "desktop contract projects the host snapshot and requires a controller for refresh");
+}
+
 void TestLiveEnumeration(TestContext &test)
 {
     const DPI_AWARENESS_CONTEXT threadContext =
@@ -2212,6 +2263,7 @@ int main()
     TestTaskbarRegionGeometry(test);
     TestTaskbarFullscreenExposure(test);
     TestShellTaskbarImplicitRegion(test);
+    TestWindowsPlatformContracts(test);
     TestLiveEnumeration(test);
     return test.finish();
 }

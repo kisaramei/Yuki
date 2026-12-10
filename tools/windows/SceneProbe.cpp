@@ -1,5 +1,5 @@
 #include "DisplayRegistry.h"
-#include "LegacySceneAdapter.h"
+#include "DesktopSceneProjector.h"
 #include "WindowSceneProvider.h"
 
 #include <windows.h>

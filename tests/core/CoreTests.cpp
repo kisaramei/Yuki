@@ -1,11 +1,20 @@
-#include "yuki/config/SnowConfig.h"
+#include "yuki/config/AppSettings.h"
+#include "yuki/dreamy/DreamySandRasterizer.h"
+#include "yuki/dreamy/DreamySnowConfig.h"
+#include "yuki/dreamy/DreamySnowEngine.h"
 #include "yuki/geometry/Types.h"
-#include "yuki/render/RenderFrame.h"
+#include "yuki/platform/IConsoleShell.h"
+#include "yuki/platform/IDesktopSceneBackend.h"
+#include "yuki/platform/IOverlayBackend.h"
+#include "yuki/platform/ISystemServices.h"
+#include "yuki/runtime/AppRuntime.h"
+#include "yuki/runtime/SuspendPolicy.h"
 #include "yuki/scene/SceneTracker.h"
 #include "yuki/scene/WindowScene.h"
 #include "yuki/simulation/DeterministicRng.h"
 #include "yuki/simulation/FixedStepScheduler.h"
-#include "yuki/simulation/SnowSimulation.h"
+#include "yuki/ui/ConsolePresenter.h"
+#include "yuki/update/ReleaseUpdatePolicy.h"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +24,7 @@
 #include <iostream>
 #include <limits>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -52,47 +62,6 @@ class TestContext
 [[nodiscard]] bool near(float lhs, float rhs, float tolerance = 0.0001f)
 {
     return std::fabs(lhs - rhs) <= tolerance;
-}
-
-constexpr float kExpectedLandedRenderCenterInsetRatio = 0.20f;
-
-[[nodiscard]] float physicalBottomFromLandedRenderInstance(
-    const yuki::ParticleInstance &particle) noexcept
-{
-    return particle.center.y +
-           particle.radius *
-               (1.0f - kExpectedLandedRenderCenterInsetRatio);
-}
-
-[[nodiscard]] float landedVisualOverlap(
-    const yuki::ParticleInstance &particle,
-    float                         carrierTop) noexcept
-{
-    return particle.center.y + particle.radius - carrierTop;
-}
-
-[[nodiscard]] yuki::TrackedScene makeScene(float width = 800.0f,
-                                           float height = 600.0f)
-{
-    yuki::TrackedScene scene;
-    scene.revision             = 1;
-    scene.timestampNanoseconds = 1'000'000'000;
-    yuki::DisplaySnapshot display;
-    display.id          = {1};
-    display.logicalSize = {width, height};
-    scene.displays.push_back(display);
-    return scene;
-}
-
-[[nodiscard]] yuki::DisplaySnapshot makeDisplay(std::uint64_t id,
-                                                float width,
-                                                float height,
-                                                float scale = 1.0f)
-{
-    return {{id},
-            {width, height},
-            {width * scale, height * scale},
-            {scale, scale}};
 }
 
 [[nodiscard]] yuki::WindowSceneInput makeWindowSceneInput(
@@ -139,83 +108,7 @@ constexpr float kExpectedLandedRenderCenterInsetRatio = 0.20f;
     return found == display.fragments.end() ? nullptr : &*found;
 }
 
-[[nodiscard]] bool framesEqual(const yuki::RenderFrame &lhs,
-                               const yuki::RenderFrame &rhs)
-{
-    if (!(lhs.displayId == rhs.displayId) ||
-        !(lhs.logicalSize == rhs.logicalSize) ||
-        !(lhs.pixelSize == rhs.pixelSize) ||
-        !(lhs.devicePixelsPerLogicalUnit ==
-          rhs.devicePixelsPerLogicalUnit) ||
-        lhs.simulationTick != rhs.simulationTick ||
-        lhs.showDisplayDebugOverlay != rhs.showDisplayDebugOverlay ||
-        lhs.particles.size() != rhs.particles.size())
-        return false;
-
-    for (std::size_t index = 0; index < lhs.particles.size(); ++index)
-    {
-        const auto &left  = lhs.particles[index];
-        const auto &right = rhs.particles[index];
-        if (!(left.center == right.center) || left.radius != right.radius ||
-            left.opacity != right.opacity ||
-            left.visualVariant != right.visualVariant)
-            return false;
-    }
-    return true;
-}
-
-[[nodiscard]] bool frameMetadataEqual(const yuki::RenderFrame &lhs,
-                                      const yuki::RenderFrame &rhs)
-{
-    return lhs.displayId == rhs.displayId &&
-           lhs.logicalSize == rhs.logicalSize &&
-           lhs.pixelSize == rhs.pixelSize &&
-           lhs.devicePixelsPerLogicalUnit ==
-               rhs.devicePixelsPerLogicalUnit &&
-           lhs.simulationTick == rhs.simulationTick &&
-           lhs.showDisplayDebugOverlay == rhs.showDisplayDebugOverlay &&
-           lhs.particles.size() == rhs.particles.size();
-}
-
-[[nodiscard]] bool particlePrefixEqual(const yuki::RenderFrame &lhs,
-                                       const yuki::RenderFrame &rhs,
-                                       std::size_t count)
-{
-    if (lhs.particles.size() < count || rhs.particles.size() < count)
-        return false;
-    for (std::size_t index = 0; index < count; ++index)
-    {
-        const auto &left = lhs.particles[index];
-        const auto &right = rhs.particles[index];
-        if (!(left.center == right.center) || left.radius != right.radius ||
-            left.opacity != right.opacity ||
-            left.visualVariant != right.visualVariant)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool particlePayloadsEqual(const yuki::RenderFrame &lhs,
-                                         const yuki::RenderFrame &rhs)
-{
-    if (lhs.particles.size() != rhs.particles.size())
-        return false;
-
-    for (std::size_t index = 0; index < lhs.particles.size(); ++index)
-    {
-        const auto &left  = lhs.particles[index];
-        const auto &right = rhs.particles[index];
-        if (!(left.center == right.center) || left.radius != right.radius ||
-            left.opacity != right.opacity ||
-            left.visualVariant != right.visualVariant)
-            return false;
-    }
-    return true;
-}
-
-void testGeometryAndConfig(TestContext &test)
+void testGeometryAndDreamyConfig(TestContext &test)
 {
     const yuki::Range range{1.0f, 3.0f};
     test.check(range.contains(1.0f), "half-open range contains its start");
@@ -235,19 +128,24 @@ void testGeometryAndConfig(TestContext &test)
     test.check(rect.size() == yuki::Size{20.0f, 20.0f},
                "rect reports its size");
 
-    yuki::SnowConfig invalid;
-    invalid.flakeCount     = 6000;
-    invalid.fallSpeedScale = std::numeric_limits<float>::infinity();
-    invalid.windStrength   = -100.0f;
-    const yuki::SnowConfig normalized = yuki::normalizeSnowConfig(invalid);
-    test.check(normalized.flakeCount == yuki::kMaximumFlakeCount,
-               "particle count is bounded");
+    yuki::DreamySnowConfig invalid;
+    invalid.densityScale     = 99.0f;
+    invalid.fallSpeedScale   = std::numeric_limits<float>::infinity();
+    invalid.windStrength     = -100.0f;
+    invalid.maxPileHeightDip = 1.0f;
+    invalid.crystalCount     = 999U;
+    const yuki::DreamySnowConfig normalized =
+        yuki::normalizeDreamySnowConfig(invalid);
+    test.check(normalized.densityScale == 2.5f,
+               "dreamy density scale is clamped to maximum");
     test.check(normalized.fallSpeedScale == 1.0f,
                "non-finite fall speed returns to default");
-    test.check(normalized.windStrength == yuki::kMinimumWindStrength,
-               "wind is clamped to its documented range");
-    test.check(yuki::isValidSnowConfig(normalized),
-               "normalized config is valid");
+    test.check(normalized.windStrength == -2.0f,
+               "dreamy wind is clamped to minimum");
+    test.check(normalized.maxPileHeightDip == 8.0f,
+               "dreamy pile height is clamped to minimum");
+    test.check(normalized.crystalCount <= 45U,
+               "dreamy crystal count is bounded");
 }
 
 void testDeterministicRng(TestContext &test)
@@ -272,7 +170,7 @@ void testDeterministicRng(TestContext &test)
     test.check(std::isfinite(extremeValue),
                "finite extreme uniform bounds cannot overflow the result");
 
-    yuki::DeterministicRng normalGolden(yuki::SnowSimulation::kDefaultSeed);
+    yuki::DeterministicRng normalGolden(0x594B4931U);
     constexpr std::uint32_t expectedNormalBits[] = {
         0x4008FA00U, 0x40FB6E34U, 0x408714BCU};
     for (const std::uint32_t bits : expectedNormalBits)
@@ -391,27 +289,13 @@ void testPointerHistory(TestContext &test)
     latchSnapshot.displays.push_back(
         {{1}, {800.0f, 600.0f}, {800.0f, 600.0f}, {1.0f, 1.0f}});
 
-    yuki::SnowConfig latchConfig;
-    latchConfig.flakeCount = 1;
-    latchConfig.pointerInteractionEnabled = true;
-    yuki::SnowSimulation latchedMovement;
-    yuki::SnowSimulation noMovement;
-    latchedMovement.reset(808U, makeScene(), latchConfig);
-    auto noMovementConfig = latchConfig;
-    noMovementConfig.pointerInteractionEnabled = false;
-    noMovement.reset(808U, makeScene(), noMovementConfig);
-    const yuki::Vec2 latchParticle =
-        latchedMovement.buildRenderFrame({1}).particles[0].center;
-
     latchSnapshot.pointer.valid        = true;
     latchSnapshot.pointer.displayId    = {1};
-    latchSnapshot.pointer.position     = {latchParticle.x - 30.0f,
-                                          latchParticle.y};
+    latchSnapshot.pointer.position     = {100.0f, 200.0f};
     latchSnapshot.timestampNanoseconds = 10'000'000'000;
     latchTracker.reconcile(latchSnapshot);
 
-    latchSnapshot.pointer.position = {latchParticle.x - 20.0f,
-                                      latchParticle.y};
+    latchSnapshot.pointer.position = {110.0f, 200.0f};
     latchSnapshot.timestampNanoseconds += 8'333'333;
     scene = latchTracker.reconcile(latchSnapshot);
     const auto zeroStepPlan =
@@ -426,26 +310,12 @@ void testPointerHistory(TestContext &test)
     test.check(consumingPlan.steps == 1 && scene.pointer.moving &&
                    scene.pointer.position == latchSnapshot.pointer.position,
                "pending movement survives until a fixed step can observe it");
-    latchedMovement.step(scene);
-    noMovement.step(makeScene());
-    const float consumedMovementDelta =
-        latchedMovement.buildRenderFrame({1}).particles[0].center.x -
-        noMovement.buildRenderFrame({1}).particles[0].center.x;
-    test.check(consumedMovementDelta > 0.0f,
-               "the first available fixed step consumes latched repulsion");
     latchTracker.consumePointerMovement();
 
     latchSnapshot.timestampNanoseconds += 16'666'667;
     scene = latchTracker.reconcile(latchSnapshot);
     test.check(!scene.pointer.moving,
                "consumed movement does not remain active indefinitely");
-    latchedMovement.step(scene);
-    noMovement.step(makeScene());
-    const float stationaryDelta =
-        latchedMovement.buildRenderFrame({1}).particles[0].center.x -
-        noMovement.buildRenderFrame({1}).particles[0].center.x;
-    test.check(near(stationaryDelta, consumedMovementDelta),
-               "stationary step does not replay consumed pointer movement");
 
     latchSnapshot.pointer.position = {30.0f, 10.0f};
     latchSnapshot.timestampNanoseconds += 1;
@@ -496,1650 +366,6 @@ void testPointerHistory(TestContext &test)
                "known display after unknown input starts a new baseline");
 }
 
-void testIneligiblePointerMovementIsNotReplayed(TestContext &test)
-{
-    auto runCase = [&test](bool interactionEnabled,
-                           std::uint32_t initialCount,
-                           std::string_view description) {
-        yuki::SceneTracker tracker;
-        yuki::DesktopSnapshot snapshot;
-        snapshot.displays.push_back(
-            {{1}, {800.0f, 600.0f}, {800.0f, 600.0f}, {1.0f, 1.0f}});
-        snapshot.pointer.valid = true;
-        snapshot.pointer.displayId = {1};
-        snapshot.pointer.position = {10.0f, 10.0f};
-        snapshot.timestampNanoseconds = 1'000'000'000;
-        tracker.reconcile(snapshot);
-
-        snapshot.pointer.position = {20.0f, 10.0f};
-        snapshot.timestampNanoseconds += 8'333'333;
-        yuki::TrackedScene scene = tracker.reconcile(snapshot);
-        test.check(scene.pointer.moving, description);
-
-        yuki::SnowConfig config;
-        config.flakeCount = initialCount;
-        config.pointerInteractionEnabled = interactionEnabled;
-        if (!config.pointerInteractionEnabled || config.flakeCount == 0)
-            tracker.consumePointerMovement();
-
-        snapshot.timestampNanoseconds += 8'333'334;
-        scene = tracker.reconcile(snapshot);
-        test.check(!scene.pointer.moving,
-                   "ineligible zero-step movement is discarded");
-
-        config.flakeCount = 1;
-        config.pointerInteractionEnabled = true;
-        yuki::SnowSimulation observed;
-        yuki::SnowSimulation reference;
-        observed.reset(909U, makeScene(), config);
-        reference.reset(909U, makeScene(), config);
-        observed.step(scene);
-        reference.step(makeScene());
-        test.check(framesEqual(observed.buildRenderFrame({1}),
-                               reference.buildRenderFrame({1})),
-                   "discarded movement is not replayed after eligibility returns");
-    };
-
-    runCase(false, 1, "disabled interaction still advances pointer history");
-    runCase(true, 0, "zero particles still advance pointer history");
-}
-
-void testCountsValidityAndHeadlessFrames(TestContext &test)
-{
-    const auto scene = makeScene();
-    yuki::SnowConfig config;
-    yuki::SnowSimulation simulation;
-    simulation.reset(1234U, scene, config);
-
-    auto stats = simulation.stats();
-    test.check(stats.particleCount == 1000 &&
-                   stats.invalidParticleCount == 0,
-               "default headless simulation starts with 1000 valid particles");
-    auto frame = simulation.buildRenderFrame({1});
-    test.check(frame.particles.size() == 1000,
-               "headless simulation produces a complete RenderFrame");
-
-    config.flakeCount = 0;
-    simulation.setConfig(config);
-    test.check(simulation.stats().particleCount == 0,
-               "particle count can change to zero");
-
-    config.flakeCount = 5000;
-    simulation.setConfig(config);
-    test.check(simulation.stats().particleCount == 5000,
-               "particle count can grow from zero to 5000");
-    frame = simulation.buildRenderFrame({1});
-    bool usesRespawnBand = frame.particles.size() == 5000;
-    for (const auto &particle : frame.particles)
-    {
-        usesRespawnBand = usesRespawnBand && particle.center.y >= -50.0f &&
-                          particle.center.y < -10.0f;
-    }
-    test.check(usesRespawnBand,
-               "runtime zero-to-5000 growth uses the top respawn band");
-    bool everyStepValid = true;
-    for (int step = 0; step < 180; ++step)
-    {
-        simulation.step(scene);
-        everyStepValid = everyStepValid &&
-                         simulation.stats().invalidParticleCount == 0;
-    }
-    test.check(everyStepValid,
-               "all 5000 particles remain valid after every fixed step");
-    stats = simulation.stats();
-    test.check(stats.particleCount == 5000 &&
-                   stats.invalidParticleCount == 0,
-               "5000 particles remain finite through complete simulation");
-    frame = simulation.buildRenderFrame({1});
-    bool finite = frame.particles.size() == 5000;
-    for (const auto &particle : frame.particles)
-    {
-        finite = finite && yuki::isFinite(particle.center) &&
-                 std::isfinite(particle.radius) && particle.radius > 0.0f &&
-                 std::isfinite(particle.opacity) && particle.opacity >= 0.0f &&
-                 particle.opacity <= 1.0f;
-    }
-    test.check(finite, "RenderFrame contains no NaN or infinity");
-}
-
-void testMultiDisplayQuotasAndFrames(TestContext &test)
-{
-    yuki::TrackedScene scene;
-    scene.displays = {makeDisplay(30, 300.0f, 100.0f, 2.0f),
-                      makeDisplay(10, 100.0f, 100.0f, 1.25f),
-                      makeDisplay(20, 200.0f, 100.0f, 1.5f)};
-
-    yuki::SnowConfig config;
-    config.flakeCount = 1000;
-    yuki::SnowSimulation simulation;
-    simulation.reset(7001U, scene, config);
-
-    const auto first = simulation.buildRenderFrame({10});
-    const auto second = simulation.buildRenderFrame({20});
-    const auto third = simulation.buildRenderFrame({30});
-    test.check(first.particles.size() == 167 &&
-                   second.particles.size() == 333 &&
-                   third.particles.size() == 500,
-               "largest-remainder quotas use logical display area");
-    test.check(first.particles.size() + second.particles.size() +
-                       third.particles.size() ==
-                   1000 &&
-                   simulation.stats().particleCount == 1000,
-               "1000 is an exact global count rather than a per-screen count");
-    test.check(third.logicalSize == yuki::Size{300.0f, 100.0f} &&
-                   third.pixelSize == yuki::Size{600.0f, 200.0f} &&
-                   third.devicePixelsPerLogicalUnit ==
-                       yuki::Vec2{2.0f, 2.0f},
-               "each RenderFrame carries its display-local size and scale");
-
-    config.flakeCount = 0;
-    simulation.setConfig(config);
-    test.check(simulation.buildRenderFrame({10}).particles.empty() &&
-                   simulation.buildRenderFrame({20}).particles.empty() &&
-                   simulation.buildRenderFrame({30}).particles.empty() &&
-                   simulation.stats().particleCount == 0,
-               "zero remains an exact global count across all displays");
-
-    config.flakeCount = 5000;
-    simulation.setConfig(config);
-    const auto maximumFirst = simulation.buildRenderFrame({10});
-    const auto maximumSecond = simulation.buildRenderFrame({20});
-    const auto maximumThird = simulation.buildRenderFrame({30});
-    test.check(maximumFirst.particles.size() == 833 &&
-                   maximumSecond.particles.size() == 1667 &&
-                   maximumThird.particles.size() == 2500 &&
-                   simulation.stats().particleCount == 5000,
-               "5000 is split by largest remainder with an exact total");
-    test.check(simulation.buildRenderFrame({99}).particles.empty() &&
-                   simulation.buildRenderFrame({99}).logicalSize ==
-                       yuki::Size{},
-               "an unknown DisplayId never receives another screen's particles");
-
-    auto mirrored = scene;
-    mirrored.displays.push_back(makeDisplay(20, 200.0f, 100.0f, 1.5f));
-    yuki::SnowSimulation mirrorSimulation;
-    mirrorSimulation.reset(7001U, mirrored, config);
-    test.check(mirrorSimulation.stats().particleCount == 5000 &&
-                   mirrorSimulation.buildRenderFrame({20}).particles.size() ==
-                       1667,
-               "duplicate logical display identities do not duplicate quota");
-}
-
-void testTopologyReconciliation(TestContext &test)
-{
-    yuki::TrackedScene twoDisplays;
-    twoDisplays.displays = {makeDisplay(2, 100.0f, 100.0f),
-                            makeDisplay(1, 100.0f, 100.0f)};
-    yuki::SnowConfig config;
-    config.flakeCount = 8;
-
-    yuki::SnowSimulation changed;
-    yuki::SnowSimulation unchanged;
-    changed.reset(811U, twoDisplays, config);
-    unchanged.reset(811U, twoDisplays, config);
-
-    auto threeDisplays = twoDisplays;
-    threeDisplays.displays.push_back(makeDisplay(3, 100.0f, 100.0f));
-    const std::uint64_t tickBeforeTopology = changed.stats().tickCount;
-    changed.reconcileDisplayTopology(threeDisplays);
-    test.check(changed.stats().tickCount == tickBeforeTopology,
-               "topology reconciliation does not advance fixed-step time");
-    changed.step(threeDisplays);
-    unchanged.step(twoDisplays);
-    const auto changedFirst = changed.buildRenderFrame({1});
-    const auto changedSecond = changed.buildRenderFrame({2});
-    const auto unchangedFirst = unchanged.buildRenderFrame({1});
-    const auto unchangedSecond = unchanged.buildRenderFrame({2});
-    test.check(changedFirst.particles.size() == 4 &&
-                   changedSecond.particles.size() == 4 &&
-                   changed.buildRenderFrame({3}).particles.empty() &&
-                   changed.stats().particleCount == 8,
-               "a small topology rebalance does not front-load its moves");
-    test.check(particlePrefixEqual(changedFirst, unchangedFirst, 4) &&
-                   particlePrefixEqual(changedSecond, unchangedSecond, 4),
-               "topology rebalance preserves existing particles instead of cloning them");
-
-    for (int step = 1; step < 14; ++step)
-        changed.step(threeDisplays);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 4 &&
-                   changed.buildRenderFrame({2}).particles.size() == 4 &&
-                   changed.buildRenderFrame({3}).particles.empty(),
-               "small topology quotas remain spread over the half-second window");
-
-    changed.step(threeDisplays);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
-                   changed.buildRenderFrame({2}).particles.size() == 4 &&
-                   changed.buildRenderFrame({3}).particles.size() == 1,
-               "the first of two quota moves occurs at the half-window point");
-
-    for (int step = 15; step < 29; ++step)
-        changed.step(threeDisplays);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
-                   changed.buildRenderFrame({2}).particles.size() == 4 &&
-                   changed.buildRenderFrame({3}).particles.size() == 1,
-               "the final quota move is not completed before step thirty");
-
-    changed.step(threeDisplays);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
-                   changed.buildRenderFrame({2}).particles.size() == 3 &&
-                   changed.buildRenderFrame({3}).particles.size() == 2 &&
-                   changed.stats().particleCount == 8,
-               "topology quota converges exactly on the thirtieth fixed step");
-
-    for (int step = 0; step < 3; ++step)
-        changed.step(threeDisplays);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 3 &&
-                   changed.buildRenderFrame({2}).particles.size() == 3 &&
-                   changed.buildRenderFrame({3}).particles.size() == 2 &&
-                   changed.stats().particleCount == 8,
-               "converged topology quotas remain stable");
-
-    yuki::TrackedScene oneDisplay;
-    oneDisplay.displays = {makeDisplay(1, 100.0f, 100.0f)};
-    changed.step(oneDisplay);
-    test.check(changed.buildRenderFrame({1}).particles.size() == 8 &&
-                   changed.buildRenderFrame({2}).particles.empty() &&
-                   changed.buildRenderFrame({3}).particles.empty() &&
-                   changed.stats().particleCount == 8 &&
-                   changed.stats().invalidParticleCount == 0,
-               "display removal recycles ownership into the surviving display");
-
-    yuki::TrackedScene landscape;
-    landscape.displays = {makeDisplay(1, 200.0f, 100.0f)};
-    config.flakeCount = 32;
-    yuki::SnowSimulation rotated;
-    rotated.reset(812U, landscape, config);
-    const auto before = rotated.buildRenderFrame({1});
-    yuki::TrackedScene portrait;
-    portrait.displays = {makeDisplay(1, 100.0f, 200.0f, 1.5f)};
-    rotated.step(portrait);
-    const auto after = rotated.buildRenderFrame({1});
-    bool positionsRescaled = after.particles.size() == before.particles.size();
-    for (std::size_t index = 0; index < before.particles.size(); ++index)
-    {
-        positionsRescaled = positionsRescaled &&
-            std::fabs(after.particles[index].center.x -
-                      before.particles[index].center.x * 0.5f) < 0.3f &&
-            after.particles[index].center.y >
-                before.particles[index].center.y * 2.0f;
-    }
-    test.check(positionsRescaled &&
-                   after.logicalSize == yuki::Size{100.0f, 200.0f} &&
-                   after.pixelSize == yuki::Size{150.0f, 300.0f},
-               "rotation rescales existing local positions and frame metadata");
-
-    yuki::SnowSimulation canonicalFirst;
-    yuki::SnowSimulation canonicalSecond;
-    auto reversed = twoDisplays;
-    std::reverse(reversed.displays.begin(), reversed.displays.end());
-    canonicalFirst.reset(813U, twoDisplays, config);
-    canonicalSecond.reset(813U, reversed, config);
-    test.check(framesEqual(canonicalFirst.buildRenderFrame({1}),
-                           canonicalSecond.buildRenderFrame({1})) &&
-                   framesEqual(canonicalFirst.buildRenderFrame({2}),
-                               canonicalSecond.buildRenderFrame({2})),
-               "display enumeration order cannot change deterministic replay");
-}
-
-void testDisplaySeamsAndExteriorEdges(TestContext &test)
-{
-    yuki::TrackedScene scene;
-    scene.displays = {makeDisplay(1, 100.0f, 1.0f),
-                      makeDisplay(2, 100.0f, 1.0f)};
-    yuki::SnowConfig config;
-    config.flakeCount = 1;
-    yuki::SnowSimulation transition;
-    transition.reset(9001U, scene, config);
-    const float initialX =
-        transition.buildRenderFrame({1}).particles.front().center.x;
-    scene.displayTransitions.push_back({{1},
-                                        {2},
-                                        yuki::DisplayEdge::bottom,
-                                        {0.0f, initialX + 10.0f},
-                                        yuki::DisplayEdge::top,
-                                        {0.0f, initialX + 10.0f},
-                                        {{1.0f, 1.0f}, {0.0f, -1.0f}}});
-    bool crossedSeam = false;
-    for (int step = 0; step < 30; ++step)
-    {
-        transition.step(scene);
-        if (!transition.buildRenderFrame({2}).particles.empty())
-        {
-            crossedSeam = true;
-            break;
-        }
-    }
-    if (crossedSeam)
-        transition.step(scene);
-    test.check(crossedSeam && transition.buildRenderFrame({1}).particles.empty() &&
-                   transition.buildRenderFrame({2}).particles.size() == 1 &&
-                   transition.stats().particleCount == 1,
-               "a partial L-shaped seam transfers one particle without copying");
-
-    yuki::SnowSimulation gap;
-    yuki::TrackedScene noTransition = scene;
-    noTransition.displayTransitions.clear();
-    gap.reset(9001U, noTransition, config);
-    bool recycledAtGap = false;
-    float previousY = gap.buildRenderFrame({1}).particles.front().center.y;
-    for (int step = 0; step < 30; ++step)
-    {
-        gap.step(noTransition);
-        const auto frame = gap.buildRenderFrame({1});
-        const float currentY = frame.particles.front().center.y;
-        recycledAtGap = recycledAtGap || currentY < previousY - 1.0f;
-        previousY = currentY;
-    }
-    test.check(recycledAtGap && gap.buildRenderFrame({2}).particles.empty() &&
-                   gap.stats().particleCount == 1,
-               "a physical gap or exterior boundary respawns without copying");
-
-    yuki::SnowSimulation malformed;
-    auto invalidTransition = noTransition;
-    invalidTransition.displayTransitions.push_back(
-        {{1},
-         {2},
-         yuki::DisplayEdge::bottom,
-         {0.0f, initialX + 10.0f},
-         yuki::DisplayEdge::top,
-         {0.0f, initialX + 10.0f},
-         {{1.0f, 1.0f}, {0.0f, 0.0f}}});
-    malformed.reset(9001U, invalidTransition, config);
-    for (int step = 0; step < 30; ++step)
-        malformed.step(invalidTransition);
-    test.check(malformed.buildRenderFrame({2}).particles.empty() &&
-                   malformed.stats().particleCount == 1,
-               "a transition whose transform misses the target edge is rejected");
-
-    yuki::TrackedScene veryShort;
-    veryShort.displays = {makeDisplay(1, 10.0f, 0.01f)};
-    yuki::SnowSimulation exterior;
-    exterior.reset(9002U, veryShort, config);
-    bool stayedInSpawnOrDisplayBounds = true;
-    for (int step = 0; step < 30; ++step)
-    {
-        exterior.step(veryShort);
-        const float y = exterior.buildRenderFrame({1}).particles.front().center.y;
-        stayedInSpawnOrDisplayBounds =
-            stayedInSpawnOrDisplayBounds && y < veryShort.displays[0].logicalSize.height;
-    }
-    test.check(stayedInSpawnOrDisplayBounds,
-               "a particle crossing an entire short display in one step respawns immediately");
-}
-
-void testTopologyTransitionReplay(TestContext &test)
-{
-    yuki::TrackedScene scene;
-    scene.displays = {makeDisplay(1, 100.0f, 1.0f),
-                      makeDisplay(2, 100.0f, 1.0f)};
-    yuki::SnowConfig config;
-    config.flakeCount = 1;
-
-    yuki::SnowSimulation first;
-    yuki::SnowSimulation second;
-    first.reset(9010U, scene, config);
-    second.reset(9010U, scene, config);
-    const float initialX = first.buildRenderFrame({1}).particles.front().center.x;
-    scene.displayTransitions.push_back({{1},
-                                        {2},
-                                        yuki::DisplayEdge::bottom,
-                                        {0.0f, initialX + 10.0f},
-                                        yuki::DisplayEdge::top,
-                                        {0.0f, initialX + 10.0f},
-                                        {{1.0f, 1.0f}, {0.0f, -1.0f}}});
-
-    bool replayEqual = true;
-    const auto compareAllFrames = [&]() {
-        replayEqual = replayEqual &&
-            framesEqual(first.buildRenderFrame({1}),
-                        second.buildRenderFrame({1})) &&
-            framesEqual(first.buildRenderFrame({2}),
-                        second.buildRenderFrame({2})) &&
-            framesEqual(first.buildRenderFrame({3}),
-                        second.buildRenderFrame({3})) &&
-            first.stats().particleCount == second.stats().particleCount &&
-            first.stats().invalidParticleCount ==
-                second.stats().invalidParticleCount &&
-            first.stats().tickCount == second.stats().tickCount;
-    };
-
-    bool crossedSeam = false;
-    for (int step = 0; step < 30 && !crossedSeam; ++step)
-    {
-        first.step(scene);
-        second.step(scene);
-        compareAllFrames();
-        crossedSeam = !first.buildRenderFrame({2}).particles.empty();
-    }
-
-    scene.displayTransitions.clear();
-    bool respawnedAtGap = false;
-    float previousY = first.buildRenderFrame({2}).particles.front().center.y;
-    for (int step = 0; step < 30 && !respawnedAtGap; ++step)
-    {
-        first.step(scene);
-        second.step(scene);
-        compareAllFrames();
-        const float currentY = first.buildRenderFrame({2}).particles.front().center.y;
-        respawnedAtGap = currentY < previousY - 1.0f;
-        previousY = currentY;
-    }
-
-    scene.displays.push_back(makeDisplay(3, 100.0f, 1.0f));
-    for (int step = 0; step < 30; ++step)
-    {
-        first.step(scene);
-        second.step(scene);
-        compareAllFrames();
-    }
-
-    test.check(crossedSeam && respawnedAtGap &&
-                   first.buildRenderFrame({1}).particles.size() == 1 &&
-                   first.buildRenderFrame({2}).particles.empty() &&
-                   first.buildRenderFrame({3}).particles.empty(),
-               "replay fixture exercises seam transfer, gap respawn, and topology rebalance");
-    test.check(replayEqual && first.stats().invalidParticleCount == 0 &&
-                   second.stats().invalidParticleCount == 0,
-               "same seed reproduces every frame across topology, seam, and gap paths");
-}
-
-void testForces(TestContext &test)
-{
-    const auto scene = makeScene();
-    yuki::SnowConfig baseConfig;
-    baseConfig.flakeCount = 1;
-
-    yuki::SnowSimulation base;
-    yuki::SnowSimulation fast;
-    base.reset(77U, scene, baseConfig);
-    auto fastConfig = baseConfig;
-    fastConfig.fallSpeedScale = 2.0f;
-    fast.reset(77U, scene, fastConfig);
-    base.step(scene);
-    fast.step(scene);
-    const auto baseAfter = base.buildRenderFrame({1});
-    const auto fastAfter = fast.buildRenderFrame({1});
-    test.check(fastAfter.particles[0].center.y >
-                   baseAfter.particles[0].center.y,
-               "fall speed scale changes gravity-directed motion");
-
-    yuki::SnowSimulation calm;
-    yuki::SnowSimulation windy;
-    calm.reset(91U, scene, baseConfig);
-    auto windConfig = baseConfig;
-    windConfig.windStrength = 1.0f;
-    windy.reset(91U, scene, windConfig);
-    calm.step(scene);
-    windy.step(scene);
-    test.check(windy.buildRenderFrame({1}).particles[0].center.x >
-                   calm.buildRenderFrame({1}).particles[0].center.x,
-               "positive wind adds positive horizontal motion");
-
-    yuki::SnowSimulation pointerOff;
-    yuki::SnowSimulation pointerOn;
-    auto pointerConfig = baseConfig;
-    pointerConfig.pointerInteractionEnabled = true;
-    pointerOff.reset(101U, scene, baseConfig);
-    pointerOn.reset(101U, scene, pointerConfig);
-    yuki::TrackedScene movingPointerScene = scene;
-    const auto initial = pointerOn.buildRenderFrame({1}).particles[0].center;
-    movingPointerScene.pointer.valid    = true;
-    movingPointerScene.pointer.moving   = true;
-    movingPointerScene.pointer.displayId = {1};
-    movingPointerScene.pointer.position = {initial.x - 20.0f, initial.y};
-    pointerOff.step(movingPointerScene);
-    pointerOn.step(movingPointerScene);
-    const float oneStepPointerDelta =
-        pointerOn.buildRenderFrame({1}).particles[0].center.x -
-        pointerOff.buildRenderFrame({1}).particles[0].center.x;
-    test.check(oneStepPointerDelta > 0.0f,
-               "moving pointer applies deterministic radial repulsion");
-    for (int step = 0; step < 3; ++step)
-    {
-        pointerOff.step(movingPointerScene);
-        pointerOn.step(movingPointerScene);
-    }
-    const float fourStepPointerDelta =
-        pointerOn.buildRenderFrame({1}).particles[0].center.x -
-        pointerOff.buildRenderFrame({1}).particles[0].center.x;
-    test.check(fourStepPointerDelta > oneStepPointerDelta,
-               "one moving pointer sample remains active across four substeps");
-
-    yuki::SnowSimulation noPointerReference;
-    yuki::SnowSimulation otherDisplayPointer;
-    noPointerReference.reset(303U, scene, pointerConfig);
-    otherDisplayPointer.reset(303U, scene, pointerConfig);
-    yuki::TrackedScene otherDisplayScene = scene;
-    const auto otherInitial =
-        otherDisplayPointer.buildRenderFrame({1}).particles[0].center;
-    otherDisplayScene.pointer.valid     = true;
-    otherDisplayScene.pointer.moving    = true;
-    otherDisplayScene.pointer.displayId = {2};
-    otherDisplayScene.pointer.position  = {otherInitial.x - 20.0f,
-                                           otherInitial.y};
-    noPointerReference.step(scene);
-    otherDisplayPointer.step(otherDisplayScene);
-    test.check(framesEqual(noPointerReference.buildRenderFrame({1}),
-                           otherDisplayPointer.buildRenderFrame({1})),
-               "pointer on another display cannot affect local particles");
-}
-
-void testCollisionLifecycleAndRespawn(TestContext &test)
-{
-    auto scene = makeScene(300.0f, 200.0f);
-    yuki::CarrierSurface carrier;
-    carrier.id           = {10};
-    carrier.displayId    = {1};
-    carrier.bounds       = {-400.0f, 25.0f, 700.0f, 100.0f};
-    carrier.canCarrySnow = true;
-    scene.carriers.push_back(carrier);
-
-    yuki::SnowConfig config;
-    config.flakeCount = 128;
-    yuki::SnowSimulation simulation;
-    simulation.reset(404U, scene, config);
-
-    bool sawLanding = false;
-    bool sawMelt    = false;
-    for (int step = 0; step < 700; ++step)
-    {
-        simulation.step(scene);
-        if (simulation.stats().landedCount != 0)
-        {
-            sawLanding = true;
-            const auto frame = simulation.buildRenderFrame({1});
-            for (const auto &particle : frame.particles)
-                sawMelt = sawMelt || particle.opacity < 0.799f;
-        }
-        if (sawLanding && sawMelt)
-            break;
-    }
-    test.check(sawLanding, "simple CarrierSurface catches falling particles");
-    test.check(sawMelt, "landed particle lifecycle fades over fixed time");
-
-    auto unsupportedScene = scene;
-    unsupportedScene.carriers.clear();
-    simulation.step(unsupportedScene);
-    test.check(simulation.stats().landedCount == 0,
-               "ordinary support removal returns landed particles to flight immediately");
-
-    auto backOnlyScene = makeScene(300.0f, 200.0f);
-    yuki::CarrierSurface backCarrier;
-    backCarrier.id           = {12};
-    backCarrier.displayId    = {1};
-    backCarrier.bounds       = {-400.0f, 25.0f, 700.0f, 100.0f};
-    backCarrier.canCarrySnow = true;
-    backOnlyScene.carriers.push_back(backCarrier);
-
-    auto occludedScene = backOnlyScene;
-    occludedScene.carriers.clear();
-    yuki::CarrierSurface frontBlocker;
-    frontBlocker.id           = {11};
-    frontBlocker.displayId    = {1};
-    frontBlocker.bounds       = {-400.0f, 0.0f, 700.0f, 100.0f};
-    frontBlocker.canCarrySnow = false;
-    occludedScene.carriers.push_back(frontBlocker);
-    occludedScene.carriers.push_back(backCarrier);
-
-    yuki::SnowConfig occlusionConfig;
-    occlusionConfig.flakeCount = 64;
-    yuki::SnowSimulation visibleBack;
-    yuki::SnowSimulation hiddenBack;
-    visibleBack.reset(606U, backOnlyScene, occlusionConfig);
-    hiddenBack.reset(606U, occludedScene, occlusionConfig);
-    bool backSurfaceReceivedSnow = false;
-    for (int step = 0; step < 600; ++step)
-    {
-        visibleBack.step(backOnlyScene);
-        hiddenBack.step(occludedScene);
-        if (visibleBack.stats().landedCount != 0)
-        {
-            backSurfaceReceivedSnow = true;
-            break;
-        }
-    }
-    test.check(backSurfaceReceivedSnow,
-               "unoccluded back CarrierSurface receives a collision");
-    test.check(hiddenBack.stats().landedCount == 0,
-               "front-to-back non-carrying rectangle occludes later landing");
-
-    auto tinyScene = makeScene(100.0f, 1.0f);
-    config.flakeCount = 1;
-    yuki::SnowSimulation respawn;
-    respawn.reset(505U, tinyScene, config);
-    float previousY = respawn.buildRenderFrame({1}).particles[0].center.y;
-    bool crossedBoundaryAndRespawned = false;
-    for (int step = 0; step < 120; ++step)
-    {
-        respawn.step(tinyScene);
-        const float currentY =
-            respawn.buildRenderFrame({1}).particles[0].center.y;
-        if (currentY < previousY - 5.0f)
-        {
-            crossedBoundaryAndRespawned = true;
-            break;
-        }
-        previousY = currentY;
-    }
-    test.check(crossedBoundaryAndRespawned,
-               "bottom boundary deterministically respawns a particle");
-    test.check(respawn.stats().invalidParticleCount == 0,
-               "respawn preserves all particle invariants");
-}
-
-void testCarrierTangentGeometry(TestContext &test)
-{
-    constexpr float carrierTop = 25.0f;
-    auto scene = makeScene(300.0f, 200.0f);
-    scene.carriers.push_back({{20},
-                              {1},
-                              {0.0f, carrierTop, 300.0f, 100.0f},
-                              true});
-
-    yuki::SnowConfig config;
-    config.flakeCount = 1;
-    config.fallSpeedScale = 3.0f;
-
-    constexpr std::size_t seedCount = 2;
-    constexpr std::uint32_t seeds[seedCount] = {701U, 1701U};
-    float landedRadii[2] = {};
-    bool allLanded = true;
-    bool allLandingTangents = true;
-    bool allMeltTangents = true;
-    bool allReplayFramesEqual = true;
-    bool allMelted = true;
-    bool ordinarySupportLossDetaches = true;
-    bool falseSupportDetaches = true;
-    bool thinFrontPreservesBackSupport = true;
-    bool movedSupportFollowsStableIdentity = true;
-
-    for (std::size_t seedIndex = 0; seedIndex < seedCount;
-         ++seedIndex)
-    {
-        yuki::SnowSimulation simulation;
-        yuki::SnowSimulation replay;
-        simulation.reset(seeds[seedIndex], scene, config);
-        replay.reset(seeds[seedIndex], scene, config);
-
-        yuki::RenderFrame landedFrame;
-        bool landed = false;
-        for (int step = 0; step < 600; ++step)
-        {
-            simulation.step(scene);
-            replay.step(scene);
-            const yuki::RenderFrame frame = simulation.buildRenderFrame({1});
-            allReplayFramesEqual = allReplayFramesEqual &&
-                                   framesEqual(frame,
-                                               replay.buildRenderFrame({1}));
-            if (simulation.stats().landedCount == 1)
-            {
-                landedFrame = frame;
-                landed = true;
-                break;
-            }
-        }
-
-        allLanded = allLanded && landed;
-        if (!landed || landedFrame.particles.size() != 1)
-        {
-            allLandingTangents = false;
-            allMeltTangents = false;
-            allMelted = false;
-            ordinarySupportLossDetaches = false;
-            falseSupportDetaches = false;
-            continue;
-        }
-
-        const auto &landedParticle = landedFrame.particles[0];
-        landedRadii[seedIndex] = landedParticle.radius;
-        allLandingTangents = allLandingTangents &&
-            near(physicalBottomFromLandedRenderInstance(landedParticle),
-                 carrierTop) &&
-            near(landedVisualOverlap(landedParticle, carrierTop),
-                 landedParticle.radius *
-                     kExpectedLandedRenderCenterInsetRatio);
-
-        yuki::SnowSimulation withoutSupport = simulation;
-        auto unsupportedScene = scene;
-        unsupportedScene.carriers.clear();
-        withoutSupport.step(unsupportedScene);
-        const yuki::RenderFrame unsupportedFrame =
-            withoutSupport.buildRenderFrame({1});
-        ordinarySupportLossDetaches = ordinarySupportLossDetaches &&
-            withoutSupport.stats().landedCount == 0 &&
-            unsupportedFrame.particles.size() == 1 &&
-            near(unsupportedFrame.particles[0].center.y,
-                 carrierTop - landedParticle.radius + 2.0f);
-
-        yuki::SnowSimulation withFalseSupport = simulation;
-        auto falseSupportScene = scene;
-        falseSupportScene.carriers[0].canCarrySnow = false;
-        withFalseSupport.step(falseSupportScene);
-        const yuki::RenderFrame falseSupportFrame =
-            withFalseSupport.buildRenderFrame({1});
-        falseSupportDetaches = falseSupportDetaches &&
-            withFalseSupport.stats().landedCount == 0 &&
-            falseSupportFrame.particles.size() == 1 &&
-            near(falseSupportFrame.particles[0].center.y,
-                 carrierTop - landedParticle.radius + 2.0f);
-
-        yuki::SnowSimulation withThinFront = simulation;
-        auto thinFrontScene = scene;
-        thinFrontScene.carriers.insert(
-            thinFrontScene.carriers.begin(),
-            {{22},
-             {1},
-             {0.0f,
-              carrierTop - 5.0f,
-              300.0f,
-              carrierTop - 1.0f},
-             false});
-        withThinFront.step(thinFrontScene);
-        const yuki::RenderFrame thinFrontFrame =
-            withThinFront.buildRenderFrame({1});
-        thinFrontPreservesBackSupport = thinFrontPreservesBackSupport &&
-            withThinFront.stats().landedCount == 1 &&
-            thinFrontFrame.particles.size() == 1 &&
-            near(physicalBottomFromLandedRenderInstance(
-                     thinFrontFrame.particles[0]),
-                 carrierTop);
-
-        yuki::SnowSimulation withLoweredSupport = simulation;
-        auto loweredSupportScene = scene;
-        loweredSupportScene.carriers[0].bounds.top += 5.0f;
-        withLoweredSupport.step(loweredSupportScene);
-        const yuki::RenderFrame loweredSupportFrame =
-            withLoweredSupport.buildRenderFrame({1});
-        movedSupportFollowsStableIdentity =
-            movedSupportFollowsStableIdentity &&
-            withLoweredSupport.stats().landedCount == 1 &&
-            loweredSupportFrame.particles.size() == 1 &&
-            near(physicalBottomFromLandedRenderInstance(
-                     loweredSupportFrame.particles[0]),
-                 carrierTop + 5.0f);
-
-        const float landingRadius = landedParticle.radius;
-        float finalRadius = landingRadius;
-        for (int meltStep = 0; meltStep < 8; ++meltStep)
-        {
-            simulation.step(scene);
-            replay.step(scene);
-            const yuki::RenderFrame frame = simulation.buildRenderFrame({1});
-            const yuki::RenderFrame replayFrame = replay.buildRenderFrame({1});
-            allReplayFramesEqual = allReplayFramesEqual &&
-                                   framesEqual(frame, replayFrame);
-            if (simulation.stats().landedCount != 1 ||
-                frame.particles.size() != 1)
-            {
-                allMeltTangents = false;
-                allMelted = false;
-                break;
-            }
-            const auto &particle = frame.particles[0];
-            allMeltTangents = allMeltTangents &&
-                              near(physicalBottomFromLandedRenderInstance(
-                                       particle),
-                                   carrierTop) &&
-                              near(landedVisualOverlap(particle, carrierTop),
-                                   particle.radius *
-                                       kExpectedLandedRenderCenterInsetRatio);
-            finalRadius = particle.radius;
-        }
-        allMelted = allMelted && finalRadius < landingRadius;
-    }
-
-    test.check(allLanded,
-               "fixed seeds produce landed particles for tangent checks");
-    test.check(!near(landedRadii[0], landedRadii[1]),
-               "different deterministic radii share the carrier tangent contract");
-    test.check(allLandingTangents,
-               "landed RenderFrames add only the radius-proportional visual inset");
-    test.check(allMeltTangents && allMelted,
-               "melting updates the visual inset from each current radius");
-    test.check(allReplayFramesEqual,
-               "carrier landing and melting replay identical RenderFrames");
-    test.check(ordinarySupportLossDetaches,
-               "ordinary support loss detaches without a transient grace flag");
-    test.check(falseSupportDetaches,
-               "false support detaches without retaining the landed render inset");
-    test.check(thinFrontPreservesBackSupport,
-               "a thin front carrier ending above contact cannot steal back support");
-    test.check(movedSupportFollowsStableIdentity,
-               "moving a stable support id moves its landed tangent");
-
-    const auto shallowOverlapDoesNotLand = []() {
-        auto airborneScene = makeScene(300.0f, 200.0f);
-        yuki::SnowConfig airborneConfig;
-        airborneConfig.flakeCount = 1;
-        airborneConfig.fallSpeedScale = 3.0f;
-        yuki::SnowSimulation simulation;
-        simulation.reset(3701U, airborneScene, airborneConfig);
-
-        for (int step = 0; step < 600; ++step)
-        {
-            const yuki::RenderFrame before =
-                simulation.buildRenderFrame({1});
-            if (before.particles.size() == 1)
-            {
-                const auto &particle = before.particles[0];
-                const float previousBottom =
-                    particle.center.y + particle.radius;
-                if (previousBottom > 10.0f && previousBottom < 100.0f)
-                {
-                    const float shallowTop = previousBottom - 0.5f;
-                    auto overlapScene = airborneScene;
-                    overlapScene.carriers.push_back(
-                        {{23},
-                         {1},
-                         {-400.0f,
-                          shallowTop,
-                          700.0f,
-                          shallowTop + 20.0f},
-                         true});
-                    simulation.step(overlapScene);
-                    return simulation.stats().landedCount == 0;
-                }
-            }
-            simulation.step(airborneScene);
-        }
-        return false;
-    };
-    test.check(shallowOverlapDoesNotLand(),
-               "a dynamically added shallow-overlap carrier does not absorb a particle");
-
-    const auto crossingSweepLands = [](float fallSpeedScale,
-                                       std::uint32_t seed) {
-        auto airborneScene = makeScene(300.0f, 200.0f);
-        yuki::SnowConfig airborneConfig;
-        airborneConfig.flakeCount = 1;
-        airborneConfig.fallSpeedScale = fallSpeedScale;
-        yuki::SnowSimulation simulation;
-        simulation.reset(seed, airborneScene, airborneConfig);
-
-        for (int step = 0; step < 600; ++step)
-        {
-            const yuki::RenderFrame before =
-                simulation.buildRenderFrame({1});
-            if (before.particles.size() != 1)
-                return false;
-
-            const auto &beforeParticle = before.particles[0];
-            const float previousBottom =
-                beforeParticle.center.y + beforeParticle.radius;
-            if (previousBottom > 10.0f && previousBottom < 100.0f)
-            {
-                yuki::SnowSimulation probe = simulation;
-                probe.step(airborneScene);
-                const yuki::RenderFrame proposed =
-                    probe.buildRenderFrame({1});
-                if (proposed.particles.size() != 1)
-                    return false;
-                const float proposedBottom =
-                    proposed.particles[0].center.y +
-                    proposed.particles[0].radius;
-                if (!(previousBottom < proposedBottom))
-                    return false;
-
-                const float carrierTopAtCrossing =
-                    (previousBottom + proposedBottom) * 0.5f;
-                auto sweepScene = airborneScene;
-                sweepScene.carriers.push_back(
-                    {{24},
-                     {1},
-                     {-400.0f,
-                      carrierTopAtCrossing,
-                      700.0f,
-                      carrierTopAtCrossing + 20.0f},
-                     true});
-                simulation.step(sweepScene);
-                const yuki::RenderFrame landed =
-                    simulation.buildRenderFrame({1});
-                return simulation.stats().landedCount == 1 &&
-                       landed.particles.size() == 1 &&
-                       near(physicalBottomFromLandedRenderInstance(
-                                landed.particles[0]),
-                            carrierTopAtCrossing);
-            }
-            simulation.step(airborneScene);
-        }
-        return false;
-    };
-    test.check(crossingSweepLands(1.0f, 4701U),
-               "a normal-speed bottom crossing lands at its swept TOI");
-    test.check(crossingSweepLands(3.0f, 5701U),
-               "a high-speed bottom crossing lands at its swept TOI");
-
-    auto unitScaleScene = scene;
-    unitScaleScene.displays = {makeDisplay(1, 300.0f, 200.0f, 1.0f)};
-    auto scaledScene = scene;
-    scaledScene.displays = {makeDisplay(1, 300.0f, 200.0f, 1.5f)};
-    yuki::SnowSimulation unitScaleSimulation;
-    yuki::SnowSimulation scaledSimulation;
-    unitScaleSimulation.reset(6701U, unitScaleScene, config);
-    scaledSimulation.reset(6701U, scaledScene, config);
-    bool scaleIsPurelyProportional = false;
-    for (int step = 0; step < 600; ++step)
-    {
-        unitScaleSimulation.step(unitScaleScene);
-        scaledSimulation.step(scaledScene);
-        if (unitScaleSimulation.stats().landedCount != 1 ||
-            scaledSimulation.stats().landedCount != 1)
-        {
-            continue;
-        }
-
-        const yuki::RenderFrame unitFrame =
-            unitScaleSimulation.buildRenderFrame({1});
-        const yuki::RenderFrame scaledFrame =
-            scaledSimulation.buildRenderFrame({1});
-        if (unitFrame.particles.size() == 1 &&
-            scaledFrame.particles.size() == 1)
-        {
-            const float unitOverlap =
-                landedVisualOverlap(unitFrame.particles[0], carrierTop);
-            const float scaledOverlap =
-                landedVisualOverlap(scaledFrame.particles[0], carrierTop);
-            const float unitPixelOverlap =
-                unitOverlap * unitFrame.devicePixelsPerLogicalUnit.y;
-            const float scaledPixelOverlap =
-                scaledOverlap * scaledFrame.devicePixelsPerLogicalUnit.y;
-            scaleIsPurelyProportional =
-                particlePayloadsEqual(unitFrame, scaledFrame) &&
-                near(unitOverlap,
-                     unitFrame.particles[0].radius *
-                         kExpectedLandedRenderCenterInsetRatio) &&
-                near(scaledOverlap, unitOverlap) &&
-                near(scaledPixelOverlap, unitPixelOverlap * 1.5f);
-        }
-        break;
-    }
-    test.check(scaleIsPurelyProportional,
-               "the landed visual inset scales only through frame pixel metadata");
-
-    constexpr float nearZeroTop = 0.25f;
-    auto nearZeroScene = makeScene(300.0f, 200.0f);
-    nearZeroScene.carriers.push_back({{21},
-                                      {1},
-                                      {0.0f, nearZeroTop, 300.0f, 100.0f},
-                                      true});
-    yuki::SnowSimulation nearZero;
-    nearZero.reset(2701U, nearZeroScene, config);
-    bool nearZeroLandedFinite = false;
-    for (int step = 0; step < 600; ++step)
-    {
-        nearZero.step(nearZeroScene);
-        if (nearZero.stats().landedCount != 1)
-            continue;
-
-        const yuki::RenderFrame frame = nearZero.buildRenderFrame({1});
-        if (frame.particles.size() == 1)
-        {
-            const auto &particle = frame.particles[0];
-            nearZeroLandedFinite = std::isfinite(particle.center.y) &&
-                std::isfinite(particle.radius) &&
-                near(physicalBottomFromLandedRenderInstance(particle),
-                     nearZeroTop) &&
-                nearZero.stats().invalidParticleCount == 0;
-        }
-        break;
-    }
-    test.check(nearZeroLandedFinite,
-               "a carrier top near zero keeps tangent particle state finite");
-}
-
-void testIndependentCarrierLifecycles(TestContext &test)
-{
-    constexpr yuki::CarrierId groundId{41};
-    constexpr yuki::CarrierId popupId{42};
-    constexpr yuki::CarrierId windowCarrierId{43};
-    constexpr yuki::WindowId windowOwnerId{7001};
-    constexpr float popupTop = 180.0f;
-    constexpr float windowTop = 125.0f;
-    constexpr float groundTop = 230.0f;
-    constexpr std::uint32_t hiddenSteps = 8U * 60U;
-
-    const yuki::CarrierSurface ground{
-        groundId,
-        {1},
-        {0.0f, groundTop, 320.0f, 240.0f},
-        true};
-    const yuki::CarrierSurface popup{
-        popupId,
-        {1},
-        {0.0f, popupTop, 320.0f, 240.0f},
-        true};
-    const yuki::CarrierSurface windowTopCarrier{
-        windowCarrierId,
-        {1},
-        {0.0f, windowTop, 320.0f, windowTop + 1.0f},
-        true,
-        windowOwnerId};
-
-    auto groundScene = makeScene(320.0f, 240.0f);
-    groundScene.carriers = {ground};
-
-    auto popupScene = groundScene;
-    popupScene.carriers.insert(popupScene.carriers.begin(), popup);
-
-    yuki::SnowConfig config;
-    config.flakeCount = 1;
-    config.fallSpeedScale = 3.0f;
-
-    const auto landOne = [&config](std::uint32_t seed,
-                                   const yuki::TrackedScene &scene) {
-        yuki::SnowSimulation simulation;
-        simulation.reset(seed, scene, config);
-        for (int step = 0;
-             step < 600 && simulation.stats().landedCount == 0;
-             ++step)
-        {
-            simulation.step(scene);
-        }
-        return simulation;
-    };
-
-    yuki::SnowSimulation groundSnow = landOne(7701U, groundScene);
-    const yuki::RenderFrame groundBefore =
-        groundSnow.buildRenderFrame({1});
-    const bool groundEstablished =
-        groundSnow.stats().landedCount == 1 &&
-        groundBefore.particles.size() == 1 &&
-        near(physicalBottomFromLandedRenderInstance(
-                 groundBefore.particles[0]),
-             groundTop);
-    test.check(groundEstablished,
-               "ground fixture establishes one landed particle");
-    if (!groundEstablished)
-        return;
-
-    yuki::SnowSimulation groundWithoutPopup = groundSnow;
-    float previousGroundRadius = groundBefore.particles[0].radius;
-    bool groundStayedVisibleAndIndependent = true;
-    for (std::uint32_t step = 0; step < 120U; ++step)
-    {
-        groundSnow.step(popupScene);
-        groundWithoutPopup.step(groundScene);
-        const yuki::RenderFrame withPopup =
-            groundSnow.buildRenderFrame({1});
-        const yuki::RenderFrame withoutPopup =
-            groundWithoutPopup.buildRenderFrame({1});
-        groundStayedVisibleAndIndependent =
-            groundStayedVisibleAndIndependent &&
-            groundSnow.stats().landedCount == 1 &&
-            groundSnow.stats().invalidParticleCount == 0 &&
-            withPopup.particles.size() == 1 &&
-            particlePayloadsEqual(withPopup, withoutPopup) &&
-            near(physicalBottomFromLandedRenderInstance(
-                     withPopup.particles[0]),
-                 groundTop) &&
-            withPopup.particles[0].radius < previousGroundRadius;
-        if (!withPopup.particles.empty())
-            previousGroundRadius = withPopup.particles[0].radius;
-    }
-    test.check(groundStayedVisibleAndIndependent,
-               "popup leaves existing ground snow rendered, tangent and normally melting on its original carrier");
-
-    yuki::SnowSimulation coexistingSnow =
-        landOne(7801U, groundScene);
-    yuki::SnowConfig twoParticleConfig = config;
-    twoParticleConfig.flakeCount = 2;
-    coexistingSnow.setConfig(twoParticleConfig);
-    for (int step = 0;
-         step < 600 && coexistingSnow.stats().landedCount != 2;
-         ++step)
-    {
-        coexistingSnow.step(popupScene);
-    }
-    const yuki::RenderFrame coexistingBeforeHide =
-        coexistingSnow.buildRenderFrame({1});
-    const auto groundParticleBeforeHide = std::find_if(
-        coexistingBeforeHide.particles.begin(),
-        coexistingBeforeHide.particles.end(),
-        [](const yuki::ParticleInstance &particle) {
-            return near(physicalBottomFromLandedRenderInstance(particle),
-                        groundTop);
-        });
-    const auto popupParticleBeforeHide = std::find_if(
-        coexistingBeforeHide.particles.begin(),
-        coexistingBeforeHide.particles.end(),
-        [](const yuki::ParticleInstance &particle) {
-            return near(physicalBottomFromLandedRenderInstance(particle),
-                        popupTop);
-        });
-    const bool independentPilesEstablished =
-        coexistingSnow.stats().landedCount == 2 &&
-        coexistingBeforeHide.particles.size() == 2 &&
-        groundParticleBeforeHide != coexistingBeforeHide.particles.end() &&
-        popupParticleBeforeHide != coexistingBeforeHide.particles.end();
-    test.check(independentPilesEstablished,
-               "ground and expanded taskbar hold distinct simultaneous snow particles");
-    if (!independentPilesEstablished)
-        return;
-
-    const yuki::ParticleInstance groundBeforeTaskbarHide =
-        *groundParticleBeforeHide;
-    const yuki::ParticleInstance popupBeforeTaskbarHide =
-        *popupParticleBeforeHide;
-    coexistingSnow.step(groundScene);
-    const yuki::RenderFrame coexistingAfterHide =
-        coexistingSnow.buildRenderFrame({1});
-    const auto groundParticleAfterHide = std::find_if(
-        coexistingAfterHide.particles.begin(),
-        coexistingAfterHide.particles.end(),
-        [](const yuki::ParticleInstance &particle) {
-            return near(physicalBottomFromLandedRenderInstance(particle),
-                        groundTop);
-        });
-    const auto releasedPopupParticle = std::find_if(
-        coexistingAfterHide.particles.begin(),
-        coexistingAfterHide.particles.end(),
-        [&popupBeforeTaskbarHide](const yuki::ParticleInstance &particle) {
-            return near(particle.center.x,
-                        popupBeforeTaskbarHide.center.x) &&
-                   !near(physicalBottomFromLandedRenderInstance(particle),
-                         groundTop);
-        });
-    test.check(coexistingSnow.stats().landedCount == 1 &&
-                   coexistingAfterHide.particles.size() == 2 &&
-                   groundParticleAfterHide !=
-                       coexistingAfterHide.particles.end() &&
-                   releasedPopupParticle !=
-                       coexistingAfterHide.particles.end() &&
-                   near(groundParticleAfterHide->center.x,
-                        groundBeforeTaskbarHide.center.x) &&
-                   groundParticleAfterHide->radius <
-                       groundBeforeTaskbarHide.radius &&
-                   near(releasedPopupParticle->center.y,
-                        popupBeforeTaskbarHide.center.y -
-                            popupBeforeTaskbarHide.radius *
-                                kExpectedLandedRenderCenterInsetRatio +
-                            2.0f) &&
-                   releasedPopupParticle->center.y <
-                       groundTop - releasedPopupParticle->radius,
-               "taskbar hide leaves ground snow in place and releases only taskbar snow");
-
-    yuki::SnowSimulation popupSnow = landOne(8701U, popupScene);
-    const yuki::RenderFrame popupAtLanding =
-        popupSnow.buildRenderFrame({1});
-    const bool popupEstablished =
-        popupSnow.stats().landedCount == 1 &&
-        popupAtLanding.particles.size() == 1 &&
-        near(physicalBottomFromLandedRenderInstance(
-                 popupAtLanding.particles[0]),
-             popupTop);
-    test.check(popupEstablished,
-               "new snow lands independently on the expanded taskbar top");
-    if (!popupEstablished)
-        return;
-
-    for (int meltStep = 0; meltStep < 30; ++meltStep)
-        popupSnow.step(popupScene);
-    const yuki::RenderFrame popupBeforeHide =
-        popupSnow.buildRenderFrame({1});
-    const bool taskbarSnowMeltedBeforeHide =
-        popupSnow.stats().landedCount == 1 &&
-        popupBeforeHide.particles.size() == 1 &&
-        popupBeforeHide.particles[0].radius <
-            popupAtLanding.particles[0].radius &&
-        popupBeforeHide.particles[0].opacity <
-            popupAtLanding.particles[0].opacity;
-    test.check(taskbarSnowMeltedBeforeHide,
-               "taskbar release fixture begins with partially melted snow");
-    if (!taskbarSnowMeltedBeforeHide)
-        return;
-
-    popupSnow.step(groundScene);
-    const yuki::RenderFrame popupDetached =
-        popupSnow.buildRenderFrame({1});
-    const float landedPhysicalCenter =
-        popupBeforeHide.particles[0].center.y -
-        popupBeforeHide.particles[0].radius *
-            kExpectedLandedRenderCenterInsetRatio;
-    const bool detachedAtTaskbar =
-        popupSnow.stats().landedCount == 0 &&
-        popupDetached.particles.size() == 1 &&
-        popupDetached.particles[0].visualVariant ==
-            popupBeforeHide.particles[0].visualVariant &&
-        near(popupDetached.particles[0].center.x,
-             popupBeforeHide.particles[0].center.x) &&
-        near(popupDetached.particles[0].center.y,
-             landedPhysicalCenter + 2.0f) &&
-        popupDetached.particles[0].center.y <
-            groundTop - popupDetached.particles[0].radius;
-    popupSnow.step(groundScene);
-    const yuki::RenderFrame popupFalling =
-        popupSnow.buildRenderFrame({1});
-    const bool resumedGravity =
-        popupSnow.stats().landedCount == 0 &&
-        popupFalling.particles.size() == 1 &&
-        popupFalling.particles[0].center.y >
-            popupDetached.particles[0].center.y &&
-        popupFalling.particles[0].radius <=
-            popupDetached.particles[0].radius &&
-        popupFalling.particles[0].opacity <=
-            popupDetached.particles[0].opacity;
-    float previousReleasedRadius = popupFalling.particles.empty()
-                                       ? 0.0f
-                                       : popupFalling.particles[0].radius;
-    float previousReleasedOpacity = popupFalling.particles.empty()
-                                        ? 0.0f
-                                        : popupFalling.particles[0].opacity;
-    bool releasedSnowNeverRegrew = resumedGravity;
-    for (int step = 0;
-         step < 240 && popupSnow.stats().landedCount == 0;
-         ++step)
-    {
-        popupSnow.step(groundScene);
-        const yuki::RenderFrame frame = popupSnow.buildRenderFrame({1});
-        if (frame.particles.size() != 1)
-        {
-            releasedSnowNeverRegrew = false;
-            continue;
-        }
-        releasedSnowNeverRegrew = releasedSnowNeverRegrew &&
-            frame.particles[0].radius <= previousReleasedRadius &&
-            frame.particles[0].opacity <= previousReleasedOpacity;
-        previousReleasedRadius = frame.particles[0].radius;
-        previousReleasedOpacity = frame.particles[0].opacity;
-    }
-    const yuki::RenderFrame popupOnGround =
-        popupSnow.buildRenderFrame({1});
-    test.check(detachedAtTaskbar && resumedGravity,
-               "taskbar snow detaches at its current coordinates and resumes gravity");
-    test.check(releasedSnowNeverRegrew &&
-                   popupSnow.stats().landedCount == 1 &&
-                   popupOnGround.particles.size() == 1 &&
-                   near(physicalBottomFromLandedRenderInstance(
-                            popupOnGround.particles[0]),
-                        groundTop) &&
-                   popupOnGround.particles[0].radius <=
-                       popupBeforeHide.particles[0].radius &&
-                   popupOnGround.particles[0].opacity <=
-                       popupBeforeHide.particles[0].opacity,
-               "released taskbar snow reaches ground without radius or opacity regrowth");
-
-    auto windowScene = groundScene;
-    windowScene.windowObservationValid = true;
-    windowScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    windowScene.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::eligibleVisible}};
-    windowScene.carriers.insert(
-        windowScene.carriers.begin(), windowTopCarrier);
-
-    yuki::SnowSimulation windowSnow = landOne(9701U, windowScene);
-    const yuki::RenderFrame windowBeforeSuppression =
-        windowSnow.buildRenderFrame({1});
-    const bool windowEstablished =
-        windowSnow.stats().landedCount == 1 &&
-        windowBeforeSuppression.particles.size() == 1 &&
-        near(physicalBottomFromLandedRenderInstance(
-                 windowBeforeSuppression.particles[0]),
-             windowTop);
-    test.check(windowEstablished,
-               "window fixture establishes snow on an owned top carrier");
-    if (!windowEstablished)
-        return;
-
-    yuki::SnowSimulation oneVisibleWindowStep = windowSnow;
-    oneVisibleWindowStep.step(windowScene);
-    const yuki::RenderFrame expectedWindowAfterRestore =
-        oneVisibleWindowStep.buildRenderFrame({1});
-
-    auto fullscreenSuppressed = groundScene;
-    fullscreenSuppressed.windowObservationValid = true;
-    fullscreenSuppressed.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    fullscreenSuppressed.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::eligibleSuppressed}};
-    bool windowStayedDormant = true;
-    for (std::uint32_t step = 0; step < hiddenSteps; ++step)
-    {
-        windowSnow.step(fullscreenSuppressed);
-        windowStayedDormant =
-            windowStayedDormant &&
-            windowSnow.stats().landedCount == 1 &&
-            windowSnow.stats().invalidParticleCount == 0 &&
-            windowSnow.buildRenderFrame({1}).particles.empty();
-    }
-    windowSnow.step(windowScene);
-    const yuki::RenderFrame windowAfterRestore =
-        windowSnow.buildRenderFrame({1});
-    test.check(windowStayedDormant &&
-                   particlePayloadsEqual(windowAfterRestore,
-                                         expectedWindowAfterRestore),
-               "active window snow survives fullscreen suppression without rendering or melting");
-
-    yuki::DesktopSnapshot visibleWindowSnapshot;
-    visibleWindowSnapshot.revision = 1U;
-    visibleWindowSnapshot.timestampNanoseconds = 1;
-    visibleWindowSnapshot.displays = windowScene.displays;
-    visibleWindowSnapshot.carriers = windowScene.carriers;
-    visibleWindowSnapshot.windowObservationValid = true;
-    visibleWindowSnapshot.windowStates = windowScene.windowStates;
-    visibleWindowSnapshot.windowSnowSupports =
-        windowScene.windowSnowSupports;
-    yuki::SceneTracker lkgTracker;
-    const yuki::TrackedScene trackedVisibleWindow =
-        lkgTracker.reconcile(visibleWindowSnapshot);
-    yuki::SnowSimulation failedCaptureSnow =
-        landOne(9701U, trackedVisibleWindow);
-    yuki::SnowSimulation expectedAfterFailedCapture = failedCaptureSnow;
-    expectedAfterFailedCapture.step(trackedVisibleWindow);
-
-    yuki::DesktopSnapshot failedWindowSnapshot;
-    failedWindowSnapshot.revision = 2U;
-    failedWindowSnapshot.timestampNanoseconds = 2;
-    failedWindowSnapshot.displays = windowScene.displays;
-    failedWindowSnapshot.carriers = {ground};
-    failedWindowSnapshot.windowObservationValid = false;
-    const yuki::TrackedScene trackedFailedWindow =
-        lkgTracker.reconcile(failedWindowSnapshot);
-    bool failedCaptureStayedDormant =
-        !trackedFailedWindow.windowObservationValid &&
-        trackedFailedWindow.windowSnowSupports.size() == 1U &&
-        trackedFailedWindow.windowSnowSupports[0].state ==
-            yuki::WindowSnowSupportState::eligibleSuppressed;
-    for (std::uint32_t step = 0; step < hiddenSteps; ++step)
-    {
-        failedCaptureSnow.step(trackedFailedWindow);
-        failedCaptureStayedDormant = failedCaptureStayedDormant &&
-            failedCaptureSnow.stats().landedCount == 1U &&
-            failedCaptureSnow.buildRenderFrame({1}).particles.empty();
-    }
-    visibleWindowSnapshot.revision = 3U;
-    visibleWindowSnapshot.timestampNanoseconds = 3;
-    const yuki::TrackedScene trackedRestoredWindow =
-        lkgTracker.reconcile(visibleWindowSnapshot);
-    failedCaptureSnow.step(trackedRestoredWindow);
-    test.check(
-        failedCaptureStayedDormant &&
-            particlePayloadsEqual(
-                failedCaptureSnow.buildRenderFrame({1}),
-                expectedAfterFailedCapture.buildRenderFrame({1})),
-        "failed atomic capture explicitly suppresses exact LKG support and restores it without release or melt");
-
-    const yuki::CarrierSurface secondDisplayGround{
-        {51},
-        {2},
-        {0.0f, groundTop, 320.0f, 240.0f},
-        true};
-    const yuki::CarrierSurface secondDisplayWindowCarrier{
-        {52},
-        {2},
-        {0.0f, windowTop, 320.0f, windowTop + 1.0f},
-        true,
-        windowOwnerId};
-    auto spanningScene = makeScene(320.0f, 240.0f);
-    spanningScene.displays.push_back(
-        makeDisplay(2, 320.0f, 240.0f));
-    spanningScene.windowObservationValid = true;
-    spanningScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    spanningScene.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::eligibleVisible},
-        {windowOwnerId,
-         {2},
-         yuki::WindowSnowSupportState::eligibleVisible}};
-    spanningScene.carriers = {
-        windowTopCarrier,
-        secondDisplayWindowCarrier,
-        ground,
-        secondDisplayGround};
-
-    yuki::SnowConfig spanningConfig = config;
-    spanningConfig.flakeCount = 2;
-    yuki::SnowSimulation spanningWindowSnow;
-    spanningWindowSnow.reset(11701U, spanningScene, spanningConfig);
-    for (int step = 0;
-         step < 600 && spanningWindowSnow.stats().landedCount != 2;
-         ++step)
-    {
-        spanningWindowSnow.step(spanningScene);
-    }
-    const yuki::RenderFrame spanningPrimaryBefore =
-        spanningWindowSnow.buildRenderFrame({1});
-    const yuki::RenderFrame spanningSecondaryBefore =
-        spanningWindowSnow.buildRenderFrame({2});
-    const bool spanningEstablished =
-        spanningWindowSnow.stats().landedCount == 2 &&
-        spanningPrimaryBefore.particles.size() == 1 &&
-        spanningSecondaryBefore.particles.size() == 1 &&
-        near(physicalBottomFromLandedRenderInstance(
-                 spanningPrimaryBefore.particles[0]),
-             windowTop) &&
-        near(physicalBottomFromLandedRenderInstance(
-                 spanningSecondaryBefore.particles[0]),
-             windowTop);
-    test.check(spanningEstablished,
-               "spanning-window fixture lands one particle per display");
-    if (!spanningEstablished)
-        return;
-
-    const yuki::SnowSimulation spanningEstablishedSnow =
-        spanningWindowSnow;
-    yuki::SnowSimulation oneVisibleSpanningStep = spanningWindowSnow;
-    oneVisibleSpanningStep.step(spanningScene);
-    const yuki::RenderFrame expectedPrimaryAfterRestore =
-        oneVisibleSpanningStep.buildRenderFrame({1});
-
-    auto primaryFullscreenScene = spanningScene;
-    primaryFullscreenScene.displays[0].windowCarriersSuppressed = true;
-    primaryFullscreenScene.windowSnowSupports[0].state =
-        yuki::WindowSnowSupportState::eligibleSuppressed;
-    primaryFullscreenScene.carriers.erase(
-        std::remove_if(
-            primaryFullscreenScene.carriers.begin(),
-            primaryFullscreenScene.carriers.end(),
-            [windowCarrierId](const yuki::CarrierSurface &carrier) {
-                return carrier.id == windowCarrierId;
-            }),
-        primaryFullscreenScene.carriers.end());
-    spanningWindowSnow.step(primaryFullscreenScene);
-    const yuki::RenderFrame primarySuppressedFirst =
-        spanningWindowSnow.buildRenderFrame({1});
-    const yuki::RenderFrame secondaryNormalFirst =
-        spanningWindowSnow.buildRenderFrame({2});
-    const bool secondaryRemainedNormal =
-        primarySuppressedFirst.particles.empty() &&
-        secondaryNormalFirst.particles.size() == 1 &&
-        secondaryNormalFirst.particles[0].radius <
-            spanningSecondaryBefore.particles[0].radius &&
-        near(physicalBottomFromLandedRenderInstance(
-                 secondaryNormalFirst.particles[0]),
-             windowTop);
-    bool primaryStayedDormant = secondaryRemainedNormal;
-    for (std::uint32_t step = 1; step < hiddenSteps; ++step)
-    {
-        spanningWindowSnow.step(primaryFullscreenScene);
-        primaryStayedDormant = primaryStayedDormant &&
-            spanningWindowSnow.stats().invalidParticleCount == 0 &&
-            spanningWindowSnow.buildRenderFrame({1}).particles.empty();
-    }
-    spanningWindowSnow.step(spanningScene);
-    const yuki::RenderFrame spanningPrimaryRestored =
-        spanningWindowSnow.buildRenderFrame({1});
-    test.check(primaryStayedDormant &&
-                   particlePayloadsEqual(spanningPrimaryRestored,
-                                         expectedPrimaryAfterRestore),
-               "per-display suppression preserves primary snow while the same owner remains normal on secondary");
-
-    yuki::SnowSimulation occludedPrimarySnow = spanningEstablishedSnow;
-    auto primaryOccludedScene = spanningScene;
-    primaryOccludedScene.windowSnowSupports[0].state =
-        yuki::WindowSnowSupportState::eligibleOccluded;
-    primaryOccludedScene.carriers.erase(
-        std::remove_if(
-            primaryOccludedScene.carriers.begin(),
-            primaryOccludedScene.carriers.end(),
-            [windowCarrierId](const yuki::CarrierSurface &carrier) {
-                return carrier.id == windowCarrierId;
-            }),
-        primaryOccludedScene.carriers.end());
-    occludedPrimarySnow.step(primaryOccludedScene);
-    const yuki::RenderFrame occludedPrimary =
-        occludedPrimarySnow.buildRenderFrame({1});
-    const yuki::RenderFrame visibleSecondary =
-        occludedPrimarySnow.buildRenderFrame({2});
-    occludedPrimarySnow.step(spanningScene);
-    const yuki::RenderFrame occludedPrimaryRestored =
-        occludedPrimarySnow.buildRenderFrame({1});
-    test.check(occludedPrimary.particles.empty() &&
-                   visibleSecondary.particles.size() == 1U &&
-                   occludedPrimarySnow.stats().landedCount == 2U &&
-                   particlePayloadsEqual(occludedPrimaryRestored,
-                                         expectedPrimaryAfterRestore),
-               "an exact occluded owner/display pair sleeps and restores even while the same owner remains visible on another display");
-
-    yuki::SnowSimulation workspaceHidden = landOne(9701U, windowScene);
-    auto workspaceHiddenScene = groundScene;
-    workspaceHiddenScene.windowObservationValid = true;
-    workspaceHiddenScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::workspaceHidden}};
-    workspaceHiddenScene.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::eligibleSuppressed}};
-    for (std::uint32_t step = 0; step < hiddenSteps; ++step)
-        workspaceHidden.step(workspaceHiddenScene);
-    test.check(workspaceHidden.stats().landedCount == 1 &&
-                   workspaceHidden.stats().invalidParticleCount == 0 &&
-                   workspaceHidden.buildRenderFrame({1}).particles.empty(),
-               "workspace-hidden live owner keeps its snow dormant");
-
-    yuki::SnowSimulation contractedWindow = landOne(9701U, windowScene);
-    auto contractedScene = windowScene;
-    const float landedWindowX =
-        windowBeforeSuppression.particles[0].center.x;
-    if (landedWindowX < 160.0f)
-        contractedScene.carriers[0].bounds.left = 160.0f;
-    else
-        contractedScene.carriers[0].bounds.right = 160.0f;
-    contractedWindow.step(contractedScene);
-    test.check(contractedWindow.stats().landedCount == 0,
-               "same-owner width contraction is definitive and releases snow");
-
-    yuki::SnowSimulation ineligibleWindow = landOne(9701U, windowScene);
-    auto ineligibleScene = groundScene;
-    ineligibleScene.displays[0].windowCarriersSuppressed = true;
-    ineligibleScene.windowObservationValid = true;
-    ineligibleScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    ineligibleScene.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::ineligible}};
-    ineligibleWindow.step(ineligibleScene);
-    const yuki::RenderFrame ineligibleDetached =
-        ineligibleWindow.buildRenderFrame({1});
-    ineligibleWindow.step(ineligibleScene);
-    const yuki::RenderFrame ineligibleFalling =
-        ineligibleWindow.buildRenderFrame({1});
-    test.check(ineligibleWindow.stats().landedCount == 0U &&
-                   ineligibleDetached.particles.size() == 1U &&
-                   ineligibleFalling.particles.size() == 1U &&
-                   ineligibleFalling.particles[0].center.y >
-                       ineligibleDetached.particles[0].center.y,
-               "a layered/tool/complex or otherwise ineligible exact pair releases old snow even under broad display suppression");
-
-    yuki::SnowSimulation missingPairWindow = landOne(9701U, windowScene);
-    auto missingPairScene = groundScene;
-    missingPairScene.windowObservationValid = true;
-    missingPairScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    missingPairWindow.step(missingPairScene);
-    test.check(missingPairWindow.stats().landedCount == 0U,
-               "an active owner missing the exact display pair releases stale off-display snow");
-
-    yuki::SnowSimulation conflictingPairWindow =
-        landOne(9701U, windowScene);
-    auto conflictingPairScene = groundScene;
-    conflictingPairScene.windowObservationValid = true;
-    conflictingPairScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    conflictingPairScene.windowSnowSupports = {
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::eligibleOccluded},
-        {windowOwnerId,
-         {1},
-         yuki::WindowSnowSupportState::ineligible}};
-    conflictingPairWindow.step(conflictingPairScene);
-    test.check(conflictingPairWindow.stats().landedCount == 0U,
-               "duplicate conflicting support facts fail closed instead of selecting an occluded record by order");
-
-    yuki::SnowSimulation movedDisplayWindow = landOne(9701U, windowScene);
-    auto movedDisplayScene = groundScene;
-    movedDisplayScene.displays.push_back(
-        makeDisplay(2, 320.0f, 240.0f));
-    movedDisplayScene.windowObservationValid = true;
-    movedDisplayScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::active}};
-    movedDisplayScene.windowSnowSupports = {
-        {windowOwnerId,
-         {2},
-         yuki::WindowSnowSupportState::eligibleVisible}};
-    auto movedCarrier = windowTopCarrier;
-    movedCarrier.displayId = {2};
-    movedDisplayScene.carriers.insert(
-        movedDisplayScene.carriers.begin(), movedCarrier);
-    movedDisplayWindow.step(movedDisplayScene);
-    test.check(movedDisplayWindow.stats().landedCount == 0,
-               "same owner represented on another display releases stale local snow");
-
-    yuki::SnowSimulation retiredWindow = landOne(9701U, windowScene);
-    auto retiredScene = groundScene;
-    retiredScene.windowObservationValid = true;
-    retiredScene.windowStates = {
-        {windowOwnerId, yuki::WindowPresence::retired}};
-    retiredWindow.step(retiredScene);
-    const yuki::RenderFrame retiredDetached =
-        retiredWindow.buildRenderFrame({1});
-    retiredWindow.step(retiredScene);
-    const yuki::RenderFrame retiredFalling =
-        retiredWindow.buildRenderFrame({1});
-    test.check(retiredWindow.stats().landedCount == 0 &&
-                   retiredDetached.particles.size() == 1 &&
-                   retiredFalling.particles.size() == 1 &&
-                   retiredFalling.particles[0].center.y >
-                       retiredDetached.particles[0].center.y,
-               "retired or minimized window owner releases snow to natural flight");
-
-    yuki::SnowSimulation destroyedWindow = landOne(9701U, windowScene);
-    auto destroyedScene = groundScene;
-    destroyedScene.windowObservationValid = true;
-    destroyedWindow.step(destroyedScene);
-    test.check(destroyedWindow.stats().landedCount == 0,
-               "missing owner in a valid observation releases window snow");
-
-    yuki::SnowSimulation ownerlessSupport =
-        landOne(10701U, groundScene);
-    auto noSupportScene = groundScene;
-    noSupportScene.carriers.clear();
-    ownerlessSupport.step(noSupportScene);
-    test.check(ownerlessSupport.stats().landedCount == 0 &&
-                   ownerlessSupport.stats().invalidParticleCount == 0,
-               "ordinary ownerless carrier removal still releases immediately");
-
-    yuki::SnowSimulation deterministicA = landOne(7701U, groundScene);
-    yuki::SnowSimulation deterministicB = deterministicA;
-    for (std::uint32_t step = 0; step < hiddenSteps; ++step)
-    {
-        deterministicA.step(popupScene);
-        deterministicB.step(popupScene);
-    }
-    deterministicA.step(groundScene);
-    deterministicB.step(groundScene);
-    test.check(framesEqual(deterministicA.buildRenderFrame({1}),
-                           deterministicB.buildRenderFrame({1})),
-               "independent popup and dormant-window lifecycles remain deterministic");
-}
 void testWindowSceneIntervals(TestContext &test)
 {
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -2368,23 +594,20 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
     const yuki::DisplaySceneInput right{{2}, {2048.0f, 1152.0f}};
     yuki::WindowSceneInput leftPart = makeWindowSceneInput(
         70, {1180.0f, 100.0f, 1446.6666f, 400.0f}, 0, {1});
-    leftPart.coverageLocal = {1180.0f, 100.0f, 1280.0f, 400.0f};
+    leftPart.coverageLocal   = {1180.0f, 100.0f, 1280.0f, 400.0f};
     leftPart.ownerTopRange01 = {0.0f, 0.375f};
     yuki::WindowSceneInput rightPart = makeWindowSceneInput(
         70, {-120.0f, 120.0f, 200.0f, 480.0f}, 0, {2});
-    rightPart.coverageLocal = {0.0f, 120.0f, 200.0f, 480.0f};
+    rightPart.coverageLocal   = {0.0f, 120.0f, 200.0f, 480.0f};
     rightPart.ownerTopRange01 = {0.375f, 1.0f};
     const auto mixed = yuki::BuildWindowScene(
         {left, right}, {leftPart, rightPart}, yuki::SnapshotHealth::healthy);
-    const yuki::DisplayWindowScene *leftScene =
-        findWindowDisplay(mixed, {1});
-    const yuki::DisplayWindowScene *rightScene =
-        findWindowDisplay(mixed, {2});
+    const yuki::DisplayWindowScene *leftScene  = findWindowDisplay(mixed, {1});
+    const yuki::DisplayWindowScene *rightScene = findWindowDisplay(mixed, {2});
     const yuki::WindowFragment *leftFragment =
         leftScene == nullptr ? nullptr : findWindowFragment(*leftScene, {70});
     const yuki::WindowFragment *rightFragment =
-        rightScene == nullptr ? nullptr
-                              : findWindowFragment(*rightScene, {70});
+        rightScene == nullptr ? nullptr : findWindowFragment(*rightScene, {70});
     test.check(leftFragment != nullptr && rightFragment != nullptr &&
                    leftFragment->frameLocal == leftPart.frameLocal &&
                    leftFragment->coverageLocal == leftPart.coverageLocal &&
@@ -2466,10 +689,7 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
         {{10}, {100.0f, 100.0f}, yuki::TaskbarSnapshotHealth::pending},
         {{11}, {100.0f, 100.0f}, yuki::TaskbarSnapshotHealth::recovered}};
     yuki::WindowSceneInput fullscreen =
-        makeWindowSceneInput(90,
-                             {0.0f, 0.0f, 100.0f, 100.0f},
-                             0,
-                             {10});
+        makeWindowSceneInput(90, {0.0f, 0.0f, 100.0f, 100.0f}, 0, {10});
     fullscreen.foreground = true;
     const auto modes = yuki::BuildWindowScene(
         modeDisplays, {fullscreen}, yuki::SnapshotHealth::healthy);
@@ -2484,27 +704,20 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
                "fullscreen-ground affects only the physically covered display");
 
     yuki::WindowSceneInput toleranceAccepted =
-        makeWindowSceneInput(92,
-                             {1.0f, 0.0f, 100.0f, 100.0f},
-                             0,
-                             {10});
+        makeWindowSceneInput(92, {1.0f, 0.0f, 100.0f, 100.0f}, 0, {10});
     const auto acceptedMode = yuki::BuildWindowScene(
-        modeDisplays,
-        {toleranceAccepted},
-        yuki::SnapshotHealth::healthy);
+        modeDisplays, {toleranceAccepted}, yuki::SnapshotHealth::healthy);
     test.check(acceptedMode.displays[0].mode ==
                    yuki::DisplaySceneMode::fullscreenGround,
                "fullscreen accepts a two-DIP edge tolerance at 99 percent coverage");
 
-    yuki::WindowSceneInput spanningFullscreen = makeWindowSceneInput(
-        97, {-40.0f, -20.0f, 140.0f, 120.0f}, 0, {10});
-    spanningFullscreen.coverageLocal = {0.0f, 0.0f, 100.0f, 100.0f};
+    yuki::WindowSceneInput spanningFullscreen =
+        makeWindowSceneInput(97, {-40.0f, -20.0f, 140.0f, 120.0f}, 0, {10});
+    spanningFullscreen.coverageLocal      = {0.0f, 0.0f, 100.0f, 100.0f};
     spanningFullscreen.hasPhysicalTopEdge = false;
-    spanningFullscreen.ownerTopRange01 = {0.25f, 0.75f};
+    spanningFullscreen.ownerTopRange01    = {0.25f, 0.75f};
     const auto spanningMode = yuki::BuildWindowScene(
-        modeDisplays,
-        {spanningFullscreen},
-        yuki::SnapshotHealth::healthy);
+        modeDisplays, {spanningFullscreen}, yuki::SnapshotHealth::healthy);
     test.check(spanningMode.displays[0].mode ==
                        yuki::DisplaySceneMode::fullscreenGround &&
                    spanningMode.displays[0]
@@ -2514,19 +727,17 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
 
     yuki::WindowSceneInput insufficientCoverage = toleranceAccepted;
     insufficientCoverage.id                     = {93};
-    insufficientCoverage.frameLocal.left = 1.1f;
-    insufficientCoverage.coverageLocal.left = 1.1f;
+    insufficientCoverage.frameLocal.left        = 1.1f;
+    insufficientCoverage.coverageLocal.left     = 1.1f;
     const auto coverageRejected = yuki::BuildWindowScene(
-        modeDisplays,
-        {insufficientCoverage},
-        yuki::SnapshotHealth::healthy);
+        modeDisplays, {insufficientCoverage}, yuki::SnapshotHealth::healthy);
     test.check(coverageRejected.displays[0].mode ==
                    yuki::DisplaySceneMode::normal,
                "fullscreen rejects less than 99 percent display coverage");
 
     yuki::WindowSceneInput edgeMismatch = toleranceAccepted;
     edgeMismatch.id                     = {94};
-    edgeMismatch.frameLocal.left = 2.1f;
+    edgeMismatch.frameLocal.left        = 2.1f;
     const auto edgeRejected = yuki::BuildWindowScene(
         modeDisplays, {edgeMismatch}, yuki::SnapshotHealth::healthy);
     test.check(edgeRejected.displays[0].mode ==
@@ -2534,30 +745,22 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
                "fullscreen rejects a frame edge error beyond two DIP");
 
     yuki::WindowSceneInput higherSmall =
-        makeWindowSceneInput(95,
-                             {10.0f, 10.0f, 30.0f, 30.0f},
-                             0,
-                             {10});
+        makeWindowSceneInput(95, {10.0f, 10.0f, 30.0f, 30.0f}, 0, {10});
     yuki::WindowSceneInput lowerForeground = fullscreen;
     lowerForeground.id                     = {96};
     lowerForeground.zOrder                 = 1;
     lowerForeground.foreground             = true;
     const auto strictZ = yuki::BuildWindowScene(
-        modeDisplays,
-        {lowerForeground, higherSmall},
-        yuki::SnapshotHealth::healthy);
+        modeDisplays, {lowerForeground, higherSmall}, yuki::SnapshotHealth::healthy);
     test.check(strictZ.displays[0].mode == yuki::DisplaySceneMode::normal &&
-                   strictZ.displays[0].fragments[0].id ==
-                       yuki::WindowId{95},
+                   strictZ.displays[0].fragments[0].id == yuki::WindowId{95},
                "foreground metadata cannot jump over the true frontmost mode candidate");
 
-    yuki::WindowSceneInput ignoredFullscreen = fullscreen;
-    ignoredFullscreen.id                     = {91};
+    yuki::WindowSceneInput ignoredFullscreen  = fullscreen;
+    ignoredFullscreen.id                      = {91};
     ignoredFullscreen.participatesInWindowMode = false;
     const auto ignoredMode = yuki::BuildWindowScene(
-        modeDisplays,
-        {ignoredFullscreen},
-        yuki::SnapshotHealth::healthy);
+        modeDisplays, {ignoredFullscreen}, yuki::SnapshotHealth::healthy);
     test.check(ignoredMode.displays[0].mode ==
                    yuki::DisplaySceneMode::normal,
                "a non-participating role cannot trigger fullscreen mode");
@@ -2585,91 +788,359 @@ void testWindowSceneDisplaysAndModes(TestContext &test)
     std::vector<yuki::WindowSceneInput> reversed = ordered;
     std::reverse(reversed.begin(), reversed.end());
     const auto replayOne = yuki::BuildWindowScene(
-        {{{1}, {100.0f, 100.0f}}},
-        ordered,
-        yuki::SnapshotHealth::healthy);
+        {{{1}, {100.0f, 100.0f}}}, ordered, yuki::SnapshotHealth::healthy);
     const auto replayTwo = yuki::BuildWindowScene(
-        {{{1}, {100.0f, 100.0f}}},
-        reversed,
-        yuki::SnapshotHealth::healthy);
+        {{{1}, {100.0f, 100.0f}}}, reversed, yuki::SnapshotHealth::healthy);
     test.check(replayOne == replayTwo,
                "explicit Z order gives deterministic output independent of enumeration storage order");
 }
 
-void testReplay(TestContext &test)
+void testForegroundAndBackgroundSnow(TestContext &test)
 {
-    auto scene = makeScene();
-    scene.pointer.valid             = true;
-    scene.pointer.moving            = true;
-    scene.pointer.displayId         = {1};
-    scene.pointer.position          = {400.0f, 200.0f};
-    scene.pointer.velocityPerSecond = {30.0f, 0.0f};
+    const yuki::WindowId frontWindow{42};
+    const yuki::Rect rearBounds{0.0f, 0.0f, 480.0f, 319.5f};
+    const yuki::Rect frontBounds{150.0f, 130.0f, 330.0f, 250.0f};
+    yuki::TrackedScene scene;
+    scene.windowObservationValid = true;
+    scene.displays.push_back(
+        {{1}, {480.0f, 320.0f}, {480.0f, 320.0f}, {1.0f, 1.0f}, false});
+    scene.carriers.push_back({{100}, {1}, {0.0f, 319.5f, 480.0f, 320.0f}, true});
+    scene.carriers.push_back(
+        {{420}, {1}, {150.0f, 130.0f, 330.0f, 130.5f}, true, frontWindow,
+         {150.0f, 330.0f}, 130.0f});
+    scene.windowStates.push_back({frontWindow, yuki::WindowPresence::active});
+    scene.windowSnowSupports.push_back(
+        {frontWindow, {1}, yuki::WindowSnowSupportState::eligibleVisible, false,
+         {150.0f, 330.0f}, 130.0f});
+    scene.windowOverhangs.push_back({{41}, {1}, rearBounds});
+    scene.windowOverhangs.push_back({frontWindow, {1}, frontBounds});
 
-    yuki::SnowConfig config;
-    config.flakeCount               = 1000;
-    config.windStrength             = -0.75f;
-    config.fallSpeedScale           = 1.4f;
-    config.pointerInteractionEnabled = true;
+    yuki::DreamySnowEngine engine(777U);
+    yuki::DreamySnowConfig config;
+    config.densityScale = 2.2f;
+    config.bottomMeltEnabled = false;
+    config.snowInFrontOfWindows = false;
+    engine.setConfig(config);
+    const auto simulate = [&]() {
+        engine.reset(scene);
+        for (int i = 0; i < 300; ++i)
+            engine.step(scene);
+    };
 
-    yuki::SnowSimulation first;
-    yuki::SnowSimulation second;
-    yuki::SnowSimulation different;
-    first.reset(20260812U, scene, config);
-    second.reset(20260812U, scene, config);
-    different.reset(20260813U, scene, config);
+    yuki::DreamyRenderFrame frame;
+    simulate();
+    engine.buildRenderFrame({1}, frame);
+    test.check(frame.roofPiles.empty() && engine.stats().roofGrainCount == 0,
+               "background flakes masked by the maximized rear window leave the front roof empty");
+    test.check(frame.windowMasks == std::vector<yuki::Rect>{rearBounds, frontBounds},
+               "background snow masks both window bodies");
 
-    const yuki::RenderFrame initialFirst = first.buildRenderFrame({1});
-    const yuki::RenderFrame initialSecond = second.buildRenderFrame({1});
-    const yuki::RenderFrame initialDifferent =
-        different.buildRenderFrame({1});
-    test.check(framesEqual(initialFirst, initialSecond),
-               "same seed initialization is field-for-field identical");
-    test.check(frameMetadataEqual(initialFirst, initialDifferent) &&
-                   !particlePayloadsEqual(initialFirst, initialDifferent),
-               "different seed changes initial particles at the same tick");
+    config.snowInFrontOfWindows = true;
+    engine.setConfig(config);
+    simulate();
+    engine.buildRenderFrame({1}, frame);
+    test.check(frame.windowMasks.empty() && frame.roofPiles.size() == 1U &&
+                   frame.roofPiles.front().windowId == frontWindow &&
+                   engine.stats().roofGrainCount > 0U,
+               "foreground flakes accumulate on the front roof and clear reused masks");
+    test.check(engine.stats().sandGrainCount > 0U,
+               "foreground flakes reach the bottom beneath the maximized window");
+}
 
-    for (int step = 0; step < 240; ++step)
+void testForegroundSnowSoftening(TestContext &test)
+{
+    yuki::TrackedScene wallpaper;
+    wallpaper.displays.push_back(
+        {{1}, {1280.0f, 800.0f}, {1280.0f, 800.0f}, {1.0f, 1.0f}, false});
+    yuki::TrackedScene withWindow = wallpaper;
+    withWindow.windowOverhangs.push_back(
+        {{42}, {1}, {0.0f, 0.0f, 1280.0f, 700.0f}});
+
+    yuki::DreamySnowConfig config;
+    config.snowInFrontOfWindows = true;
+    config.accumulationEnabled = false;
+    config.densityScale = 2.5f;
+    config.crystalCount = 36;
+    yuki::DreamySnowEngine clearEngine(777U);
+    yuki::DreamySnowEngine windowEngine(777U);
+    clearEngine.setConfig(config);
+    windowEngine.setConfig(config);
+    clearEngine.reset(wallpaper);
+    windowEngine.reset(withWindow);
+
+    yuki::DreamyRenderFrame baseline;
+    yuki::DreamyRenderFrame softened;
+    const auto compare = [&test](const auto &clearSprites, const auto &windowSprites,
+                                 float opacityMultiplier, auto flash, float flashMultiplier) {
+        test.check(clearSprites.size() == windowSprites.size(),
+                   "foreground softening preserves the particle count");
+        bool sawInterior = false;
+        bool sawClearArea = false;
+        bool sawFeather = false;
+        bool sawFlash = false;
+        bool matches = true;
+        for (std::size_t i = 0; i < std::min(clearSprites.size(), windowSprites.size()); ++i)
+        {
+            const auto &clear = clearSprites[i];
+            const auto &window = windowSprites[i];
+            const auto [x, y] = clear.center;
+            matches &= window.center == clear.center;
+            if (x >= 24.0f && x <= 1256.0f && y > 60.0f && y <= 676.0f)
+            {
+                sawInterior = true;
+                sawFlash |= flash(clear) > 0.0f;
+                matches &= near(window.opacity, clear.opacity * opacityMultiplier);
+                matches &= near(flash(window), flash(clear) * flashMultiplier);
+            }
+            else if (x <= 0.0f || x >= 1280.0f || y <= 18.0f || y >= 700.0f)
+            {
+                sawClearArea = true;
+                matches &= window.opacity == clear.opacity && flash(window) == flash(clear);
+            }
+            else if (clear.opacity > 0.0f &&
+                     (x < 24.0f || x > 1256.0f || y < 42.0f || y > 676.0f))
+            {
+                sawFeather = true;
+                matches &= window.opacity > clear.opacity * opacityMultiplier &&
+                           window.opacity <= clear.opacity;
+            }
+        }
+        test.check(matches && sawInterior && sawClearArea && sawFeather,
+                   "foreground flakes feather smoothly and retain titlebar and wallpaper brightness");
+        return sawFlash;
+    };
+
+    clearEngine.buildRenderFrame({1}, baseline);
+    windowEngine.buildRenderFrame({1}, softened);
+    test.check(softened.windowMasks.empty(), "softened foreground flakes remain unmasked");
+    (void)compare(baseline.bokeh, softened.bokeh, 0.26f,
+                  [](const auto &) { return 0.0f; }, 1.0f);
+    test.check(compare(baseline.fluffs, softened.fluffs, 0.38f,
+                       [](const auto &f) { return f.glintStrength; }, 0.12f),
+               "the foreground fixture exercises fluff glint attenuation");
+    test.check(compare(baseline.crystals, softened.crystals, 0.26f,
+                       [](const auto &c) { return c.shimmerStrength; }, 0.10f),
+               "the foreground fixture exercises crystal shimmer attenuation");
+}
+
+void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
+{
+    yuki::AppSettings original{};
+    original.snow.palette                   = yuki::DreamyPalette::warmGlow;
+    original.snow.densityScale              = 1.65f;
+    original.snow.fallSpeedScale            = 0.85f;
+    original.snow.windStrength              = -0.40f;
+    original.snow.maxPileHeightDip          = 28.0f;
+    original.snow.crystalCount              = 12U;
+    original.snow.accumulationEnabled       = true;
+    original.snow.bottomMeltEnabled         = false;
+    original.snow.pointerInteractionEnabled = true;
+    original.snow.snowInFrontOfWindows      = false;
+    original.pauseOnFullscreen              = false;
+    original.lightTheme                     = true;
+    original.paused                         = true;
+
+    const std::string jsonText = yuki::serializeAppSettingsJson(original);
+    const yuki::AppSettings roundTrip = yuki::parseAppSettingsJson(jsonText);
+    test.check(roundTrip == original,
+               "AppSettings JSON codec round-trips every snow and UI preference");
+    test.check(yuki::parseAppSettingsJson("{}").snow.snowInFrontOfWindows,
+               "settings without a foreground snow preference default to foreground");
+
+    struct MockHttpState
     {
-        first.step(scene);
-        second.step(scene);
-        different.step(scene);
-    }
-    test.check(framesEqual(first.buildRenderFrame({1}),
-                           second.buildRenderFrame({1})),
-               "same seed and same input reproduce an identical RenderFrame");
+        int giteeCalls  = 0;
+        int githubCalls = 0;
+    } httpState;
 
-    const yuki::RenderFrame firstFrame = first.buildRenderFrame({1});
-    const yuki::RenderFrame secondFrame = second.buildRenderFrame({1});
-    const yuki::RenderFrame differentFrame = different.buildRenderFrame({1});
-    test.check(framesEqual(firstFrame, secondFrame),
-               "same seed replay remains identical at equal simulation tick");
-    test.check(frameMetadataEqual(firstFrame, differentFrame),
-               "different seed comparison uses identical inputs and tick");
-    test.check(!particlePayloadsEqual(firstFrame, differentFrame),
-               "different seed changes particle state at the same tick");
+    const auto fallbackFetch = [](const char *host,
+                                  const char *,
+                                  void       *userData) -> yuki::HttpFetchResponse {
+        auto *state = static_cast<MockHttpState *>(userData);
+        if (std::string_view(host) == "gitee.com")
+        {
+            ++state->giteeCalls;
+            return {false, 0U, {}};
+        }
+        ++state->githubCalls;
+        return {true,
+                200U,
+                R"({"tag_name":"v2.5.0","name":"Yuki 2.5","body":"Cross-platform core","html_url":"https://github.com/kisaramei/Yuki/releases/tag/v2.5.0"})"};
+    };
+
+    const yuki::ReleaseUpdateResult updateRes =
+        yuki::checkDualSourceReleases(fallbackFetch, &httpState, true);
+    test.check(httpState.giteeCalls == 1 && httpState.githubCalls == 1 &&
+                   updateRes.status == yuki::UpdateCheckStatus::updateAvailable &&
+                   updateRes.sourceName == "GitHub" &&
+                   updateRes.latestTag == "v2.5.0",
+               "dual-source updater prioritizes Gitee and falls back cleanly to GitHub");
+
+    yuki::DreamySandBand band{};
+    band.gridWidth  = 8U;
+    band.gridHeight = 6U;
+    band.cells.assign(48U, 0U);
+    for (std::uint32_t gx = 2U; gx <= 5U; ++gx)
+    {
+        band.cells[4U * band.gridWidth + gx] = 1U;
+        band.cells[5U * band.gridWidth + gx] = 1U;
+    }
+    std::vector<std::uint32_t> pixelsBgra;
+    std::vector<std::uint32_t> pixelsRgba;
+    std::uint32_t              w1 = 0U;
+    std::uint32_t              h1 = 0U;
+    std::uint32_t              w2 = 0U;
+    std::uint32_t              h2 = 0U;
+    const bool okBgra = yuki::rasterizeBottomSandBand(
+        band,
+        yuki::DreamyPalette::twilightSnowscape,
+        pixelsBgra,
+        w1,
+        h1,
+        yuki::PixelChannelOrder::bgraPremultiplied);
+    const bool okRgba = yuki::rasterizeBottomSandBand(
+        band,
+        yuki::DreamyPalette::twilightSnowscape,
+        pixelsRgba,
+        w2,
+        h2,
+        yuki::PixelChannelOrder::rgbaPremultiplied);
+    const bool hasOpaqueSnow = std::any_of(
+        pixelsBgra.begin(), pixelsBgra.end(), [](std::uint32_t px) {
+            return (px >> 24U) > 0U;
+        });
+    test.check(okBgra && okRgba && w1 == 16U && h1 == 12U &&
+                   pixelsBgra.size() == pixelsRgba.size() && hasOpaqueSnow,
+               "cross-platform sand rasterizer produces non-empty BGRA and RGBA velvet snowdrifts");
+
+    yuki::DesktopSnapshot initSnap{};
+    initSnap.revision             = 1U;
+    initSnap.timestampNanoseconds = 1'000'000'000LL;
+    initSnap.displays.push_back(
+        {{1}, {1280.0f, 720.0f}, {1280.0f, 720.0f}, {1.0f, 1.0f}, false});
+    initSnap.carriers.push_back(
+        {{100}, {1}, {0.0f, 719.5f, 1280.0f, 720.0f}, true});
+
+    yuki::AppRuntime runtime;
+    yuki::AppSettings baseSettings{};
+    runtime.initialize(0x59324B53U, baseSettings, initSnap);
+    test.check(!runtime.hasUnsavedChanges(),
+               "AppRuntime starts clean with matching live and baseline settings");
+
+    runtime.beginEditSession();
+    runtime.mutableLiveSettings().snow.palette = yuki::DreamyPalette::y2kDreamy;
+    runtime.mutableLiveSettings().snow.windStrength = 1.6f;
+    runtime.applyLiveSettings();
+    test.check(runtime.hasUnsavedChanges(),
+               "AppRuntime detects dirty live preview edits");
+
+    runtime.rollbackEditSession();
+    test.check(!runtime.hasUnsavedChanges() &&
+                   runtime.liveSettings().snow.palette ==
+                       yuki::DreamyPalette::twilightSnowscape,
+               "AppRuntime rollback restores saved baseline settings");
+
+    yuki::WindowSceneSnapshot normalWinScene{};
+    normalWinScene.health = yuki::SnapshotHealth::healthy;
+    normalWinScene.displays.push_back(
+        {{1}, yuki::DisplaySceneMode::normal, yuki::TaskbarSnapshotHealth::ready, {}});
+
+    yuki::RuntimeTickInput tick1{};
+    tick1.frameTimestampNanoseconds = 1'000'000'000LL;
+    (void)runtime.tickFrame(tick1, initSnap, normalWinScene);
+
+    initSnap.revision             = 2U;
+    initSnap.timestampNanoseconds = 1'016'666'667LL;
+    yuki::RuntimeTickInput tick2{};
+    tick2.frameTimestampNanoseconds = 1'016'666'667LL;
+    const yuki::RuntimeTickOutcome out2 =
+        runtime.tickFrame(tick2, initSnap, normalWinScene);
+    test.check(out2.stepsExecuted == 1U && !out2.simulationSuspended &&
+                   runtime.recommendedFrameIntervalMs(
+                       normalWinScene, false, false, true) == 16U,
+               "AppRuntime executes 60Hz fixed step and recommends 16ms active cadence");
+
+    yuki::RuntimeTickInput lockedTick = tick2;
+    lockedTick.frameTimestampNanoseconds += 16'666'667LL;
+    lockedTick.sessionLocked = true;
+    const yuki::RuntimeTickOutcome lockedOut =
+        runtime.tickFrame(lockedTick, initSnap, normalWinScene);
+    test.check(lockedOut.simulationSuspended && lockedOut.idleCadence &&
+                   runtime.recommendedFrameIntervalMs(
+                       normalWinScene, true, false, true) == 500U,
+               "AppRuntime suspends simulation and recommends 500ms idle cadence on lock");
+
+    yuki::ConsolePresenter presenter;
+    yuki::DreamySnowConfig sliderCfg{};
+    const yuki::CharacterReaction windReact =
+        presenter.applyNormalizedSlider(
+            sliderCfg, yuki::ConsoleSliderKind::windStrength, 0.95f);
+    test.check(sliderCfg.windStrength >= 1.5f && windReact.hasMessage &&
+                   windReact.expression == yuki::CharacterExpression::surprised &&
+                   presenter.currentExpression() == windReact.expression,
+               "ConsolePresenter triggers high-wind reaction when wind slider crosses threshold");
+
+    const auto checkSliderReaction = [&](yuki::ConsoleSliderKind slider, float position,
+                                         yuki::CharacterExpression expression) {
+        const auto reaction = presenter.applyNormalizedSlider(sliderCfg, slider, position);
+        test.check(reaction.hasMessage && reaction.expression == expression &&
+                       presenter.currentExpression() == expression &&
+                       !reaction.bounce && reaction.durationMs == 3000ULL &&
+                       !presenter.applyNormalizedSlider(sliderCfg, slider, position).hasMessage,
+                   "slider threshold reacts once and updates the portrait");
+    };
+    sliderCfg.maxPileHeightDip = 47.0f;
+    sliderCfg.crystalCount = 1U;
+    checkSliderReaction(yuki::ConsoleSliderKind::pileHeight, 40.0f / 48.0f,
+                        yuki::CharacterExpression::smug);
+    checkSliderReaction(yuki::ConsoleSliderKind::crystalCount, 0.0f,
+                        yuki::CharacterExpression::focused);
+
+    using Event = yuki::CharacterTriggerEvent;
+    using Expression = yuki::CharacterExpression;
+    const auto checkToggleReaction = [&](Event event, bool yuki::DreamySnowConfig::*field,
+                                         Expression enabled, Expression disabled) {
+        auto settings = baseSettings;
+        settings.snow.*field = true;
+        const auto on = presenter.reactToEvent(event, settings);
+        settings.snow.*field = false;
+        const auto off = presenter.reactToEvent(event, settings);
+        test.check(on.hasMessage && off.hasMessage && !on.textUtf8.empty() &&
+                       on.textUtf8 != off.textUtf8 && on.expression == enabled &&
+                       off.expression == disabled && presenter.currentExpression() == disabled,
+                   "console toggle reacts to both enabled and disabled settings");
+    };
+    checkToggleReaction(Event::pointerInteractionToggled,
+                        &yuki::DreamySnowConfig::pointerInteractionEnabled,
+                        Expression::happy, Expression::calm);
+    checkToggleReaction(Event::accumulationToggled,
+                        &yuki::DreamySnowConfig::accumulationEnabled,
+                        Expression::happy, Expression::smug);
+    checkToggleReaction(Event::bottomMeltToggled, &yuki::DreamySnowConfig::bottomMeltEnabled,
+                        Expression::calm, Expression::focused);
+
+    const yuki::CharacterReaction poke1 = presenter.reactToEvent(
+        yuki::CharacterTriggerEvent::peekTapped, baseSettings);
+    const yuki::CharacterReaction poke2 = presenter.reactToEvent(
+        yuki::CharacterTriggerEvent::peekTapped, baseSettings);
+    test.check(poke1.hasMessage && poke2.hasMessage &&
+                   poke1.textUtf8 != poke2.textUtf8,
+               "ConsolePresenter cycles character dialogue and expressions on peek taps");
 }
 }  // namespace
 
 int main()
 {
     TestContext test;
-    testGeometryAndConfig(test);
+    testGeometryAndDreamyConfig(test);
     testDeterministicRng(test);
     testFixedStepScheduler(test);
     testPointerHistory(test);
-    testIneligiblePointerMovementIsNotReplayed(test);
-    testCountsValidityAndHeadlessFrames(test);
-    testMultiDisplayQuotasAndFrames(test);
-    testTopologyReconciliation(test);
-    testDisplaySeamsAndExteriorEdges(test);
-    testTopologyTransitionReplay(test);
-    testForces(test);
-    testCollisionLifecycleAndRespawn(test);
-    testCarrierTangentGeometry(test);
-    testIndependentCarrierLifecycles(test);
     testWindowSceneIntervals(test);
     testWindowSceneOcclusion(test);
     testWindowSceneDisplaysAndModes(test);
-    testReplay(test);
+    testForegroundAndBackgroundSnow(test);
+    testForegroundSnowSoftening(test);
+    testCrossPlatformSettingsUpdaterAndRasterizer(test);
     return test.finish();
 }

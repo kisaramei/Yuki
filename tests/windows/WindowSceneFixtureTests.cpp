@@ -1,5 +1,5 @@
 #include "WindowSceneProvider.h"
-#include "LegacySceneAdapter.h"
+#include "DesktopSceneProjector.h"
 
 #include "yuki/scene/WindowScene.h"
 

@@ -2,7 +2,7 @@
 
 #include "yuki/dreamy/DreamySnowEngine.h"
 
-#include <d2d1_1.h>
+#include <d2d1_3.h>
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace yuki::windows
@@ -47,12 +48,18 @@ class DreamySnowRenderer
                                    DreamyPalette         palette);
     HRESULT UpdateWindowMaskGeometry(const Size              &logicalSize,
                                      const std::vector<Rect> &windowMasks);
-    HRESULT DrawRoofPile(const DreamyRoofPile &pile);
+    HRESULT DrawRoofPile(const DreamyRoofPile &pile, DreamyPalette palette);
+    void QueueAxisAlignedSprite(Vec2 center, float radius, float opacity);
+    void FlushAxisAlignedBatch(ID2D1Bitmap *bitmap);
 
     Microsoft::WRL::ComPtr<ID2D1Factory1>             factory_;
     Microsoft::WRL::ComPtr<ID3D11Device>              d3dDevice_;
     Microsoft::WRL::ComPtr<ID2D1Device>               d2dDevice_;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext>        context_;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext3>       context3_;
+    Microsoft::WRL::ComPtr<ID2D1SpriteBatch>          spriteBatch_;
+    std::vector<D2D1_RECT_F> batchRects_;
+    std::vector<D2D1_COLOR_F> batchColors_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1>           swapChain_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1>              backBuffer_;
     Microsoft::WRL::ComPtr<IDCompositionDevice>       compositionDevice_;
@@ -75,20 +82,32 @@ class DreamySnowRenderer
     std::uint32_t                       bottomSandWidth_    = 0;
     std::uint32_t                       bottomSandHeight_   = 0;
     std::uint64_t                       bottomSandRevision_ = 0;
+    std::uint64_t                       bottomLastUploadTick_ = 0;
+    DreamyPalette                       bottomSandPalette_ = DreamyPalette::twilightSnowscape;
+    bool                                bottomWasEmpty_ = true;
 
-    Microsoft::WRL::ComPtr<ID2D1Bitmap> roofScratchBitmap_;
-    std::uint32_t                       roofScratchWidth_  = 0;
-    std::uint32_t                       roofScratchHeight_ = 0;
+    struct CachedRoofLayer
+    {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        std::uint32_t allocW = 0;
+        std::uint32_t allocH = 0;
+        std::uint32_t bmpW = 0;
+        std::uint32_t bmpH = 0;
+        std::uint64_t revision = 0;
+        DreamyPalette palette = DreamyPalette::twilightSnowscape;
+        std::vector<Range> visibleSpans;
+        std::uint64_t lastSeenTick = 0;
+        std::uint64_t lastUploadTick = 0;
+    };
+    std::unordered_map<std::uint64_t, CachedRoofLayer> roofLayers_;
+    std::uint64_t renderFrameTick_ = 0;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> windowMaskGeometry_;
     Microsoft::WRL::ComPtr<ID2D1Layer>        windowMaskLayer_;
     Size                                      cachedMaskLogicalSize_{};
     std::vector<Rect>                         cachedWindowMasks_;
 
-    std::array<std::uint32_t, 256> sandPremulBgraLut_{};
-    std::uint32_t                  sandCrustPremulBgra_ = 0;
-    std::uint32_t                  sandHaloPremulBgra_  = 0;
-    std::vector<std::uint32_t>     pixelScratch_;
+    std::vector<std::uint32_t> pixelScratch_;
 
     HWND                window_        = nullptr;
     UINT                width_         = 0;

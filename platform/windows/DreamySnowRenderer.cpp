@@ -1,4 +1,6 @@
 #include "DreamySnowRenderer.h"
+#include "yuki/dreamy/DreamyPaletteSpec.h"
+#include "yuki/dreamy/DreamySandRasterizer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,116 +11,6 @@ namespace yuki::windows
 namespace
 {
 using Microsoft::WRL::ComPtr;
-
-struct RgbaColor
-{
-    float r = 1.0f;
-    float g = 1.0f;
-    float b = 1.0f;
-    float a = 1.0f;
-};
-
-struct PaletteSpec
-{
-    std::array<RgbaColor, 4> crystalGlow;
-    std::array<RgbaColor, 2> fluffGlow;
-    std::array<RgbaColor, 4> bokehOrb;
-    RgbaColor                sandBase;
-    RgbaColor                sandShadow;
-    RgbaColor                sandSparkle;
-    RgbaColor                sandHalo;
-};
-
-[[nodiscard]] PaletteSpec GetPaletteSpec(DreamyPalette palette) noexcept
-{
-    switch (palette)
-    {
-    case DreamyPalette::pureIce:
-        return {
-            {{{0.38f, 0.88f, 1.00f, 1.0f},
-              {0.56f, 0.94f, 1.00f, 1.0f},
-              {0.48f, 0.80f, 1.00f, 1.0f},
-              {0.68f, 0.96f, 1.00f, 1.0f}}},
-            {{{0.52f, 0.92f, 1.00f, 1.0f}, {0.72f, 0.96f, 1.00f, 1.0f}}},
-            {{{0.42f, 0.89f, 1.00f, 1.0f},
-              {0.58f, 0.83f, 1.00f, 1.0f},
-              {0.74f, 0.96f, 1.00f, 1.0f},
-              {0.48f, 0.78f, 1.00f, 1.0f}}},
-            {0.95f, 0.99f, 1.00f, 0.95f},
-            {0.66f, 0.85f, 0.99f, 0.92f},
-            {0.90f, 0.99f, 1.00f, 0.98f},
-            {0.58f, 0.91f, 1.00f, 0.36f},
-        };
-
-    case DreamyPalette::warmGlow:
-        return {
-            {{{1.00f, 0.87f, 0.65f, 1.0f},
-              {0.70f, 0.89f, 1.00f, 1.0f},
-              {1.00f, 0.78f, 0.68f, 1.0f},
-              {1.00f, 0.93f, 0.78f, 1.0f}}},
-            {{{1.00f, 0.91f, 0.74f, 1.0f}, {0.80f, 0.92f, 1.00f, 1.0f}}},
-            {{{1.00f, 0.86f, 0.58f, 1.0f},
-              {1.00f, 0.76f, 0.64f, 1.0f},
-              {1.00f, 0.95f, 0.80f, 1.0f},
-              {0.72f, 0.87f, 1.00f, 1.0f}}},
-            {1.00f, 0.98f, 0.96f, 0.95f},
-            {0.84f, 0.83f, 0.90f, 0.92f},
-            {1.00f, 0.96f, 0.84f, 0.98f},
-            {1.00f, 0.90f, 0.74f, 0.35f},
-        };
-
-    case DreamyPalette::y2kDreamy:
-        return {
-            {{{0.46f, 0.87f, 1.00f, 1.0f},
-              {0.83f, 0.68f, 1.00f, 1.0f},
-              {1.00f, 0.71f, 0.91f, 1.0f},
-              {0.64f, 0.77f, 1.00f, 1.0f}}},
-            {{{0.60f, 0.91f, 1.00f, 1.0f}, {0.92f, 0.78f, 1.00f, 1.0f}}},
-            {{{0.50f, 0.88f, 1.00f, 1.0f},
-              {0.65f, 0.76f, 1.00f, 1.0f},
-              {1.00f, 0.71f, 0.90f, 1.0f},
-              {0.85f, 0.70f, 1.00f, 1.0f}}},
-            {0.96f, 0.98f, 1.00f, 0.95f},
-            {0.71f, 0.84f, 0.98f, 0.92f},
-            {1.00f, 0.94f, 0.99f, 0.98f},
-            {0.72f, 0.88f, 1.00f, 0.36f},
-        };
-
-    case DreamyPalette::twilightSnowscape:
-    default:
-        return {
-            {{{0.48f, 0.91f, 1.00f, 1.0f},
-              {0.88f, 0.71f, 1.00f, 1.0f},
-              {0.77f, 0.84f, 1.00f, 1.0f},
-              {0.62f, 0.89f, 1.00f, 1.0f}}},
-            {{{0.77f, 0.84f, 1.00f, 1.0f}, {0.71f, 0.80f, 0.99f, 1.0f}}},
-            {{{0.83f, 0.89f, 1.00f, 1.0f},
-              {0.78f, 0.85f, 1.00f, 1.0f},
-              {0.88f, 0.92f, 1.00f, 1.0f},
-              {0.75f, 0.83f, 0.99f, 1.0f}}},
-            {0.97f, 0.985f, 1.00f, 0.96f},
-            {0.70f, 0.78f, 0.93f, 0.92f},
-            {1.00f, 1.00f, 1.00f, 0.99f},
-            {0.74f, 0.84f, 1.00f, 0.30f},
-        };
-    }
-}
-
-[[nodiscard]] std::uint32_t PackPremultipliedBgra(float r,
-                                                  float g,
-                                                  float b,
-                                                  float a) noexcept
-{
-    const float ca = std::clamp(a, 0.0f, 1.0f);
-    const auto  pb = static_cast<std::uint32_t>(
-        std::lround(std::clamp(b, 0.0f, 1.0f) * ca * 255.0f));
-    const auto pg = static_cast<std::uint32_t>(
-        std::lround(std::clamp(g, 0.0f, 1.0f) * ca * 255.0f));
-    const auto pr = static_cast<std::uint32_t>(
-        std::lround(std::clamp(r, 0.0f, 1.0f) * ca * 255.0f));
-    const auto pa = static_cast<std::uint32_t>(std::lround(ca * 255.0f));
-    return pb | (pg << 8U) | (pr << 16U) | (pa << 24U);
-}
 
 [[nodiscard]] bool IsDeviceLost(HRESULT hr) noexcept
 {
@@ -964,6 +856,9 @@ HRESULT DreamySnowRenderer::EnsureDeviceResources(HWND  window,
     if (FAILED(hr))
         return hr;
 
+    if (SUCCEEDED(context_.As(&context3_)) && context3_)
+        (void)context3_->CreateSpriteBatch(spriteBatch_.ReleaseAndGetAddressOf());
+
     ComPtr<IDXGIAdapter> adapter;
     hr = dxgiDevice->GetAdapter(adapter.GetAddressOf());
     if (FAILED(hr))
@@ -1028,7 +923,7 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
     if (spritesReady_ && cachedPalette_ == palette)
         return S_OK;
 
-    const PaletteSpec spec     = GetPaletteSpec(palette);
+    const DreamyPaletteSpec spec     = getDreamyPaletteSpec(palette);
     const bool        twilight = (palette == DreamyPalette::twilightSnowscape);
 
     if (twilight)
@@ -1181,28 +1076,8 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
     if (FAILED(hr))
         return hr;
 
-    // 5. Sandpile Premultiplied BGRA LUT
-    sandPremulBgraLut_[0] = 0U;
-    for (std::uint32_t i = 1U; i < 256U; ++i)
-    {
-        const bool  isSparkle = i >= 238U;
-        const float t         = static_cast<float>(i % 64U) / 63.0f;
-        const RgbaColor &hi   = isSparkle ? spec.sandSparkle : spec.sandBase;
-        const RgbaColor &lo   = spec.sandShadow;
-        const float      mix  = isSparkle ? 0.94f : (0.32f + 0.68f * t);
-        const float r = lo.r + (hi.r - lo.r) * mix;
-        const float g = lo.g + (hi.g - lo.g) * mix;
-        const float b = lo.b + (hi.b - lo.b) * mix;
-        const float a = isSparkle ? 0.98f : 0.94f;
-        sandPremulBgraLut_[i] = PackPremultipliedBgra(r, g, b, a);
-    }
-    sandCrustPremulBgra_ = PackPremultipliedBgra(1.0f, 1.0f, 1.0f, 0.98f);
-    sandHaloPremulBgra_  = PackPremultipliedBgra(
-        spec.sandHalo.r, spec.sandHalo.g, spec.sandHalo.b, spec.sandHalo.a);
-
     cachedPalette_      = palette;
     spritesReady_       = true;
-    bottomSandRevision_ = 0; // Force sand bitmap recolor on palette change
     return S_OK;
 }
 
@@ -1238,133 +1113,46 @@ HRESULT DreamySnowRenderer::UpdateBottomSandBitmap(const DreamySandBand &band,
             return hr;
         bottomSandWidth_    = bmpW;
         bottomSandHeight_   = bmpH;
-        bottomSandRevision_ = 0;
+        bottomLastUploadTick_ = 0;
     }
 
-    if (bottomSandRevision_ == band.revision && cachedPalette_ == palette)
+    const bool refreshImmediately = bottomLastUploadTick_ == 0 ||
+                                    bottomSandPalette_ != palette ||
+                                    bottomWasEmpty_ != band.isEmpty;
+    if (!refreshImmediately &&
+        (bottomSandRevision_ == band.revision ||
+         renderFrameTick_ - bottomLastUploadTick_ < 3U))
+    {
         return S_OK;
-
-    const PaletteSpec spec = GetPaletteSpec(palette);
-    std::vector<float> hA(band.gridWidth, 0.0f);
-    std::vector<float> hB(band.gridWidth, 0.0f);
-    for (std::uint32_t gx = 0; gx < band.gridWidth; ++gx)
-    {
-        for (std::uint32_t gy = 0; gy < band.gridHeight; ++gy)
-        {
-            if (band.cells[static_cast<std::size_t>(gy) * band.gridWidth + gx] !=
-                0U)
-            {
-                hA[gx] = static_cast<float>(band.gridHeight - gy) * 2.0f;
-                break;
-            }
-        }
-    }
-    for (int pass = 0; pass < 7; ++pass)
-    {
-        for (std::uint32_t gx = 0; gx < band.gridWidth; ++gx)
-        {
-            const float l = hA[gx > 0U ? gx - 1U : gx];
-            const float c = hA[gx];
-            const float r = hA[gx + 1U < band.gridWidth ? gx + 1U : gx];
-            hB[gx]        = 0.25f * l + 0.50f * c + 0.25f * r;
-        }
-        hA.swap(hB);
     }
 
-    const std::size_t total = static_cast<std::size_t>(bmpW) * bmpH;
-    pixelScratch_.assign(total, 0U);
-
-    const auto smooth01 = [](float t) noexcept {
-        const float c = std::clamp(t, 0.0f, 1.0f);
-        return c * c * (3.0f - 2.0f * c);
-    };
-
-    for (std::uint32_t px = 0; px < bmpW; ++px)
+    std::uint32_t rasterW = 0U;
+    std::uint32_t rasterH = 0U;
+    if (!rasterizeBottomSandBand(band,
+                                 palette,
+                                 pixelScratch_,
+                                 rasterW,
+                                 rasterH,
+                                 PixelChannelOrder::bgraPremultiplied))
     {
-        const float u  = (static_cast<float>(px) + 0.5f) * 0.5f - 0.5f;
-        const int   i0 = std::clamp(
-            static_cast<int>(std::floor(u)), 0, static_cast<int>(band.gridWidth) - 1);
-        const int i1 =
-            std::min(i0 + 1, static_cast<int>(band.gridWidth) - 1);
-        const float frac = std::clamp(u - static_cast<float>(i0), 0.0f, 1.0f);
-        const float hDip =
-            hA[static_cast<std::size_t>(i0)] * (1.0f - frac) +
-            hA[static_cast<std::size_t>(i1)] * frac;
-        if (hDip < 0.30f)
-            continue;
-
-        const float surfPy = static_cast<float>(bmpH) - hDip;
-        const int   pyStart =
-            std::max(0, static_cast<int>(std::floor(surfPy - 2.4f)));
-
-        for (int py = pyStart; py < static_cast<int>(bmpH); ++py)
-        {
-            const float pyCenter = static_cast<float>(py) + 0.5f;
-            const float depth    = pyCenter - surfPy;
-
-            // Soft moonlight air glow just above the snow ridge
-            if (depth < -0.35f)
-            {
-                const float haloA = smooth01((depth + 2.3f) / 2.0f) * 0.20f;
-                if (haloA > 0.005f)
-                {
-                    pixelScratch_[static_cast<std::size_t>(py) * bmpW + px] =
-                        PackPremultipliedBgra(
-                            spec.sandHalo.r * 0.5f + 0.5f,
-                            spec.sandHalo.g * 0.5f + 0.5f,
-                            1.0f,
-                            haloA);
-                }
-                continue;
-            }
-
-            const float topCov       = smooth01((depth + 1.15f) / 1.75f);
-            const float distFromBase = static_cast<float>(bmpH) - pyCenter;
-            const float frostBaseFade =
-                0.38f + 0.62f * smooth01(distFromBase / 3.4f);
-
-            // Velvet subsurface scattering gradient (bright white ridge -> silky twilight periwinkle shadow)
-            const float ridgeMix = 1.0f - smooth01(depth / 2.4f);
-            const float relDepth =
-                std::clamp(depth / std::max(hDip, 4.0f), 0.0f, 1.0f);
-            const float bodyShade = std::pow(relDepth, 0.85f);
-
-            float r = spec.sandBase.r +
-                      (spec.sandShadow.r - spec.sandBase.r) * bodyShade;
-            float g = spec.sandBase.g +
-                      (spec.sandShadow.g - spec.sandBase.g) * bodyShade;
-            float b = spec.sandBase.b +
-                      (spec.sandShadow.b - spec.sandBase.b) * bodyShade;
-
-            // Luminous pure-white sunlit crest + sparse delicate crystal glints
-            const bool crestSparkle =
-                (hDip >= 5.0f && depth >= 0.1f && depth <= 1.5f &&
-                 ((px * 13U + 7U) % 31U == 0U));
-            const float whiteBoost =
-                crestSparkle ? 1.0f : (ridgeMix * 0.88f);
-            r = r + (1.0f - r) * whiteBoost;
-            g = g + (1.0f - g) * whiteBoost;
-            b = b + (1.0f - b) * whiteBoost;
-
-            const float alpha =
-                topCov * frostBaseFade * (crestSparkle ? 0.98f : 0.91f);
-            if (alpha <= 0.008f)
-                continue;
-
-            pixelScratch_[static_cast<std::size_t>(py) * bmpW + px] =
-                PackPremultipliedBgra(r, g, b, alpha);
-        }
+        return S_OK;
     }
 
-    const D2D1_RECT_U dest = D2D1::RectU(0U, 0U, bmpW, bmpH);
+    const D2D1_RECT_U dest = D2D1::RectU(0U, 0U, rasterW, rasterH);
     const HRESULT     hr   = bottomSandBitmap_->CopyFromMemory(
-        &dest, pixelScratch_.data(), bmpW * 4U);
+        &dest, pixelScratch_.data(), rasterW * 4U);
     if (SUCCEEDED(hr))
+    {
         bottomSandRevision_ = band.revision;
+        bottomLastUploadTick_ = renderFrameTick_;
+        bottomSandPalette_ = palette;
+        bottomWasEmpty_ = band.isEmpty;
+    }
     return hr;
 }
 
-HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile)
+HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile,
+                                       DreamyPalette palette)
 {
     if (pile.gridWidth == 0U || pile.gridHeight == 0U ||
         pile.visibleSpans.empty() ||
@@ -1377,162 +1165,57 @@ HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile)
     const std::uint32_t bmpW = pile.gridWidth * 2U;
     const std::uint32_t bmpH = pile.gridHeight * 2U;
 
-    if (!roofScratchBitmap_ || roofScratchWidth_ < bmpW ||
-        roofScratchHeight_ < bmpH)
+    CachedRoofLayer &entry = roofLayers_[pile.windowId.value];
+    entry.lastSeenTick = renderFrameTick_;
+    if (!entry.bitmap || entry.allocW < bmpW || entry.allocH < bmpH)
     {
-        roofScratchBitmap_.Reset();
-        const std::uint32_t allocW = std::max(bmpW, 1024U);
-        const std::uint32_t allocH = std::max(bmpH, 64U);
+        entry.bitmap.Reset();
         const auto props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                               D2D1_ALPHA_MODE_PREMULTIPLIED),
             96.0f,
             96.0f);
         const HRESULT hr = context_->CreateBitmap(
-            D2D1::SizeU(allocW, allocH),
+            D2D1::SizeU(bmpW, bmpH),
             nullptr,
             0,
             props,
-            roofScratchBitmap_.GetAddressOf());
+            entry.bitmap.GetAddressOf());
         if (FAILED(hr))
             return hr;
-        roofScratchWidth_  = allocW;
-        roofScratchHeight_ = allocH;
+        entry.allocW = bmpW;
+        entry.allocH = bmpH;
+        entry.lastUploadTick = 0;
     }
 
-    const PaletteSpec  spec = GetPaletteSpec(cachedPalette_);
-    std::vector<float> hA(pile.gridWidth, 0.0f);
-    std::vector<float> hB(pile.gridWidth, 0.0f);
-    for (std::uint32_t gx = 0; gx < pile.gridWidth; ++gx)
+    const bool refreshImmediately = entry.lastUploadTick == 0 ||
+                                    entry.palette != palette ||
+                                    entry.bmpW != bmpW || entry.bmpH != bmpH ||
+                                    entry.visibleSpans != pile.visibleSpans;
+    if (refreshImmediately ||
+        (entry.revision != pile.revision &&
+         renderFrameTick_ - entry.lastUploadTick >= 3U))
     {
-        for (std::uint32_t gy = 0; gy < pile.gridHeight; ++gy)
+        std::uint32_t rasterW = 0U;
+        std::uint32_t rasterH = 0U;
+        if (!rasterizeRoofSnowPile(pile, palette, pixelScratch_, rasterW, rasterH,
+                                   PixelChannelOrder::bgraPremultiplied))
         {
-            if (pile.cells[static_cast<std::size_t>(gy) * pile.gridWidth + gx] !=
-                0U)
-            {
-                hA[gx] = static_cast<float>(pile.gridHeight - gy) * 2.0f;
-                break;
-            }
+            return S_OK;
         }
+
+        const D2D1_RECT_U uploadRect = D2D1::RectU(0U, 0U, rasterW, rasterH);
+        const HRESULT hr = entry.bitmap->CopyFromMemory(
+            &uploadRect, pixelScratch_.data(), rasterW * 4U);
+        if (FAILED(hr))
+            return hr;
+        entry.bmpW = bmpW;
+        entry.bmpH = bmpH;
+        entry.revision = pile.revision;
+        entry.lastUploadTick = renderFrameTick_;
+        entry.palette = palette;
+        entry.visibleSpans = pile.visibleSpans;
     }
-    for (int pass = 0; pass < 7; ++pass)
-    {
-        for (std::uint32_t gx = 0; gx < pile.gridWidth; ++gx)
-        {
-            const float l = hA[gx > 0U ? gx - 1U : gx];
-            const float c = hA[gx];
-            const float r = hA[gx + 1U < pile.gridWidth ? gx + 1U : gx];
-            hB[gx]        = 0.25f * l + 0.50f * c + 0.25f * r;
-        }
-        hA.swap(hB);
-    }
-
-    const std::size_t total = static_cast<std::size_t>(bmpW) * bmpH;
-    if (pixelScratch_.size() < total)
-        pixelScratch_.resize(total);
-    std::fill_n(pixelScratch_.begin(), total, 0U);
-
-    const auto smooth01 = [](float t) noexcept {
-        const float c = std::clamp(t, 0.0f, 1.0f);
-        return c * c * (3.0f - 2.0f * c);
-    };
-
-    for (std::uint32_t px = 0; px < bmpW; ++px)
-    {
-        const float xDip      = pile.leftDip + (static_cast<float>(px) + 0.5f);
-        float       spanEdgeD = 0.0f;
-        for (const Range &span : pile.visibleSpans)
-        {
-            if (xDip >= span.begin && xDip < span.end)
-            {
-                spanEdgeD =
-                    std::max(spanEdgeD, std::min(xDip - span.begin, span.end - xDip));
-            }
-        }
-        if (spanEdgeD <= 0.0f)
-            continue;
-
-        const float u  = (static_cast<float>(px) + 0.5f) * 0.5f - 0.5f;
-        const int   i0 = std::clamp(
-            static_cast<int>(std::floor(u)), 0, static_cast<int>(pile.gridWidth) - 1);
-        const int i1 =
-            std::min(i0 + 1, static_cast<int>(pile.gridWidth) - 1);
-        const float frac = std::clamp(u - static_cast<float>(i0), 0.0f, 1.0f);
-        const float edgeTaper = smooth01(spanEdgeD / 14.0f);
-        const float tipAlpha  = smooth01(spanEdgeD / 7.0f);
-        const float hDip =
-            (hA[static_cast<std::size_t>(i0)] * (1.0f - frac) +
-             hA[static_cast<std::size_t>(i1)] * frac) *
-            edgeTaper;
-        if (hDip < 0.30f || tipAlpha <= 0.02f)
-            continue;
-
-        const float surfPy = static_cast<float>(bmpH) - hDip;
-        const int   pyStart =
-            std::max(0, static_cast<int>(std::floor(surfPy - 2.2f)));
-
-        for (int py = pyStart; py < static_cast<int>(bmpH); ++py)
-        {
-            const float pyCenter = static_cast<float>(py) + 0.5f;
-            const float depth    = pyCenter - surfPy;
-
-            if (depth < -0.35f)
-            {
-                const float haloA =
-                    smooth01((depth + 2.1f) / 1.8f) * 0.19f * tipAlpha;
-                if (haloA > 0.005f)
-                {
-                    pixelScratch_[static_cast<std::size_t>(py) * bmpW + px] =
-                        PackPremultipliedBgra(
-                            spec.sandHalo.r * 0.5f + 0.5f,
-                            spec.sandHalo.g * 0.5f + 0.5f,
-                            1.0f,
-                            haloA);
-                }
-                continue;
-            }
-
-            const float topCov       = smooth01((depth + 1.15f) / 1.7f);
-            const float distFromBase = static_cast<float>(bmpH) - pyCenter;
-            const float frostBaseFade =
-                0.34f + 0.66f * smooth01(distFromBase / 3.2f);
-
-            const float ridgeMix = 1.0f - smooth01(depth / 2.2f);
-            const float relDepth =
-                std::clamp(depth / std::max(hDip, 3.5f), 0.0f, 1.0f);
-            const float bodyShade = std::pow(relDepth, 0.85f);
-
-            float r = spec.sandBase.r +
-                      (spec.sandShadow.r - spec.sandBase.r) * bodyShade;
-            float g = spec.sandBase.g +
-                      (spec.sandShadow.g - spec.sandBase.g) * bodyShade;
-            float b = spec.sandBase.b +
-                      (spec.sandShadow.b - spec.sandBase.b) * bodyShade;
-
-            const bool crestSparkle =
-                (hDip >= 4.5f && depth >= 0.1f && depth <= 1.4f &&
-                 ((px * 17U + 5U) % 33U == 0U));
-            const float whiteBoost =
-                crestSparkle ? 1.0f : (ridgeMix * 0.90f);
-            r = r + (1.0f - r) * whiteBoost;
-            g = g + (1.0f - g) * whiteBoost;
-            b = b + (1.0f - b) * whiteBoost;
-
-            const float alpha = topCov * tipAlpha * frostBaseFade *
-                                (crestSparkle ? 0.97f : 0.90f);
-            if (alpha <= 0.008f)
-                continue;
-
-            pixelScratch_[static_cast<std::size_t>(py) * bmpW + px] =
-                PackPremultipliedBgra(r, g, b, alpha);
-        }
-    }
-
-    const D2D1_RECT_U uploadRect = D2D1::RectU(0U, 0U, bmpW, bmpH);
-    const HRESULT     hr         = roofScratchBitmap_->CopyFromMemory(
-        &uploadRect, pixelScratch_.data(), bmpW * 4U);
-    if (FAILED(hr))
-        return hr;
 
     const float stripHeightDip =
         static_cast<float>(pile.gridHeight) * pile.cellDip;
@@ -1544,7 +1227,7 @@ HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile)
                                              pile.baseYDip);
     const D2D1_RECT_F srcRect =
         D2D1::RectF(0.0f, 0.0f, static_cast<float>(bmpW), static_cast<float>(bmpH));
-    context_->DrawBitmap(roofScratchBitmap_.Get(),
+    context_->DrawBitmap(entry.bitmap.Get(),
                          destRect,
                          1.0f,
                          D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -1651,9 +1334,57 @@ HRESULT DreamySnowRenderer::UpdateWindowMaskGeometry(
     return S_OK;
 }
 
+void DreamySnowRenderer::QueueAxisAlignedSprite(Vec2 center, float radius,
+                                                 float opacity)
+{
+    batchRects_.push_back(D2D1::RectF(center.x - radius, center.y - radius,
+                                     center.x + radius, center.y + radius));
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+    batchColors_.push_back(D2D1::ColorF(alpha, alpha, alpha, alpha));
+}
+
+void DreamySnowRenderer::FlushAxisAlignedBatch(ID2D1Bitmap *bitmap)
+{
+    if (batchRects_.empty())
+        return;
+
+    if (bitmap != nullptr)
+    {
+        context_->SetTransform(D2D1::Matrix3x2F::Identity());
+        const auto count = static_cast<UINT32>(batchRects_.size());
+        bool drawn = false;
+        if (context3_ && spriteBatch_)
+        {
+            spriteBatch_->Clear();
+            if (SUCCEEDED(spriteBatch_->AddSprites(
+                    count, batchRects_.data(), nullptr, batchColors_.data(),
+                    nullptr, sizeof(D2D1_RECT_F), 0U, sizeof(D2D1_COLOR_F), 0U)))
+            {
+                context3_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                context3_->DrawSpriteBatch(spriteBatch_.Get(), 0U, count, bitmap,
+                                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                           D2D1_SPRITE_OPTIONS_NONE);
+                context3_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                drawn = true;
+            }
+        }
+        if (!drawn)
+        {
+            for (std::size_t i = 0; i < batchRects_.size(); ++i)
+            {
+                context_->DrawBitmap(bitmap, batchRects_[i], batchColors_[i].a,
+                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        }
+    }
+    batchRects_.clear();
+    batchColors_.clear();
+}
+
 HRESULT DreamySnowRenderer::Render(HWND                     window,
                                    const DreamyRenderFrame &frame)
 {
+    ++renderFrameTick_;
     if (window == nullptr ||
         !(frame.devicePixelsPerLogicalUnit.x > 0.0f) ||
         !(frame.devicePixelsPerLogicalUnit.y > 0.0f))
@@ -1720,38 +1451,28 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
 
     const bool twilight = (frame.palette == DreamyPalette::twilightSnowscape);
 
-    // 1. Far Layer: Y2K Bokeh Orbs (only in preserved Y2K palettes; Twilight uses near-lens puffs in front!)
+    // Draw distant bokeh by sprite variant.
     if (!twilight)
     {
-        for (const DreamyBokehInstance &b : frame.bokeh)
+        for (std::size_t variant = 0; variant < bokehSprites_.size(); ++variant)
         {
-            ID2D1Bitmap *sp = bokehSprites_[b.colorIndex % 4U].Get();
-            const D2D1_RECT_F rc = D2D1::RectF(b.center.x - b.radius,
-                                               b.center.y - b.radius,
-                                               b.center.x + b.radius,
-                                               b.center.y + b.radius);
-            context_->DrawBitmap(
-                sp, rc, b.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            for (const DreamyBokehInstance &b : frame.bokeh)
+            {
+                if (b.colorIndex % bokehSprites_.size() == variant)
+                    QueueAxisAlignedSprite(b.center, b.radius, b.opacity);
+            }
+            FlushAxisAlignedBatch(bokehSprites_[variant].Get());
         }
     }
 
-    // 2. Starry Snow Dust + Mid Irregular Snow Flocks (Twilight) OR Crisp Fluffs (Y2K)
     if (twilight)
     {
         for (const DreamyFluffInstance &f : frame.fluffs)
         {
-            if (!f.isStarDust)
-                continue;
-            const float       rad = f.radius * 2.1f;
-            const D2D1_RECT_F rc  = D2D1::RectF(f.center.x - rad,
-                                                f.center.y - rad,
-                                                f.center.x + rad,
-                                                f.center.y + rad);
-            context_->DrawBitmap(starGrainSprite_.Get(),
-                                 rc,
-                                 f.opacity,
-                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (f.isStarDust)
+                QueueAxisAlignedSprite(f.center, f.radius * 2.1f, f.opacity);
         }
+        FlushAxisAlignedBatch(starGrainSprite_.Get());
 
         for (const DreamyFluffInstance &f : frame.fluffs)
         {
@@ -1771,48 +1492,36 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
             context_->DrawBitmap(
                 sp, rc, f.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 
-            if (f.glintStrength > 0.05f && flockFlashSprite_)
+            if (f.glintStrength > 0.05f)
             {
-                context_->SetTransform(D2D1::Matrix3x2F::Identity());
-                const float       gRad = f.radius * 2.4f;
-                const D2D1_RECT_F gRc  = D2D1::RectF(f.center.x - gRad,
-                                                     f.center.y - gRad,
-                                                     f.center.x + gRad,
-                                                     f.center.y + gRad);
-                context_->DrawBitmap(flockFlashSprite_.Get(),
-                                     gRc,
-                                     std::min(1.0f, f.glintStrength * 0.90f),
-                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                QueueAxisAlignedSprite(f.center, f.radius * 2.4f,
+                                       f.glintStrength * 0.90f);
             }
         }
         context_->SetTransform(D2D1::Matrix3x2F::Identity());
+        FlushAxisAlignedBatch(flockFlashSprite_.Get());
     }
     else
     {
+        for (std::size_t variant = 0; variant < fluffSprites_.size(); ++variant)
+        {
+            for (const DreamyFluffInstance &f : frame.fluffs)
+            {
+                if (f.variant % fluffSprites_.size() == variant)
+                    QueueAxisAlignedSprite(f.center, f.radius * 1.95f, f.opacity);
+            }
+            FlushAxisAlignedBatch(fluffSprites_[variant].Get());
+        }
+
         for (const DreamyFluffInstance &f : frame.fluffs)
         {
-            ID2D1Bitmap      *sp      = fluffSprites_[f.variant % 2U].Get();
-            const float       drawRad = f.radius * 1.95f;
-            const D2D1_RECT_F rc      = D2D1::RectF(f.center.x - drawRad,
-                                                    f.center.y - drawRad,
-                                                    f.center.x + drawRad,
-                                                    f.center.y + drawRad);
-            context_->DrawBitmap(
-                sp, rc, f.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-
-            if (f.glintStrength > 0.05f && glintSprite_)
+            if (f.glintStrength > 0.05f)
             {
-                const float       gRad = f.radius * 2.6f;
-                const D2D1_RECT_F gRc  = D2D1::RectF(f.center.x - gRad,
-                                                     f.center.y - gRad,
-                                                     f.center.x + gRad,
-                                                     f.center.y + gRad);
-                context_->DrawBitmap(glintSprite_.Get(),
-                                     gRc,
-                                     std::min(1.0f, f.glintStrength * 0.92f),
-                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                QueueAxisAlignedSprite(f.center, f.radius * 2.6f,
+                                       f.glintStrength * 0.92f);
             }
         }
+        FlushAxisAlignedBatch(glintSprite_.Get());
     }
 
     // 4. Near Layer: Mode-A Pearlescent Blossom Crystals (or Y2K Crystals) with 3D Leaf Flutter
@@ -1871,13 +1580,17 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
     if (hasWindowMask)
         context_->PopLayer();
 
-    // 5. Foreground Velvet Snowdrifts (Window Roof Drifts + Bottom Snowbank + Unclipped Cascading Avalanche!)
+    // Draw roof drifts, the bottom snowbank, and avalanches above the mask.
     for (const DreamyRoofPile &pile : frame.roofPiles)
     {
-        (void)DrawRoofPile(pile);
+        (void)DrawRoofPile(pile, frame.palette);
     }
+    std::erase_if(roofLayers_, [this](const auto &layer) {
+        return layer.second.lastSeenTick != renderFrameTick_;
+    });
 
-    if (bottomSandBitmap_ && frame.bottomSand.gridWidth > 0U &&
+    if (bottomSandBitmap_ && !frame.bottomSand.isEmpty &&
+        frame.bottomSand.gridWidth > 0U &&
         frame.bottomSand.gridHeight > 0U)
     {
         const float wDip =
@@ -1899,26 +1612,16 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
     for (const DreamyAvalancheInstance &a : frame.avalanche)
     {
         if (a.isMist)
-        {
-            ID2D1Bitmap      *mistSp = fluffSprites_[0].Get();
-            const D2D1_RECT_F rc     = D2D1::RectF(a.center.x - a.radius,
-                                                   a.center.y - a.radius,
-                                                   a.center.x + a.radius,
-                                                   a.center.y + a.radius);
-            context_->DrawBitmap(
-                mistSp, rc, a.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        }
-        else
-        {
-            const float       r  = 1.65f;
-            const D2D1_RECT_F rc = D2D1::RectF(
-                a.center.x - r, a.center.y - r, a.center.x + r, a.center.y + r);
-            context_->DrawBitmap(grainDotSprite_.Get(),
-                                 rc,
-                                 a.opacity,
-                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        }
+            QueueAxisAlignedSprite(a.center, a.radius, a.opacity);
     }
+    FlushAxisAlignedBatch(fluffSprites_[0].Get());
+
+    for (const DreamyAvalancheInstance &a : frame.avalanche)
+    {
+        if (!a.isMist)
+            QueueAxisAlignedSprite(a.center, 1.65f, a.opacity);
+    }
+    FlushAxisAlignedBatch(grainDotSprite_.Get());
 
     if (frame.showDisplayDebugOverlay)
     {
@@ -1971,13 +1674,13 @@ void DreamySnowRenderer::DiscardDeviceResources() noexcept
     grainDotSprite_.Reset();
     debugBrush_.Reset();
     bottomSandBitmap_.Reset();
-    roofScratchBitmap_.Reset();
+    roofLayers_.clear();
     windowMaskLayer_.Reset();
     bottomSandWidth_    = 0;
     bottomSandHeight_   = 0;
     bottomSandRevision_ = 0;
-    roofScratchWidth_   = 0;
-    roofScratchHeight_  = 0;
+    bottomLastUploadTick_ = 0;
+    bottomWasEmpty_ = true;
 
     if (context_)
         context_->SetTarget(nullptr);
@@ -1990,6 +1693,8 @@ void DreamySnowRenderer::DiscardDeviceResources() noexcept
     compositionTarget_.Reset();
     compositionDevice_.Reset();
     swapChain_.Reset();
+    spriteBatch_.Reset();
+    context3_.Reset();
     context_.Reset();
     d2dDevice_.Reset();
     d3dDevice_.Reset();

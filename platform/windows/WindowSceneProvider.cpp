@@ -928,8 +928,6 @@ struct WindowSceneProvider::Impl
     {
         Impl *owner = nullptr;
         std::unordered_set<NativeWindowToken> ignored;
-        std::unordered_map<std::uint32_t, std::pair<std::uint64_t, bool>>
-            processCreationTimes;
         std::vector<NativeWindowObservation> observations;
         HWND foreground = nullptr;
         std::uint32_t shellProcessId = 0;
@@ -1277,15 +1275,15 @@ struct WindowSceneProvider::Impl
         }
         if (processId != 0)
         {
-            auto creation = state.processCreationTimes.find(
+            auto creation = cachedProcessCreationTimes.find(
                 observation.identity.processId);
-            if (creation == state.processCreationTimes.end())
+            if (creation == cachedProcessCreationTimes.end())
             {
                 std::uint64_t creationTime = 0;
                 const bool known = QueryProcessCreationTime(
                     observation.identity.processId,
                     creationTime);
-                creation = state.processCreationTimes
+                creation = cachedProcessCreationTimes
                                .emplace(observation.identity.processId,
                                         std::pair{creationTime, known})
                                .first;
@@ -1308,6 +1306,11 @@ struct WindowSceneProvider::Impl
         }
         observation.visible = IsWindowVisible(window) != FALSE;
         observation.minimized = IsIconic(window) != FALSE;
+        if (!observation.visible)
+        {
+            state.observations.push_back(observation);
+            return true;
+        }
 
         DWORD cloaked = 0;
         const HRESULT cloakResult = DwmGetWindowAttribute(
@@ -1325,7 +1328,7 @@ struct WindowSceneProvider::Impl
             state.degraded = true;
         }
 
-        if (virtualDesktopManager != nullptr)
+        if (virtualDesktopManager != nullptr && observation.cloaked)
         {
             BOOL onCurrentDesktop = TRUE;
             const HRESULT desktopResult =
@@ -1343,9 +1346,14 @@ struct WindowSceneProvider::Impl
                 state.degraded = true;
             }
         }
+        else if (!observation.cloaked)
+        {
+            observation.workspaceVisibilityKnown = virtualDesktopManager != nullptr;
+            observation.workspaceHidden = false;
+        }
 
         if (!(observation.workspaceVisibilityKnown && observation.workspaceHidden) &&
-            (!observation.visible || observation.minimized || observation.cloaked))
+            (observation.minimized || observation.cloaked))
         {
             // Only a confirmed other-workspace window overrides these
             // visibility exclusions during capture. All others need identity only.
@@ -1750,6 +1758,8 @@ struct WindowSceneProvider::Impl
         return capture;
     }
 
+    std::unordered_map<std::uint32_t, std::pair<std::uint64_t, bool>>
+        cachedProcessCreationTimes;
     WindowSceneProviderLimits limits;
     std::uint32_t currentProcessId = 0;
     WindowIdentityRegistry identities;
@@ -1882,9 +1892,13 @@ WindowSceneCapture WindowSceneProvider::capture(
     state.observations.reserve(std::min<std::size_t>(
         impl_->limits.capturedWindowCapacity,
         256U));
-    state.processCreationTimes.reserve(std::min<std::size_t>(
-        impl_->limits.identityBindingCapacity,
-        256U));
+    if (impl_->cachedProcessCreationTimes.size() > 2048U ||
+        (refreshRequest != nullptr &&
+         (refreshRequest->identityHistoryUncertain ||
+          !refreshRequest->identityHints.empty())))
+    {
+        impl_->cachedProcessCreationTimes.clear();
+    }
     state.ignored.reserve(explicitlyIgnoredWindows.size());
     for (const NativeWindowToken token : explicitlyIgnoredWindows)
     {

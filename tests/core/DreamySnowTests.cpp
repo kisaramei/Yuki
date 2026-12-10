@@ -151,6 +151,7 @@ int main()
         cfg.densityScale      = 2.2f;
         cfg.maxPileHeightDip  = 24.0f; // 12 rows cap on bottom
         cfg.bottomMeltEnabled = false;
+        cfg.snowInFrontOfWindows = false;
         engine.setConfig(cfg);
 
         yuki::TrackedScene scene = makeSingleDisplayScene(480.0f, 320.0f);

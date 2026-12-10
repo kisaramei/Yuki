@@ -63,6 +63,7 @@ struct DreamySandBand
     std::uint32_t             gridHeight = 0;
     std::uint64_t             revision   = 0;
     std::vector<std::uint8_t> cells;
+    bool                      isEmpty = false;
 };
 
 struct DreamyRoofPile

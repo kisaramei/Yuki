@@ -24,6 +24,7 @@ struct DreamySnowConfig
     bool          accumulationEnabled       = true;
     bool          bottomMeltEnabled         = true;
     bool          pointerInteractionEnabled = true;
+    bool          snowInFrontOfWindows      = true;
 
     friend constexpr bool operator==(const DreamySnowConfig &,
                                      const DreamySnowConfig &) = default;

@@ -41,13 +41,16 @@ endfunction()
 add_library(
   yuki_core
   STATIC
-    core/src/config/SnowConfig.cpp
+    core/src/config/AppSettings.cpp
+    core/src/dreamy/DreamySandRasterizer.cpp
     core/src/dreamy/DreamySnowConfig.cpp
     core/src/dreamy/DreamySnowEngine.cpp
+    core/src/runtime/AppRuntime.cpp
     core/src/scene/SceneTracker.cpp
     core/src/simulation/DeterministicRng.cpp
     core/src/simulation/FixedStepScheduler.cpp
-    core/src/simulation/SnowSimulation.cpp
+    core/src/ui/ConsolePresenter.cpp
+    core/src/update/ReleaseUpdatePolicy.cpp
 )
 
 target_sources(
@@ -57,17 +60,21 @@ target_sources(
     TYPE HEADERS
     BASE_DIRS core/include
     FILES
-      core/include/yuki/config/SnowConfig.h
+      core/include/yuki/config/AppSettings.h
+      core/include/yuki/dreamy/DreamyPaletteSpec.h
+      core/include/yuki/dreamy/DreamySandRasterizer.h
       core/include/yuki/dreamy/DreamySnowConfig.h
       core/include/yuki/dreamy/DreamySnowEngine.h
       core/include/yuki/geometry/Types.h
-      core/include/yuki/render/RenderFrame.h
+      core/include/yuki/runtime/AppRuntime.h
+      core/include/yuki/runtime/SuspendPolicy.h
       core/include/yuki/scene/SceneTracker.h
       core/include/yuki/scene/SceneTypes.h
       core/include/yuki/scene/WindowScene.h
       core/include/yuki/simulation/DeterministicRng.h
       core/include/yuki/simulation/FixedStepScheduler.h
-      core/include/yuki/simulation/SnowSimulation.h
+      core/include/yuki/ui/ConsolePresenter.h
+      core/include/yuki/update/ReleaseUpdatePolicy.h
 )
 
 target_compile_features(yuki_core PUBLIC cxx_std_20)
@@ -78,41 +85,56 @@ target_include_directories(
 )
 yuki_enable_strict_warnings(yuki_core)
 
+add_library(yuki_platform_contracts INTERFACE)
+target_compile_features(yuki_platform_contracts INTERFACE cxx_std_20)
+target_include_directories(
+  yuki_platform_contracts
+  INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/include>"
+)
+target_link_libraries(yuki_platform_contracts INTERFACE yuki_core)
+
 if(WIN32)
   enable_language(RC)
 
-  add_executable(
-    yuki_windows
-    WIN32
-      snow/src/Main.cpp
-      snow/res/snow.rc
-      platform/windows/Yuki.manifest
-      platform/windows/AppSettings.cpp
+  add_library(
+    yuki_windows_host STATIC
+      platform/windows/DesktopSceneProjector.cpp
       platform/windows/DisplayRegistry.cpp
       platform/windows/DreamySnowRenderer.cpp
-      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/OverlayWindowHost.cpp
+      platform/windows/TaskbarSceneCollector.cpp
+      platform/windows/ThemeConsoleWindow.cpp
+      platform/windows/TrayAndPowerMonitor.cpp
+      platform/windows/WinHttpUpdater.cpp
       platform/windows/WindowSceneProvider.cpp
-      platform/windows/D2DParticleRenderer.cpp
+      platform/windows/WindowsAppHost.cpp
+      platform/windows/WindowsLogger.cpp
+      platform/windows/WindowsPlatformContracts.cpp
+      platform/windows/WindowsStartup.cpp
   )
 
-  target_compile_features(yuki_windows PRIVATE cxx_std_20)
-  target_compile_definitions(yuki_windows PRIVATE NOMINMAX UNICODE _UNICODE _WINDOWS)
+  target_compile_features(yuki_windows_host PUBLIC cxx_std_20)
+  target_compile_definitions(yuki_windows_host PUBLIC NOMINMAX UNICODE _UNICODE)
+  target_compile_definitions(yuki_windows_host PRIVATE _WINDOWS)
   target_include_directories(
-    yuki_windows
-    PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/snow/src"
-      "${CMAKE_CURRENT_SOURCE_DIR}/snow/res"
-      "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    yuki_windows_host
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/snow/res"
   )
   target_link_libraries(
-    yuki_windows
+    yuki_windows_host
+    PUBLIC yuki_core yuki_platform_contracts
     PRIVATE
-      yuki_core
       d2d1
       d3d11
       dxgi
       dcomp
+      dwrite
       dwmapi
+      windowscodecs
+      winhttp
+      wtsapi32
       comctl32
       shell32
       user32
@@ -120,13 +142,24 @@ if(WIN32)
       ole32
       shcore
   )
+  yuki_enable_strict_warnings(yuki_windows_host)
+
+  add_executable(
+    yuki_windows WIN32
+      snow/src/Main.cpp
+      snow/res/snow.rc
+      platform/windows/Yuki.manifest
+  )
+  target_compile_definitions(yuki_windows PRIVATE _WINDOWS)
+  target_include_directories(yuki_windows PRIVATE snow/src snow/res)
+  target_link_libraries(yuki_windows PRIVATE yuki_windows_host)
   yuki_enable_strict_warnings(yuki_windows)
 
   add_executable(
     scene_probe
       tools/windows/SceneProbe.cpp
       platform/windows/DisplayRegistry.cpp
-      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/DesktopSceneProjector.cpp
       platform/windows/WindowSceneProvider.cpp
   )
   target_compile_features(scene_probe PRIVATE cxx_std_20)
@@ -153,6 +186,12 @@ if(WIN32)
       user32
   )
   yuki_enable_strict_warnings(scene_probe)
+elseif(APPLE)
+  # macOS backend slot: see docs/PORTING_GUIDE.md and platform/macos/
+  message(STATUS "Yuki macOS target: building platform-neutral yuki_core and contracts")
+elseif(UNIX)
+  # Linux backend slot: see docs/PORTING_GUIDE.md and platform/linux/
+  message(STATUS "Yuki Linux target: building platform-neutral yuki_core and contracts")
 endif()
 
 if(BUILD_TESTING)
@@ -165,7 +204,7 @@ if(BUILD_TESTING)
 
   add_executable(yuki_core_tests tests/core/CoreTests.cpp)
   target_compile_features(yuki_core_tests PRIVATE cxx_std_20)
-  target_link_libraries(yuki_core_tests PRIVATE yuki_core)
+  target_link_libraries(yuki_core_tests PRIVATE yuki_core yuki_platform_contracts)
   yuki_enable_strict_warnings(yuki_core_tests)
 
   add_test(NAME yuki_core_tests COMMAND yuki_core_tests)
@@ -209,7 +248,6 @@ if(BUILD_TESTING)
     add_executable(
       yuki_windows_tests
       tests/windows/DisplayRegistryTests.cpp
-      platform/windows/DisplayRegistry.cpp
       platform/windows/Yuki.manifest
     )
     target_compile_features(yuki_windows_tests PRIVATE cxx_std_20)
@@ -225,13 +263,7 @@ if(BUILD_TESTING)
       PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
     )
-    target_link_libraries(
-      yuki_windows_tests
-      PRIVATE
-        yuki_core
-        user32
-        shcore
-    )
+    target_link_libraries(yuki_windows_tests PRIVATE yuki_windows_host user32 shcore)
     yuki_enable_strict_warnings(yuki_windows_tests)
 
     add_test(NAME yuki_windows_display_tests COMMAND yuki_windows_tests)
@@ -298,7 +330,7 @@ if(BUILD_TESTING)
       yuki_windows_scene_fixture_tests
       tests/windows/WindowSceneFixtureTests.cpp
       platform/windows/WindowSceneProvider.cpp
-      platform/windows/LegacySceneAdapter.cpp
+      platform/windows/DesktopSceneProjector.cpp
       platform/windows/DisplayRegistry.cpp
     )
     target_compile_features(
@@ -338,42 +370,42 @@ if(BUILD_TESTING)
     )
 
     add_executable(
-      yuki_windows_scene_adapter_tests
-      tests/windows/LegacySceneAdapterTests.cpp
-      platform/windows/LegacySceneAdapter.cpp
+      yuki_windows_scene_projector_tests
+      tests/windows/DesktopSceneProjectorTests.cpp
+      platform/windows/DesktopSceneProjector.cpp
       platform/windows/DisplayRegistry.cpp
     )
     target_compile_features(
-      yuki_windows_scene_adapter_tests
+      yuki_windows_scene_projector_tests
       PRIVATE cxx_std_20
     )
     target_compile_definitions(
-      yuki_windows_scene_adapter_tests
+      yuki_windows_scene_projector_tests
       PRIVATE
         NOMINMAX
         UNICODE
         _UNICODE
     )
     target_include_directories(
-      yuki_windows_scene_adapter_tests
+      yuki_windows_scene_projector_tests
       PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows"
     )
     target_link_libraries(
-      yuki_windows_scene_adapter_tests
+      yuki_windows_scene_projector_tests
       PRIVATE
         yuki_core
         user32
         shcore
     )
-    yuki_enable_strict_warnings(yuki_windows_scene_adapter_tests)
+    yuki_enable_strict_warnings(yuki_windows_scene_projector_tests)
     add_test(
-      NAME yuki_windows_scene_adapter_tests
-      COMMAND yuki_windows_scene_adapter_tests
+      NAME yuki_windows_scene_projector_tests
+      COMMAND yuki_windows_scene_projector_tests
     )
     set_tests_properties(
-      yuki_windows_scene_adapter_tests
-      PROPERTIES LABELS "windows;scene;adapter"
+      yuki_windows_scene_projector_tests
+      PROPERTIES LABELS "windows;scene;projector"
     )
   endif()
 endif()
