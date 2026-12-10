@@ -1218,14 +1218,26 @@ int main()
                "parseSemanticVersion handles v/V prefixes, 2-part tags, and three-way SemVer ordering");
 
     constexpr std::string_view kGiteeReleaseJson =
-        R"({"id":1024,"tag_name":"v2.3.0","target_commitish":"master","name":"Yuki v2.3.0","body":"1. Taskbar minimize\r\n2. Dual-source update"})";
+        R"({"id":1434412,"tag_name":"v2.4.0","target_commitish":"master","name":"Yuki v2.4.0","body":"1. Taskbar minimize\r\n2. Dual-source update","author":{"id":8704721,"login":"kisarakira","name":"kisara","html_url":"https://gitee.com/kisarakira"},"assets":[{"browser_download_url":"https://gitee.com/kisarakira/Yuki/releases/download/v2.4.0/Yuki-Windows-x64-Portable.zip","name":"Yuki-Windows-x64-Portable.zip"}]})";
     const auto giteeParsed =
         yuki::parseReleaseJsonPayload(kGiteeReleaseJson);
-    test.check(giteeParsed.has_value() && giteeParsed->tagName == "v2.3.0" &&
+    test.check(giteeParsed.has_value() && giteeParsed->tagName == "v2.4.0" &&
                    giteeParsed->version > *vCurrent &&
+                   giteeParsed->title == "Yuki v2.4.0" &&
                    giteeParsed->htmlUrl.empty() &&
                    giteeParsed->notes == "1. Taskbar minimize\n2. Dual-source update",
-               "parseReleaseJsonPayload extracts Gitee API v5 release fields and unescapes CRLF notes");
+               "parseReleaseJsonPayload extracts root Gitee API v5 fields without leaking nested author.html_url");
+
+    const auto giteeCheck = yuki::checkDualSourceReleases(
+        [](const char *host, const char *, void *) -> yuki::HttpFetchResponse {
+            if (std::string_view(host) == "gitee.com")
+                return {true, 200U, std::string(kGiteeReleaseJson)};
+            return {false, 0U, {}};
+        });
+    test.check(giteeCheck.status == yuki::UpdateCheckStatus::updateAvailable &&
+                   giteeCheck.downloadUrl ==
+                       "https://gitee.com/kisarakira/Yuki/releases/tag/v2.4.0",
+               "Gitee update result synthesizes the repository release tag URL instead of opening author.html_url");
 
     constexpr std::string_view kGitHubReleaseJson =
         R"({"html_url":"https://github.com/kisaramei/Yuki/releases/tag/v2.4.1","tag_name":"v2.4.1","name":"Release 2.4.1","body":"Zero-CRT portable release"})";

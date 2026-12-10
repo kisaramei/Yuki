@@ -48,68 +48,204 @@ std::optional<SemanticVersion> parseSemanticVersion(
     return ver;
 }
 
-std::string extractJsonStringField(std::string_view json, std::string_view key)
+namespace
 {
-    std::string pattern = "\"";
-    pattern.append(key);
-    pattern.push_back('"');
 
-    std::size_t searchFrom = 0;
-    while (searchFrom < json.size())
+bool consumeJsonString(std::string_view json,
+                       std::size_t     &cursor,
+                       std::string     *outUnescaped)
+{
+    if (cursor >= json.size() || json[cursor] != '"')
+        return false;
+
+    ++cursor;
+    if (outUnescaped != nullptr)
+        outUnescaped->clear();
+
+    while (cursor < json.size())
     {
-        const std::size_t keyPos = json.find(pattern, searchFrom);
-        if (keyPos == std::string_view::npos)
-            return {};
-        const std::size_t colon =
-            json.find_first_not_of(" \t\r\n", keyPos + pattern.size());
-        if (colon == std::string_view::npos || json[colon] != ':')
-        {
-            searchFrom = keyPos + pattern.size();
-            continue;
-        }
-        const std::size_t valStart =
-            json.find_first_not_of(" \t\r\n", colon + 1U);
-        if (valStart == std::string_view::npos || json[valStart] != '"')
-        {
-            searchFrom = colon + 1U;
-            continue;
-        }
+        const char ch = json[cursor++];
+        if (ch == '"')
+            return true;
 
-        std::string out;
-        for (std::size_t i = valStart + 1U; i < json.size(); ++i)
+        if (ch == '\\')
         {
-            const char ch = json[i];
-            if (ch == '"')
-                return out;
-            if (ch == '\\' && i + 1U < json.size())
+            if (cursor >= json.size())
+                return false;
+            const char esc = json[cursor++];
+            if (esc == 'u')
             {
-                const char esc = json[++i];
+                if (cursor + 4U > json.size())
+                    return false;
+                std::uint32_t codePoint = 0U;
+                bool          hexValid  = true;
+                for (std::size_t k = 0U; k < 4U; ++k)
+                {
+                    const char hc = json[cursor + k];
+                    codePoint <<= 4U;
+                    if (hc >= '0' && hc <= '9')
+                        codePoint |= static_cast<std::uint32_t>(hc - '0');
+                    else if (hc >= 'a' && hc <= 'f')
+                        codePoint |= static_cast<std::uint32_t>(hc - 'a' + 10);
+                    else if (hc >= 'A' && hc <= 'F')
+                        codePoint |= static_cast<std::uint32_t>(hc - 'A' + 10);
+                    else
+                        hexValid = false;
+                }
+                cursor += 4U;
+                if (outUnescaped != nullptr && hexValid)
+                {
+                    if (codePoint <= 0x7FU)
+                    {
+                        outUnescaped->push_back(static_cast<char>(codePoint));
+                    }
+                    else if (codePoint <= 0x7FFU)
+                    {
+                        outUnescaped->push_back(static_cast<char>(
+                            0xC0U | ((codePoint >> 6U) & 0x1FU)));
+                        outUnescaped->push_back(
+                            static_cast<char>(0x80U | (codePoint & 0x3FU)));
+                    }
+                    else
+                    {
+                        outUnescaped->push_back(static_cast<char>(
+                            0xE0U | ((codePoint >> 12U) & 0x0FU)));
+                        outUnescaped->push_back(static_cast<char>(
+                            0x80U | ((codePoint >> 6U) & 0x3FU)));
+                        outUnescaped->push_back(
+                            static_cast<char>(0x80U | (codePoint & 0x3FU)));
+                    }
+                }
+                continue;
+            }
+
+            if (outUnescaped != nullptr)
+            {
                 switch (esc)
                 {
                 case 'n':
-                    out.push_back('\n');
+                    outUnescaped->push_back('\n');
                     break;
                 case 'r':
                     break;
                 case 't':
-                    out.push_back(' ');
+                    outUnescaped->push_back(' ');
                     break;
                 case '"':
                 case '\\':
                 case '/':
-                    out.push_back(esc);
+                    outUnescaped->push_back(esc);
                     break;
                 default:
-                    out.push_back(esc);
+                    outUnescaped->push_back(esc);
                     break;
                 }
             }
-            else
-            {
-                out.push_back(ch);
-            }
+            continue;
         }
-        return out;
+
+        if (outUnescaped != nullptr)
+            outUnescaped->push_back(ch);
+    }
+    return false;
+}
+
+void skipJsonWhitespace(std::string_view json, std::size_t &cursor) noexcept
+{
+    while (cursor < json.size())
+    {
+        const char ch = json[cursor];
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+            break;
+        ++cursor;
+    }
+}
+
+}  // namespace
+
+std::string extractJsonStringField(std::string_view json, std::string_view key)
+{
+    std::size_t cursor           = 0U;
+    int         braceDepth       = 0;
+    int         bracketDepth     = 0;
+    bool        expectingRootKey = false;
+    std::string token;
+
+    while (cursor < json.size())
+    {
+        skipJsonWhitespace(json, cursor);
+        if (cursor >= json.size())
+            break;
+
+        const char ch = json[cursor];
+        if (ch == '{')
+        {
+            ++braceDepth;
+            ++cursor;
+            if (braceDepth == 1 && bracketDepth == 0)
+                expectingRootKey = true;
+            continue;
+        }
+        if (ch == '}')
+        {
+            --braceDepth;
+            ++cursor;
+            expectingRootKey = false;
+            if (braceDepth <= 0)
+                break;
+            continue;
+        }
+        if (ch == '[')
+        {
+            ++bracketDepth;
+            ++cursor;
+            continue;
+        }
+        if (ch == ']')
+        {
+            if (bracketDepth > 0)
+                --bracketDepth;
+            ++cursor;
+            continue;
+        }
+        if (ch == ',')
+        {
+            ++cursor;
+            if (braceDepth == 1 && bracketDepth == 0)
+                expectingRootKey = true;
+            continue;
+        }
+        if (ch == '"')
+        {
+            if (braceDepth == 1 && bracketDepth == 0 && expectingRootKey)
+            {
+                expectingRootKey = false;
+                if (!consumeJsonString(json, cursor, &token))
+                    return {};
+                skipJsonWhitespace(json, cursor);
+                if (cursor >= json.size() || json[cursor] != ':')
+                    return {};
+                ++cursor;
+                skipJsonWhitespace(json, cursor);
+                if (token == key)
+                {
+                    if (cursor < json.size() && json[cursor] == '"')
+                    {
+                        std::string value;
+                        if (consumeJsonString(json, cursor, &value))
+                            return value;
+                    }
+                    return {};
+                }
+                continue;
+            }
+
+            if (!consumeJsonString(json, cursor, nullptr))
+                return {};
+            continue;
+        }
+
+        ++cursor;
     }
     return {};
 }
@@ -202,7 +338,14 @@ ReleaseUpdateResult checkDualSourceReleases(HttpGetCallback fetchFn,
             res.releaseNotes = parsed->notes;
             if (res.releaseNotes.size() > 720U)
             {
-                res.releaseNotes.resize(720U);
+                std::size_t cut = 720U;
+                while (cut > 0U &&
+                       (static_cast<unsigned char>(res.releaseNotes[cut]) &
+                        0xC0U) == 0x80U)
+                {
+                    --cut;
+                }
+                res.releaseNotes.resize(cut);
                 res.releaseNotes.append("...");
             }
             if (!parsed->htmlUrl.empty())
