@@ -120,6 +120,14 @@ void TestClassificationAndFiltering()
     Expect(ClassifyNativeWindow(own, self).exclusionReason ==
                WindowExclusionReason::currentProcess,
            "all current-process windows are filtered by PID");
+    auto ownWhitelisted = own;
+    ownWhitelisted.explicitlyIncludedSelfWindow = true;
+    const auto ownWhitelistedClass = ClassifyNativeWindow(ownWhitelisted, self);
+    Expect(ownWhitelistedClass.included &&
+               ownWhitelistedClass.role == WindowRole::application &&
+               ownWhitelistedClass.occludesSnow &&
+               ownWhitelistedClass.canCarrySnow,
+           "explicitly included self-process window participates in occlusion and snow support");
     auto ignored = normal;
     ignored.explicitlyIgnored = true;
     Expect(ClassifyNativeWindow(ignored, self).exclusionReason ==
@@ -1187,6 +1195,20 @@ void TestRealHwndFixture()
     const auto selfFiltered = selfFilteringProvider.capture({});
     Expect(FindByBounds(selfFiltered, expectedMoved) == nullptr,
            "production self PID filtering excludes fixture HWND exactly");
+    const yuki::windows::NativeWindowToken selfConsoleWhitelist[] = {
+        static_cast<yuki::windows::NativeWindowToken>(
+            reinterpret_cast<std::uintptr_t>(rear))};
+    const auto selfIncluded =
+        selfFilteringProvider.capture({}, nullptr, selfConsoleWhitelist);
+    const auto *whitelistedRear = FindByBounds(selfIncluded, expectedMoved);
+    Expect(whitelistedRear != nullptr &&
+               whitelistedRear->role == WindowRole::application &&
+               whitelistedRear->occludesSnow && whitelistedRear->canCarrySnow,
+           "whitelisted self-process console HWND is captured at live Z-order");
+    const auto ignoredOverridesInclude = selfFilteringProvider.capture(
+        selfConsoleWhitelist, nullptr, selfConsoleWhitelist);
+    Expect(FindByBounds(ignoredOverridesInclude, expectedMoved) == nullptr,
+           "explicit ignore overrides self-process inclusion");
 
     WindowSceneProvider hookProvider({}, actualProcessId);
     const bool hookStarted = hookProvider.startEventMonitoring(nullptr, nullptr);

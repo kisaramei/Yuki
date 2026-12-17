@@ -740,6 +740,119 @@ HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
     return rt->GetBitmap(outBitmap.GetAddressOf());
 }
 
+void AddQuadraticSplineChain(ID2D1GeometrySink         *sink,
+                             const std::vector<Vec2>   &pts) noexcept
+{
+    const std::size_t n = pts.size();
+    if (n < 2U)
+        return;
+    if (n == 2U)
+    {
+        sink->AddLine(D2D1::Point2F(pts[1].x, pts[1].y));
+        return;
+    }
+    if (n == 3U)
+    {
+        sink->AddQuadraticBezier(
+            D2D1::QuadraticBezierSegment(D2D1::Point2F(pts[1].x, pts[1].y),
+                                         D2D1::Point2F(pts[2].x, pts[2].y)));
+        return;
+    }
+    const D2D1_POINT_2F firstMid = D2D1::Point2F(
+        0.5f * (pts[0].x + pts[1].x), 0.5f * (pts[0].y + pts[1].y));
+    sink->AddLine(firstMid);
+    for (std::size_t i = 1U; i + 2U < n; ++i)
+    {
+        const D2D1_POINT_2F ctrl = D2D1::Point2F(pts[i].x, pts[i].y);
+        const D2D1_POINT_2F mid = D2D1::Point2F(
+            0.5f * (pts[i].x + pts[i + 1U].x),
+            0.5f * (pts[i].y + pts[i + 1U].y));
+        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(ctrl, mid));
+    }
+    sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+        D2D1::Point2F(pts[n - 2U].x, pts[n - 2U].y),
+        D2D1::Point2F(pts[n - 1U].x, pts[n - 1U].y)));
+}
+
+HRESULT BuildSnowVectorMesh(ID2D1Factory1                          *factory,
+                            const std::vector<SnowDriftContourSpan> &spans,
+                            SnowVectorMesh                         &outMesh)
+{
+    outMesh = {};
+    if (factory == nullptr || spans.empty())
+        return S_OK;
+
+    ComPtr<ID2D1PathGeometry> fillPath;
+    HRESULT hr = factory->CreatePathGeometry(fillPath.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    ComPtr<ID2D1PathGeometry> crestPath;
+    hr = factory->CreatePathGeometry(crestPath.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    ComPtr<ID2D1GeometrySink> fillSink;
+    hr = fillPath->Open(fillSink.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    ComPtr<ID2D1GeometrySink> crestSink;
+    hr = crestPath->Open(crestSink.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    float minY     = 1.0e9f;
+    float maxY     = -1.0e9f;
+    bool  hasAny   = false;
+
+    for (const SnowDriftContourSpan &span : spans)
+    {
+        if (span.upperCurve.size() < 3U || span.lowerBase.empty())
+            continue;
+        hasAny = true;
+        for (const Vec2 &pt : span.upperCurve)
+        {
+            minY = std::min(minY, pt.y);
+            maxY = std::max(maxY, pt.y);
+        }
+        for (const Vec2 &pt : span.lowerBase)
+        {
+            minY = std::min(minY, pt.y);
+            maxY = std::max(maxY, pt.y);
+        }
+
+        const D2D1_POINT_2F startPt =
+            D2D1::Point2F(span.upperCurve[0].x, span.upperCurve[0].y);
+
+        fillSink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_FILLED);
+        AddQuadraticSplineChain(fillSink.Get(), span.upperCurve);
+        for (const Vec2 &basePt : span.lowerBase)
+            fillSink->AddLine(D2D1::Point2F(basePt.x, basePt.y));
+        fillSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        crestSink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+        AddQuadraticSplineChain(crestSink.Get(), span.upperCurve);
+        crestSink->EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+
+    const HRESULT closeFillHr  = fillSink->Close();
+    const HRESULT closeCrestHr = crestSink->Close();
+    if (FAILED(closeFillHr))
+        return closeFillHr;
+    if (FAILED(closeCrestHr))
+        return closeCrestHr;
+
+    if (!hasAny)
+        return S_OK;
+
+    outMesh.fillGeometry  = std::move(fillPath);
+    outMesh.crestGeometry = std::move(crestPath);
+    outMesh.minY          = minY;
+    outMesh.maxY          = maxY;
+    return S_OK;
+}
+
 }  // namespace
 
 HRESULT DreamySnowRenderer::BindBackBuffer(float dpiX, float dpiY)
@@ -1081,44 +1194,117 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
     return S_OK;
 }
 
-HRESULT DreamySnowRenderer::UpdateBottomSandBitmap(const DreamySandBand &band,
-                                                   DreamyPalette         palette)
+HRESULT DreamySnowRenderer::EnsureSnowDriftBrushes(DreamyPalette palette)
+{
+    if (!snowCrestStroke_ && factory_)
+    {
+        const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND);
+        const HRESULT hr = factory_->CreateStrokeStyle(
+            props, nullptr, 0U, snowCrestStroke_.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+    }
+
+    if (snowBrushesReady_ && snowBrushPalette_ == palette &&
+        snowFillBrush_ && snowCrestBrush_)
+    {
+        return S_OK;
+    }
+
+    const DreamyPaletteSpec spec = getDreamyPaletteSpec(palette);
+    const D2D1_COLOR_F topCol = D2D1::ColorF(spec.snowDriftTop.r,
+                                             spec.snowDriftTop.g,
+                                             spec.snowDriftTop.b,
+                                             spec.snowDriftTop.a);
+    const D2D1_COLOR_F botCol = D2D1::ColorF(spec.snowDriftBottom.r,
+                                             spec.snowDriftBottom.g,
+                                             spec.snowDriftBottom.b,
+                                             spec.snowDriftBottom.a);
+
+    const D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, topCol},
+        {1.0f, botCol},
+    };
+    ComPtr<ID2D1GradientStopCollection> collection;
+    HRESULT hr = context_->CreateGradientStopCollection(
+        stops, 2U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+        collection.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    snowFillBrush_.Reset();
+    hr = context_->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f),
+                                            D2D1::Point2F(0.0f, 10.0f)),
+        collection.Get(),
+        snowFillBrush_.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    snowCrestBrush_.Reset();
+    hr = context_->CreateSolidColorBrush(
+        D2D1::ColorF(spec.snowDriftCrest.r,
+                     spec.snowDriftCrest.g,
+                     spec.snowDriftCrest.b,
+                     spec.snowDriftCrest.a),
+        snowCrestBrush_.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    snowBrushPalette_ = palette;
+    snowBrushesReady_ = true;
+    return S_OK;
+}
+
+void DreamySnowRenderer::DrawSnowVectorMesh(
+    const SnowVectorMesh &mesh) noexcept
+{
+    if (!mesh.fillGeometry || !snowFillBrush_)
+        return;
+
+    context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    context_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    snowFillBrush_->SetStartPoint(D2D1::Point2F(0.0f, mesh.minY));
+    snowFillBrush_->SetEndPoint(
+        D2D1::Point2F(0.0f, std::max(mesh.minY + 2.0f, mesh.maxY)));
+    context_->FillGeometry(mesh.fillGeometry.Get(), snowFillBrush_.Get());
+    if (mesh.crestGeometry && snowCrestBrush_)
+    {
+        context_->DrawGeometry(mesh.crestGeometry.Get(),
+                               snowCrestBrush_.Get(),
+                               1.15f,
+                               snowCrestStroke_.Get());
+    }
+}
+
+HRESULT DreamySnowRenderer::UpdateBottomSnowMesh(const DreamySandBand &band)
 {
     if (band.gridWidth == 0U || band.gridHeight == 0U ||
         band.cells.size() <
             static_cast<std::size_t>(band.gridWidth) * band.gridHeight)
     {
+        bottomSnowMesh_ = {};
         return S_OK;
     }
 
-    const std::uint32_t bmpW = band.gridWidth * 2U;
-    const std::uint32_t bmpH = band.gridHeight * 2U;
-
-    if (!bottomSandBitmap_ || bottomSandWidth_ != bmpW ||
-        bottomSandHeight_ != bmpH)
+    if (band.isEmpty)
     {
-        bottomSandBitmap_.Reset();
-        const auto props = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f,
-            96.0f);
-        const HRESULT hr = context_->CreateBitmap(
-            D2D1::SizeU(bmpW, bmpH),
-            nullptr,
-            0,
-            props,
-            bottomSandBitmap_.GetAddressOf());
-        if (FAILED(hr))
-            return hr;
-        bottomSandWidth_    = bmpW;
-        bottomSandHeight_   = bmpH;
-        bottomLastUploadTick_ = 0;
+        if (!bottomWasEmpty_)
+        {
+            bottomSnowMesh_       = {};
+            bottomSandRevision_   = band.revision;
+            bottomLastUploadTick_ = renderFrameTick_;
+            bottomWasEmpty_       = true;
+        }
+        return S_OK;
     }
 
-    const bool refreshImmediately = bottomLastUploadTick_ == 0 ||
-                                    bottomSandPalette_ != palette ||
-                                    bottomWasEmpty_ != band.isEmpty;
+    const bool refreshImmediately =
+        bottomLastUploadTick_ == 0U || bottomWasEmpty_;
     if (!refreshImmediately &&
         (bottomSandRevision_ == band.revision ||
          renderFrameTick_ - bottomLastUploadTick_ < 3U))
@@ -1126,33 +1312,21 @@ HRESULT DreamySnowRenderer::UpdateBottomSandBitmap(const DreamySandBand &band,
         return S_OK;
     }
 
-    std::uint32_t rasterW = 0U;
-    std::uint32_t rasterH = 0U;
-    if (!rasterizeBottomSandBand(band,
-                                 palette,
-                                 pixelScratch_,
-                                 rasterW,
-                                 rasterH,
-                                 PixelChannelOrder::bgraPremultiplied))
-    {
-        return S_OK;
-    }
+    buildBottomSnowContours(band, contourScratch_);
+    SnowVectorMesh builtMesh{};
+    const HRESULT hr =
+        BuildSnowVectorMesh(factory_.Get(), contourScratch_, builtMesh);
+    if (FAILED(hr))
+        return hr;
 
-    const D2D1_RECT_U dest = D2D1::RectU(0U, 0U, rasterW, rasterH);
-    const HRESULT     hr   = bottomSandBitmap_->CopyFromMemory(
-        &dest, pixelScratch_.data(), rasterW * 4U);
-    if (SUCCEEDED(hr))
-    {
-        bottomSandRevision_ = band.revision;
-        bottomLastUploadTick_ = renderFrameTick_;
-        bottomSandPalette_ = palette;
-        bottomWasEmpty_ = band.isEmpty;
-    }
-    return hr;
+    bottomSnowMesh_       = std::move(builtMesh);
+    bottomSandRevision_   = band.revision;
+    bottomLastUploadTick_ = renderFrameTick_;
+    bottomWasEmpty_       = band.isEmpty;
+    return S_OK;
 }
 
-HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile,
-                                       DreamyPalette palette)
+HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile)
 {
     if (pile.gridWidth == 0U || pile.gridHeight == 0U ||
         pile.visibleSpans.empty() ||
@@ -1162,76 +1336,32 @@ HRESULT DreamySnowRenderer::DrawRoofPile(const DreamyRoofPile &pile,
         return S_OK;
     }
 
-    const std::uint32_t bmpW = pile.gridWidth * 2U;
-    const std::uint32_t bmpH = pile.gridHeight * 2U;
-
     CachedRoofLayer &entry = roofLayers_[pile.windowId.value];
-    entry.lastSeenTick = renderFrameTick_;
-    if (!entry.bitmap || entry.allocW < bmpW || entry.allocH < bmpH)
-    {
-        entry.bitmap.Reset();
-        const auto props = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f,
-            96.0f);
-        const HRESULT hr = context_->CreateBitmap(
-            D2D1::SizeU(bmpW, bmpH),
-            nullptr,
-            0,
-            props,
-            entry.bitmap.GetAddressOf());
-        if (FAILED(hr))
-            return hr;
-        entry.allocW = bmpW;
-        entry.allocH = bmpH;
-        entry.lastUploadTick = 0;
-    }
+    entry.lastSeenTick     = renderFrameTick_;
 
-    const bool refreshImmediately = entry.lastUploadTick == 0 ||
-                                    entry.palette != palette ||
-                                    entry.bmpW != bmpW || entry.bmpH != bmpH ||
-                                    entry.visibleSpans != pile.visibleSpans;
+    const bool refreshImmediately =
+        entry.lastUploadTick == 0U ||
+        entry.visibleSpans != pile.visibleSpans ||
+        entry.visibleSpanHeights != pile.visibleSpanHeights;
     if (refreshImmediately ||
         (entry.revision != pile.revision &&
          renderFrameTick_ - entry.lastUploadTick >= 3U))
     {
-        std::uint32_t rasterW = 0U;
-        std::uint32_t rasterH = 0U;
-        if (!rasterizeRoofSnowPile(pile, palette, pixelScratch_, rasterW, rasterH,
-                                   PixelChannelOrder::bgraPremultiplied))
-        {
-            return S_OK;
-        }
-
-        const D2D1_RECT_U uploadRect = D2D1::RectU(0U, 0U, rasterW, rasterH);
-        const HRESULT hr = entry.bitmap->CopyFromMemory(
-            &uploadRect, pixelScratch_.data(), rasterW * 4U);
+        buildRoofSnowContours(pile, contourScratch_);
+        SnowVectorMesh builtMesh{};
+        const HRESULT hr =
+            BuildSnowVectorMesh(factory_.Get(), contourScratch_, builtMesh);
         if (FAILED(hr))
             return hr;
-        entry.bmpW = bmpW;
-        entry.bmpH = bmpH;
-        entry.revision = pile.revision;
-        entry.lastUploadTick = renderFrameTick_;
-        entry.palette = palette;
-        entry.visibleSpans = pile.visibleSpans;
+
+        entry.mesh               = std::move(builtMesh);
+        entry.revision           = pile.revision;
+        entry.lastUploadTick     = renderFrameTick_;
+        entry.visibleSpans       = pile.visibleSpans;
+        entry.visibleSpanHeights = pile.visibleSpanHeights;
     }
 
-    const float stripHeightDip =
-        static_cast<float>(pile.gridHeight) * pile.cellDip;
-    const float stripWidthDip =
-        static_cast<float>(pile.gridWidth) * pile.cellDip;
-    const D2D1_RECT_F destRect = D2D1::RectF(pile.leftDip,
-                                             pile.baseYDip - stripHeightDip,
-                                             pile.leftDip + stripWidthDip,
-                                             pile.baseYDip);
-    const D2D1_RECT_F srcRect =
-        D2D1::RectF(0.0f, 0.0f, static_cast<float>(bmpW), static_cast<float>(bmpH));
-    context_->DrawBitmap(entry.bitmap.Get(),
-                         destRect,
-                         1.0f,
-                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                         srcRect);
+    DrawSnowVectorMesh(entry.mesh);
     return S_OK;
 }
 
@@ -1418,7 +1548,15 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         return hr;
     }
 
-    hr = UpdateBottomSandBitmap(frame.bottomSand, frame.palette);
+    hr = EnsureSnowDriftBrushes(frame.palette);
+    if (FAILED(hr))
+    {
+        if (IsDeviceLost(hr))
+            DiscardDeviceResources();
+        return hr;
+    }
+
+    hr = UpdateBottomSnowMesh(frame.bottomSand);
     if (FAILED(hr))
     {
         if (IsDeviceLost(hr))
@@ -1583,30 +1721,16 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
     // Draw roof drifts, the bottom snowbank, and avalanches above the mask.
     for (const DreamyRoofPile &pile : frame.roofPiles)
     {
-        (void)DrawRoofPile(pile, frame.palette);
+        (void)DrawRoofPile(pile);
     }
     std::erase_if(roofLayers_, [this](const auto &layer) {
         return layer.second.lastSeenTick != renderFrameTick_;
     });
 
-    if (bottomSandBitmap_ && !frame.bottomSand.isEmpty &&
-        frame.bottomSand.gridWidth > 0U &&
+    if (!frame.bottomSand.isEmpty && frame.bottomSand.gridWidth > 0U &&
         frame.bottomSand.gridHeight > 0U)
     {
-        const float wDip =
-            static_cast<float>(frame.bottomSand.gridWidth) *
-            frame.bottomSand.cellDip;
-        const float hDip =
-            static_cast<float>(frame.bottomSand.gridHeight) *
-            frame.bottomSand.cellDip;
-        const D2D1_RECT_F rc = D2D1::RectF(0.0f,
-                                           frame.bottomSand.originY,
-                                           wDip,
-                                           frame.bottomSand.originY + hDip);
-        context_->DrawBitmap(bottomSandBitmap_.Get(),
-                             rc,
-                             1.0f,
-                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        DrawSnowVectorMesh(bottomSnowMesh_);
     }
 
     for (const DreamyAvalancheInstance &a : frame.avalanche)
@@ -1673,14 +1797,15 @@ void DreamySnowRenderer::DiscardDeviceResources() noexcept
     glintSprite_.Reset();
     grainDotSprite_.Reset();
     debugBrush_.Reset();
-    bottomSandBitmap_.Reset();
+    snowFillBrush_.Reset();
+    snowCrestBrush_.Reset();
+    snowBrushesReady_ = false;
+    bottomSnowMesh_   = {};
     roofLayers_.clear();
     windowMaskLayer_.Reset();
-    bottomSandWidth_    = 0;
-    bottomSandHeight_   = 0;
-    bottomSandRevision_ = 0;
+    bottomSandRevision_   = 0;
     bottomLastUploadTick_ = 0;
-    bottomWasEmpty_ = true;
+    bottomWasEmpty_       = true;
 
     if (context_)
         context_->SetTarget(nullptr);
@@ -1706,6 +1831,7 @@ void DreamySnowRenderer::DiscardDeviceResources() noexcept
 void DreamySnowRenderer::DiscardAllResources() noexcept
 {
     DiscardDeviceResources();
+    snowCrestStroke_.Reset();
     windowMaskGeometry_.Reset();
     cachedWindowMasks_.clear();
     cachedMaskLogicalSize_ = {};

@@ -9,6 +9,18 @@
 namespace yuki
 {
 
+struct SnowDriftContourSpan
+{
+    std::vector<Vec2> upperCurve;
+    std::vector<Vec2> lowerBase;
+};
+
+void buildBottomSnowContours(const DreamySandBand              &band,
+                             std::vector<SnowDriftContourSpan> &outSpans);
+
+void buildRoofSnowContours(const DreamyRoofPile              &pile,
+                           std::vector<SnowDriftContourSpan> &outSpans);
+
 enum class PixelChannelOrder : std::uint8_t
 {
     bgraPremultiplied = 0,

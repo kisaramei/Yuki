@@ -1,5 +1,6 @@
 #pragma once
 
+#include "WindowSceneProvider.h"
 #include "WindowsStartup.h"
 #include "yuki/dreamy/DreamySnowEngine.h"
 #include "yuki/ui/ConsolePresenter.h"
@@ -30,6 +31,7 @@ struct ThemeConsoleCallbacks
     std::function<void(bool)>     onModalDragState;
     std::function<void()>         onRequestUpdateCheck;
     std::function<yuki::DreamyEngineStats()> queryEngineStats;
+    std::function<void(HWND, NativeWindowEventKind)> onSceneWindowEvent;
 };
 
 class ThemeConsoleWindow
@@ -148,6 +150,7 @@ class ThemeConsoleWindow
                                       D2D1_COLOR_F fillCol,
                                       D2D1_COLOR_F borderCol);
     void RenderConsole(HWND hWnd);
+    void EmitSceneEvent(HWND hWnd, NativeWindowEventKind kind) const;
 
     HINSTANCE              hInstance_       = nullptr;
     HWND                   hwnd_            = nullptr;
@@ -155,6 +158,7 @@ class ThemeConsoleWindow
     yuki::ConsolePresenter presenter_{};
     float                  dpi_             = 96.0f;
     bool                   committed_       = false;
+    bool                   wasMinimized_    = false;
     bool                   startupEnabled_  = false;
     bool                   trackingMouse_   = false;
     HitZone                hoverZone_       = HitZone::none;

@@ -14,7 +14,6 @@ namespace
 constexpr float kTwoPi                = 6.28318530718f;
 constexpr float kSpawnMarginDip       = 36.0f;
 constexpr float kWindowCornerInsetDip = 9.5f;  // Win11 ~8-9 DIP rounded top corners
-constexpr float kRoofTaperWidthDip    = 26.0f; // Gentle outer eave slope width
 constexpr float kAvalancheGravity     = 1120.0f;
 constexpr float kAvalancheMaxSpeedY   = 680.0f;
 constexpr float kPointerBaseRadius    = 58.0f;
@@ -240,11 +239,15 @@ struct RoofSurface
     bool                      dormant    = false;
     bool                      seenInStep = false;
     std::vector<Range>        visibleSpans;
+    std::vector<float>        visibleSpanHeights;
+    std::vector<Range>        mergedVisibleSpans;
     std::vector<std::uint8_t> cells;
 
     [[nodiscard]] bool spanContainsX(float x) const noexcept
     {
-        for (const Range &span : visibleSpans)
+        const auto &spans =
+            mergedVisibleSpans.empty() ? visibleSpans : mergedVisibleSpans;
+        for (const Range &span : spans)
         {
             if (x >= span.begin && x < span.end)
                 return true;
@@ -254,8 +257,10 @@ struct RoofSurface
 
     [[nodiscard]] float minDistToSpanEdge(float x) const noexcept
     {
-        float best = 0.0f;
-        for (const Range &span : visibleSpans)
+        float       best  = 0.0f;
+        const auto &spans =
+            mergedVisibleSpans.empty() ? visibleSpans : mergedVisibleSpans;
+        for (const Range &span : spans)
         {
             if (x >= span.begin && x < span.end)
             {
@@ -263,6 +268,20 @@ struct RoofSurface
             }
         }
         return best;
+    }
+
+    [[nodiscard]] float heightLimitAtX(float x) const noexcept
+    {
+        for (std::size_t i = 0; i < visibleSpans.size(); ++i)
+        {
+            const Range &span = visibleSpans[i];
+            if (x >= span.begin && x < span.end)
+            {
+                return i < visibleSpanHeights.size() ? visibleSpanHeights[i]
+                                                     : 1.0e6f;
+            }
+        }
+        return 0.0f;
     }
 
     [[nodiscard]] std::uint32_t columnStackHeight(std::uint32_t gx) const noexcept
@@ -289,24 +308,25 @@ struct RoofSurface
         if (edgeDist <= 0.5f)
             return 0U;
 
-        // Mode A: Organic multi-harmonic undulating snowdrift envelope (never a flat white bar!)
-        const float spanW = std::max(32.0f, rightDip - leftDip);
-        const float u     = std::clamp((x - leftDip) / spanW, 0.0f, 1.0f);
+        // Anti-aliasing micro-pillow continuous height profile in physical DIP coordinates
+        const float xRel = x - leftDip;
         const std::uint32_t hSeed = mixHash(
             static_cast<std::uint32_t>(windowId.value ^ (windowId.value >> 32U)));
         const float p1 = static_cast<float>(hSeed & 0xFFU) * 0.0245f;
         const float p2 = static_cast<float>((hSeed >> 8U) & 0xFFU) * 0.0245f;
         const float p3 = static_cast<float>((hSeed >> 16U) & 0xFFU) * 0.0245f;
 
-        constexpr float kPi = 3.14159265359f;
-        const float     wave =
-            0.56f + 0.26f * std::sin(u * kPi * 2.3f + p1) +
-            0.15f * std::cos(u * kPi * 4.7f - p2) +
-            0.08f * std::sin(u * kPi * 7.9f + p3);
-        const float taper = smoothstep01(edgeDist / kRoofTaperWidthDip);
-        const float eff   = static_cast<float>(maxRoofRows) *
-                            std::clamp(wave, 0.22f, 1.0f) * taper;
-        return static_cast<std::uint32_t>(std::lround(eff));
+        const float wave =
+            0.76f + 0.11f * std::sin(xRel * 0.075f + p1) +
+            0.08f * std::cos(xRel * 0.165f - p2) +
+            0.05f * std::sin(xRel * 0.310f + p3);
+        const float taper = smoothstep01(edgeDist / 16.0f);
+        const float maxHeightRows =
+            std::max(0.0f, heightLimitAtX(x)) / DreamySnowEngine::kSandCellDip;
+        const float eff = std::min(maxHeightRows,
+                                   static_cast<float>(maxRoofRows) *
+                                       std::clamp(wave, 0.54f, 0.98f) * taper);
+        return static_cast<std::uint32_t>(std::lround(std::max(0.0f, eff)));
     }
 
     [[nodiscard]] float surfaceYAtColumn(std::uint32_t gx) const noexcept
@@ -364,17 +384,19 @@ struct DisplayWorld
     {
         if (gx >= sandCols || maxBottomRows == 0U)
             return 0U;
-        const float u = static_cast<float>(gx) /
-                        static_cast<float>(std::max(1U, sandCols - 1U));
-        constexpr float kPi = 3.14159265359f;
-        const float     dune =
-            0.62f + 0.22f * std::sin(u * kPi * 3.4f + 0.7f) +
-            0.12f * std::cos(u * kPi * 6.2f - 0.5f) +
-            0.06f * std::sin(u * kPi * 11.0f + 1.1f);
-        const float edgeTaper = smoothstep01(std::min(u, 1.0f - u) / 0.03f);
-        const float eff       = static_cast<float>(maxBottomRows) *
-                                std::clamp(dune, 0.28f, 1.0f) *
-                                (0.45f + 0.55f * edgeTaper);
+        const float xDip =
+            (static_cast<float>(gx) + 0.5f) * DreamySnowEngine::kSandCellDip;
+        const float widthDip =
+            static_cast<float>(sandCols) * DreamySnowEngine::kSandCellDip;
+        const float dune =
+            0.72f + 0.14f * std::sin(xDip * 0.055f + 0.7f) +
+            0.09f * std::cos(xDip * 0.122f - 0.4f) +
+            0.05f * std::sin(xDip * 0.240f + 1.3f);
+        const float edgeDistDip = std::min(xDip, std::max(0.0f, widthDip - xDip));
+        const float edgeTaper   = smoothstep01(edgeDistDip / 22.0f);
+        const float eff         = static_cast<float>(maxBottomRows) *
+                                  std::clamp(dune, 0.48f, 0.98f) *
+                                  (0.55f + 0.45f * edgeTaper);
         return std::max(1U, static_cast<std::uint32_t>(std::lround(eff)));
     }
 
@@ -516,8 +538,8 @@ struct DreamySnowEngine::Impl
     [[nodiscard]] std::uint32_t maxRoofRows() const noexcept
     {
         const auto rows = static_cast<std::uint32_t>(
-            std::lround((config.maxPileHeightDip * 0.55f) / kSandCellDip));
-        return std::clamp(rows, 3U, 9U); // ~6..18 DIP neat titlebar snow cap
+            std::lround((config.maxPileHeightDip * 0.38f) / kSandCellDip));
+        return std::clamp(rows, 2U, 7U); // ~4..14 DIP delicate continuous titlebar snow cap
     }
 
     [[nodiscard]] DisplayWorld *findWorld(DisplayId id) noexcept
@@ -1287,11 +1309,18 @@ struct DreamySnowEngine::Impl
                     it->dormant    = true;
                     it->seenInStep = true;
                     it->visibleSpans.clear();
+                    it->visibleSpanHeights.clear();
+                    it->mergedVisibleSpans.clear();
                 }
                 continue;
             }
 
-            std::vector<Range> rawSpans;
+            struct RawSpanWithHeight
+            {
+                Range horizontal;
+                float heightLimit = 1.0e6f;
+            };
+            std::vector<RawSpanWithHeight> rawSpans;
             float fallbackLeft  = w.display.logicalSize.width;
             float fallbackRight = 0.0f;
             float carrierTop    = sup.physicalTop;
@@ -1301,7 +1330,12 @@ struct DreamySnowEngine::Impl
                     c.ownerWindowId == sup.windowId && c.canCarrySnow &&
                     isFinite(c.bounds) && !c.bounds.empty())
                 {
-                    rawSpans.push_back({c.bounds.left, c.bounds.right});
+                    const float hLim =
+                        (std::isfinite(c.visibleHeightLimit) &&
+                         c.visibleHeightLimit >= 0.0f)
+                            ? c.visibleHeightLimit
+                            : 1.0e6f;
+                    rawSpans.push_back({{c.bounds.left, c.bounds.right}, hLim});
                     fallbackLeft  = std::min(fallbackLeft, c.bounds.left);
                     fallbackRight = std::max(fallbackRight, c.bounds.right);
                     if (!std::isfinite(carrierTop))
@@ -1326,14 +1360,61 @@ struct DreamySnowEngine::Impl
             if (insetRight - insetLeft < 16.0f)
                 continue;
 
-            std::vector<Range> spans;
-            spans.reserve(rawSpans.size());
-            for (const Range &s : rawSpans)
+            std::vector<RawSpanWithHeight> clippedSpans;
+            clippedSpans.reserve(rawSpans.size());
+            for (const RawSpanWithHeight &s : rawSpans)
             {
-                const float b = std::max(s.begin, insetLeft);
-                const float e = std::min(s.end, insetRight);
-                if (e - b >= 4.0f)
-                    spans.push_back({b, e});
+                const float b = std::max(s.horizontal.begin, insetLeft);
+                const float e = std::min(s.horizontal.end, insetRight);
+                if (e > b && s.heightLimit > 0.25f)
+                    clippedSpans.push_back({{b, e}, s.heightLimit});
+            }
+            std::sort(clippedSpans.begin(),
+                      clippedSpans.end(),
+                      [](const RawSpanWithHeight &lhs,
+                         const RawSpanWithHeight &rhs) {
+                          return lhs.horizontal.begin < rhs.horizontal.begin;
+                      });
+
+            std::vector<Range> mergedSpans;
+            mergedSpans.reserve(clippedSpans.size());
+            for (const RawSpanWithHeight &s : clippedSpans)
+            {
+                if (!mergedSpans.empty() &&
+                    s.horizontal.begin <= mergedSpans.back().end + 0.05f)
+                {
+                    mergedSpans.back().end =
+                        std::max(mergedSpans.back().end, s.horizontal.end);
+                }
+                else
+                {
+                    mergedSpans.push_back(s.horizontal);
+                }
+            }
+            std::erase_if(mergedSpans, [](const Range &m) {
+                return m.end - m.begin < 4.0f;
+            });
+            if (mergedSpans.empty())
+                continue;
+
+            std::vector<Range> spans;
+            std::vector<float> spanHeights;
+            spans.reserve(clippedSpans.size());
+            spanHeights.reserve(clippedSpans.size());
+            for (const RawSpanWithHeight &s : clippedSpans)
+            {
+                const bool inKeptMerged = std::any_of(
+                    mergedSpans.begin(),
+                    mergedSpans.end(),
+                    [&s](const Range &m) {
+                        return s.horizontal.end > m.begin &&
+                               s.horizontal.begin < m.end;
+                    });
+                if (inKeptMerged)
+                {
+                    spans.push_back(s.horizontal);
+                    spanHeights.push_back(s.heightLimit);
+                }
             }
             if (spans.empty())
                 continue;
@@ -1369,15 +1450,19 @@ struct DreamySnowEngine::Impl
                 fresh.topUsedRow   = fresh.rows;
                 fresh.cells.assign(static_cast<std::size_t>(fresh.cols) * fresh.rows,
                                    0U);
-                fresh.visibleSpans = std::move(spans);
-                fresh.seenInStep   = true;
+                fresh.visibleSpans       = std::move(spans);
+                fresh.visibleSpanHeights = std::move(spanHeights);
+                fresh.mergedVisibleSpans = std::move(mergedSpans);
+                fresh.seenInStep         = true;
                 w.roofs.push_back(std::move(fresh));
             }
             else
             {
-                it->dormant      = false;
-                it->seenInStep   = true;
-                it->visibleSpans = std::move(spans);
+                it->dormant            = false;
+                it->seenInStep         = true;
+                it->visibleSpans       = std::move(spans);
+                it->visibleSpanHeights = std::move(spanHeights);
+                it->mergedVisibleSpans = std::move(mergedSpans);
             }
         }
 
@@ -2646,8 +2731,9 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
         pile.cellDip      = kSandCellDip;
         pile.gridWidth    = r.cols;
         pile.gridHeight   = r.rows;
-        pile.revision     = r.revision;
-        pile.visibleSpans = r.visibleSpans;
+        pile.revision           = r.revision;
+        pile.visibleSpans       = r.visibleSpans;
+        pile.visibleSpanHeights = r.visibleSpanHeights;
     }
     frame.roofPiles.resize(roofCount);
 }

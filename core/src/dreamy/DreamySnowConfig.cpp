@@ -29,7 +29,7 @@ DreamySnowConfig normalizeDreamySnowConfig(DreamySnowConfig config) noexcept
     config.fallSpeedScale = std::clamp(config.fallSpeedScale, 0.25f, 2.5f);
 
     if (!std::isfinite(config.windStrength))
-        config.windStrength = 0.15f;
+        config.windStrength = 0.0f;
     config.windStrength = std::clamp(config.windStrength, -2.0f, 2.0f);
 
     if (!std::isfinite(config.maxPileHeightDip))

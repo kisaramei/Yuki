@@ -27,6 +27,9 @@ struct DreamyPaletteSpec
     RgbaColor                sandShadow;
     RgbaColor                sandSparkle;
     RgbaColor                sandHalo;
+    RgbaColor                snowDriftTop;
+    RgbaColor                snowDriftBottom;
+    RgbaColor                snowDriftCrest;
 };
 
 [[nodiscard]] constexpr DreamyPaletteSpec getDreamyPaletteSpec(
@@ -49,6 +52,9 @@ struct DreamyPaletteSpec
             {0.66f, 0.85f, 0.99f, 0.92f},
             {0.90f, 0.99f, 1.00f, 0.98f},
             {0.58f, 0.91f, 1.00f, 0.36f},
+            {0.935f, 0.970f, 0.995f, 0.96f},
+            {0.759f, 0.867f, 0.961f, 0.96f},
+            {0.975f, 0.990f, 1.000f, 0.88f},
         };
 
     case DreamyPalette::warmGlow:
@@ -66,6 +72,9 @@ struct DreamyPaletteSpec
             {0.84f, 0.83f, 0.90f, 0.92f},
             {1.00f, 0.96f, 0.84f, 0.98f},
             {1.00f, 0.90f, 0.74f, 0.35f},
+            {0.960f, 0.965f, 0.975f, 0.96f},
+            {0.834f, 0.859f, 0.923f, 0.96f},
+            {0.975f, 0.990f, 1.000f, 0.88f},
         };
 
     case DreamyPalette::y2kDreamy:
@@ -83,6 +92,9 @@ struct DreamyPaletteSpec
             {0.71f, 0.84f, 0.98f, 0.92f},
             {1.00f, 0.94f, 0.99f, 0.98f},
             {0.72f, 0.88f, 1.00f, 0.36f},
+            {0.940f, 0.965f, 0.995f, 0.96f},
+            {0.780f, 0.863f, 0.957f, 0.96f},
+            {0.975f, 0.990f, 1.000f, 0.88f},
         };
 
     case DreamyPalette::twilightSnowscape:
@@ -101,6 +113,9 @@ struct DreamyPaletteSpec
             {0.70f, 0.78f, 0.93f, 0.92f},
             {1.00f, 1.00f, 1.00f, 0.99f},
             {0.74f, 0.84f, 1.00f, 0.30f},
+            {0.920f, 0.955f, 0.990f, 0.96f},
+            {0.775f, 0.838f, 0.936f, 0.96f},
+            {0.975f, 0.990f, 1.000f, 0.88f},
         };
     }
 }

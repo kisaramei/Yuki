@@ -1,5 +1,6 @@
 #pragma once
 
+#include "yuki/dreamy/DreamySandRasterizer.h"
 #include "yuki/dreamy/DreamySnowEngine.h"
 
 #include <d2d1_3.h>
@@ -26,6 +27,14 @@ struct DreamyRendererStats
     bool          active             = false;
 };
 
+struct SnowVectorMesh
+{
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> fillGeometry;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> crestGeometry;
+    float minY = 0.0f;
+    float maxY = 0.0f;
+};
+
 class DreamySnowRenderer
 {
   public:
@@ -44,11 +53,12 @@ class DreamySnowRenderer
                                   float dpiY);
     HRESULT BindBackBuffer(float dpiX, float dpiY);
     HRESULT EnsurePaletteResources(DreamyPalette palette);
-    HRESULT UpdateBottomSandBitmap(const DreamySandBand &band,
-                                   DreamyPalette         palette);
+    HRESULT EnsureSnowDriftBrushes(DreamyPalette palette);
+    HRESULT UpdateBottomSnowMesh(const DreamySandBand &band);
     HRESULT UpdateWindowMaskGeometry(const Size              &logicalSize,
                                      const std::vector<Rect> &windowMasks);
-    HRESULT DrawRoofPile(const DreamyRoofPile &pile, DreamyPalette palette);
+    HRESULT DrawRoofPile(const DreamyRoofPile &pile);
+    void DrawSnowVectorMesh(const SnowVectorMesh &mesh) noexcept;
     void QueueAxisAlignedSprite(Vec2 center, float radius, float opacity);
     void FlushAxisAlignedBatch(ID2D1Bitmap *bitmap);
 
@@ -78,26 +88,25 @@ class DreamySnowRenderer
     Microsoft::WRL::ComPtr<ID2D1Bitmap>                grainDotSprite_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>       debugBrush_;
 
-    Microsoft::WRL::ComPtr<ID2D1Bitmap> bottomSandBitmap_;
-    std::uint32_t                       bottomSandWidth_    = 0;
-    std::uint32_t                       bottomSandHeight_   = 0;
-    std::uint64_t                       bottomSandRevision_ = 0;
-    std::uint64_t                       bottomLastUploadTick_ = 0;
-    DreamyPalette                       bottomSandPalette_ = DreamyPalette::twilightSnowscape;
-    bool                                bottomWasEmpty_ = true;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> snowFillBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>     snowCrestBrush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle>         snowCrestStroke_;
+    DreamyPalette snowBrushPalette_ = DreamyPalette::twilightSnowscape;
+    bool          snowBrushesReady_ = false;
+
+    SnowVectorMesh bottomSnowMesh_{};
+    std::uint64_t  bottomSandRevision_   = 0;
+    std::uint64_t  bottomLastUploadTick_ = 0;
+    bool           bottomWasEmpty_       = true;
 
     struct CachedRoofLayer
     {
-        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
-        std::uint32_t allocW = 0;
-        std::uint32_t allocH = 0;
-        std::uint32_t bmpW = 0;
-        std::uint32_t bmpH = 0;
-        std::uint64_t revision = 0;
-        DreamyPalette palette = DreamyPalette::twilightSnowscape;
+        SnowVectorMesh     mesh{};
+        std::uint64_t      revision = 0;
         std::vector<Range> visibleSpans;
-        std::uint64_t lastSeenTick = 0;
-        std::uint64_t lastUploadTick = 0;
+        std::vector<float> visibleSpanHeights;
+        std::uint64_t      lastSeenTick   = 0;
+        std::uint64_t      lastUploadTick = 0;
     };
     std::unordered_map<std::uint64_t, CachedRoofLayer> roofLayers_;
     std::uint64_t renderFrameTick_ = 0;
@@ -107,7 +116,7 @@ class DreamySnowRenderer
     Size                                      cachedMaskLogicalSize_{};
     std::vector<Rect>                         cachedWindowMasks_;
 
-    std::vector<std::uint32_t> pixelScratch_;
+    std::vector<SnowDriftContourSpan> contourScratch_;
 
     HWND                window_        = nullptr;
     UINT                width_         = 0;

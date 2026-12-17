@@ -290,6 +290,7 @@ struct NativeWindowObservation
     bool cloakMetadataKnown = true;
     bool validBounds = true;
     bool explicitlyIgnored = false;
+    bool explicitlyIncludedSelfWindow = false;
     bool desktopHost = false;
     bool taskbar = false;
     // Class/style/region queries jointly determine whether a rectangle can be
@@ -385,7 +386,8 @@ class WindowSceneProvider
     // a native enumeration failure yields health=failed and no partial input.
     [[nodiscard]] WindowSceneCapture capture(
         std::span<const NativeWindowToken> explicitlyIgnoredWindows,
-        const WindowSceneRefreshRequest *refreshRequest = nullptr);
+        const WindowSceneRefreshRequest *refreshRequest = nullptr,
+        std::span<const NativeWindowToken> explicitlyIncludedSelfWindows = {});
 
     // HWND-free deterministic seam. A successful empty observation is a
     // healthy empty scene; enumerationSucceeded=false is an explicit failure.

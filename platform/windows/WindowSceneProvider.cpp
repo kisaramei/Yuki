@@ -701,7 +701,8 @@ WindowClassification ClassifyNativeWindow(
         return exclude(WindowExclusionReason::invalidBounds);
     }
     if (currentProcessId != 0 &&
-        observation.identity.processId == currentProcessId)
+        observation.identity.processId == currentProcessId &&
+        !observation.explicitlyIncludedSelfWindow)
     {
         return exclude(WindowExclusionReason::currentProcess);
     }
@@ -928,6 +929,7 @@ struct WindowSceneProvider::Impl
     {
         Impl *owner = nullptr;
         std::unordered_set<NativeWindowToken> ignored;
+        std::unordered_set<NativeWindowToken> includedSelf;
         std::vector<NativeWindowObservation> observations;
         HWND foreground = nullptr;
         std::uint32_t shellProcessId = 0;
@@ -1296,8 +1298,12 @@ struct WindowSceneProvider::Impl
 
         observation.explicitlyIgnored =
             state.ignored.contains(observation.identity.nativeToken);
+        observation.explicitlyIncludedSelfWindow =
+            !observation.explicitlyIgnored &&
+            state.includedSelf.contains(observation.identity.nativeToken);
         if (observation.explicitlyIgnored ||
-            observation.identity.processId == currentProcessId)
+            (observation.identity.processId == currentProcessId &&
+             !observation.explicitlyIncludedSelfWindow))
         {
             // Preserve native identity continuity without querying scene
             // geometry for windows that can never enter this provider.
@@ -1871,7 +1877,8 @@ std::uint64_t WindowSceneProvider::millisecondsUntilScheduledRefresh(
 
 WindowSceneCapture WindowSceneProvider::capture(
     std::span<const NativeWindowToken> explicitlyIgnoredWindows,
-    const WindowSceneRefreshRequest *refreshRequest)
+    const WindowSceneRefreshRequest *refreshRequest,
+    std::span<const NativeWindowToken> explicitlyIncludedSelfWindows)
 {
     Impl::EnumerationState state;
     state.owner = impl_.get();
@@ -1903,6 +1910,12 @@ WindowSceneCapture WindowSceneProvider::capture(
     for (const NativeWindowToken token : explicitlyIgnoredWindows)
     {
         state.ignored.insert(token);
+    }
+    state.includedSelf.reserve(explicitlyIncludedSelfWindows.size());
+    for (const NativeWindowToken token : explicitlyIncludedSelfWindows)
+    {
+        if (!state.ignored.contains(token))
+            state.includedSelf.insert(token);
     }
 
     SetLastError(ERROR_SUCCESS);

@@ -95,9 +95,12 @@ CharacterReaction ConsolePresenter::applyNormalizedSlider(
         break;
     }
     case ConsoleSliderKind::windStrength: {
-        const int   step1 = static_cast<int>(std::lround(-20.0f + t * 40.0f));
+        const int   step1 = (std::fabs(t - 0.5f) < 0.020f)
+                                ? 0
+                                : static_cast<int>(std::lround(-20.0f + t * 40.0f));
         const float prevW = std::fabs(config.windStrength);
-        config.windStrength = static_cast<float>(step1) * 0.1f;
+        config.windStrength =
+            (step1 == 0) ? 0.0f : (static_cast<float>(step1) * 0.1f);
         if (std::fabs(config.windStrength) >= 1.5f && prevW < 1.5f)
         {
             reaction.hasMessage = true;
@@ -155,10 +158,24 @@ std::string ConsolePresenter::formatSliderValueUtf8(
             buf, sizeof(buf), "%.2f x", static_cast<double>(config.fallSpeedScale));
         break;
     case ConsoleSliderKind::windStrength:
-        std::snprintf(buf,
-                      sizeof(buf),
-                      config.windStrength > 0.02f ? "+%.1f" : "%.1f",
-                      static_cast<double>(config.windStrength));
+        if (std::fabs(config.windStrength) < 0.05f)
+        {
+            std::snprintf(buf, sizeof(buf), "无风");
+        }
+        else if (config.windStrength > 0.0f)
+        {
+            std::snprintf(buf,
+                          sizeof(buf),
+                          "右 %.1f",
+                          static_cast<double>(config.windStrength));
+        }
+        else
+        {
+            std::snprintf(buf,
+                          sizeof(buf),
+                          "左 %.1f",
+                          static_cast<double>(std::fabs(config.windStrength)));
+        }
         break;
     case ConsoleSliderKind::pileHeight:
         std::snprintf(buf,

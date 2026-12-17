@@ -52,17 +52,24 @@ bool ThemeConsoleWindow::OpenOrFocus(HINSTANCE                    hInstance,
 {
     if (isOpen())
     {
-        if (IsIconic(hwnd_))
+        const bool wasIconic = IsIconic(hwnd_) != FALSE;
+        if (wasIconic)
             ShowWindow(hwnd_, SW_RESTORE);
         else
             ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
+        wasMinimized_ = false;
+        if (wasIconic)
+            EmitSceneEvent(hwnd_, NativeWindowEventKind::restore);
+        EmitSceneEvent(hwnd_, NativeWindowEventKind::foreground);
+        EmitSceneEvent(hwnd_, NativeWindowEventKind::reorder);
         return true;
     }
 
     hInstance_       = hInstance;
     callbacks_       = callbacks;
     committed_       = false;
+    wasMinimized_    = false;
     hoverZone_       = HitZone::none;
     dragSlider_      = -1;
     pressedZone_     = HitZone::none;
@@ -154,7 +161,17 @@ bool ThemeConsoleWindow::OpenOrFocus(HINSTANCE                    hInstance,
     ShowWindow(created, SW_SHOWNORMAL);
     UpdateWindow(created);
     SetForegroundWindow(created);
+    EmitSceneEvent(created, NativeWindowEventKind::create);
+    EmitSceneEvent(created, NativeWindowEventKind::show);
+    EmitSceneEvent(created, NativeWindowEventKind::foreground);
     return true;
+}
+
+void ThemeConsoleWindow::EmitSceneEvent(HWND                  hWnd,
+                                        NativeWindowEventKind kind) const
+{
+    if (hWnd != nullptr && callbacks_.onSceneWindowEvent)
+        callbacks_.onSceneWindowEvent(hWnd, kind);
 }
 
 void ThemeConsoleWindow::SyncFromExternalState() noexcept
@@ -628,13 +645,58 @@ LRESULT ThemeConsoleWindow::HandleMessage(HWND   hWnd,
         return 0;
     }
 
-    case WM_SIZE:
-        if (renderTarget_ && wParam != SIZE_MINIMIZED)
+    case WM_SHOWWINDOW:
+        if (wParam == FALSE)
+            EmitSceneEvent(hWnd, NativeWindowEventKind::hide);
+        break;
+
+    case WM_ACTIVATE:
+        EmitSceneEvent(hWnd,
+                       LOWORD(wParam) != WA_INACTIVE
+                           ? NativeWindowEventKind::foreground
+                           : NativeWindowEventKind::reorder);
+        break;
+
+    case WM_WINDOWPOSCHANGED: {
+        const auto *pos = reinterpret_cast<const WINDOWPOS *>(lParam);
+        if (pos != nullptr)
         {
-            const UINT w = std::max<UINT>(1U, LOWORD(lParam));
-            const UINT h = std::max<UINT>(1U, HIWORD(lParam));
-            (void)renderTarget_->Resize(D2D1::SizeU(w, h));
-            InvalidateRect(hWnd, nullptr, FALSE);
+            if ((pos->flags & SWP_HIDEWINDOW) != 0)
+                EmitSceneEvent(hWnd, NativeWindowEventKind::hide);
+            if ((pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) !=
+                (SWP_NOMOVE | SWP_NOSIZE))
+            {
+                EmitSceneEvent(hWnd, NativeWindowEventKind::location);
+            }
+            if ((pos->flags & SWP_NOZORDER) == 0)
+                EmitSceneEvent(hWnd, NativeWindowEventKind::reorder);
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    case WM_SIZE:
+        if (wParam == SIZE_MINIMIZED)
+        {
+            if (!wasMinimized_)
+            {
+                wasMinimized_ = true;
+                EmitSceneEvent(hWnd, NativeWindowEventKind::minimize);
+            }
+        }
+        else
+        {
+            if (wasMinimized_)
+            {
+                wasMinimized_ = false;
+                EmitSceneEvent(hWnd, NativeWindowEventKind::restore);
+            }
+            if (renderTarget_)
+            {
+                const UINT w = std::max<UINT>(1U, LOWORD(lParam));
+                const UINT h = std::max<UINT>(1U, HIWORD(lParam));
+                (void)renderTarget_->Resize(D2D1::SizeU(w, h));
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
         }
         return 0;
 
@@ -661,11 +723,13 @@ LRESULT ThemeConsoleWindow::HandleMessage(HWND   hWnd,
         break;
 
     case WM_ENTERSIZEMOVE:
+        EmitSceneEvent(hWnd, NativeWindowEventKind::moveSizeStart);
         if (callbacks_.onModalDragState)
             callbacks_.onModalDragState(true);
         return 0;
 
     case WM_EXITSIZEMOVE:
+        EmitSceneEvent(hWnd, NativeWindowEventKind::moveSizeEnd);
         if (callbacks_.onModalDragState)
             callbacks_.onModalDragState(false);
         return 0;
@@ -828,8 +892,11 @@ LRESULT ThemeConsoleWindow::HandleMessage(HWND   hWnd,
         return 0;
 
     case WM_DESTROY:
+        hwnd_ = nullptr;
         KillTimer(hWnd, kStatusTimerId);
         KillTimer(hWnd, kAnimTimerId);
+        EmitSceneEvent(hWnd, NativeWindowEventKind::hide);
+        EmitSceneEvent(hWnd, NativeWindowEventKind::destroy);
         if (callbacks_.onModalDragState)
             callbacks_.onModalDragState(false);
         if (!committed_ && callbacks_.onCancelRollback)
@@ -1556,7 +1623,7 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                              brush_.Get());
 
     static constexpr std::array<const wchar_t *, 5> kSliderLabels = {
-        L"雪花密度", L"飘落速度", L"微风强度", L"积雪厚度", L"羽晶数量"};
+        L"雪花密度", L"飘落速度", L"风向风力", L"积雪厚度", L"羽晶数量"};
 
     for (int i = 0; i < 5; ++i)
     {
@@ -1579,6 +1646,8 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
         const float trackR = pill.right - 10.0f;
         const float norm   = GetSliderNormalized(i);
         const float knobX  = trackL + norm * (trackR - trackL);
+        const bool  isWindSlider =
+            SliderKindFromIndex(i) == yuki::ConsoleSliderKind::windStrength;
 
         brush_->SetColor(sliderTrack);
         renderTarget_->FillRoundedRectangle(
@@ -1586,7 +1655,31 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                 D2D1::RectF(trackL, cy - 2.0f, trackR, cy + 2.0f), 2.0f, 2.0f),
             brush_.Get());
 
-        if (knobX > trackL + 0.5f)
+        if (isWindSlider)
+        {
+            const float midX = (trackL + trackR) * 0.5f;
+            brush_->SetColor(Hex(tok.textMuted, 0.72f));
+            renderTarget_->DrawLine(D2D1::Point2F(midX, cy - 5.5f),
+                                    D2D1::Point2F(midX, cy + 5.5f),
+                                    brush_.Get(),
+                                    1.25f);
+            if (std::fabs(cfg.snow.windStrength) >= 0.05f)
+            {
+                const float fillL = std::min(midX, knobX);
+                const float fillR = std::max(midX, knobX);
+                if (fillR - fillL > 0.5f)
+                {
+                    brush_->SetColor(mintAccent);
+                    renderTarget_->FillRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(fillL, cy - 2.2f, fillR, cy + 2.2f),
+                            2.2f,
+                            2.2f),
+                        brush_.Get());
+                }
+            }
+        }
+        else if (knobX > trackL + 0.5f)
         {
             brush_->SetColor(mintAccent);
             renderTarget_->FillRoundedRectangle(
@@ -1626,7 +1719,7 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
             valWide.c_str(),
             static_cast<UINT32>(valWide.size()),
             fmtValueRight_.Get(),
-            D2D1::RectF(320.0f, cy - 12.0f, 376.0f, cy + 12.0f),
+            D2D1::RectF(318.0f, cy - 12.0f, 380.0f, cy + 12.0f),
             brush_.Get());
     }
 

@@ -128,6 +128,10 @@ void testGeometryAndDreamyConfig(TestContext &test)
     test.check(rect.size() == yuki::Size{20.0f, 20.0f},
                "rect reports its size");
 
+    yuki::DreamySnowConfig defaultCfg{};
+    test.check(defaultCfg.windStrength == 0.0f,
+               "default dreamy windStrength is centered at 0.0f");
+
     yuki::DreamySnowConfig invalid;
     invalid.densityScale     = 99.0f;
     invalid.fallSpeedScale   = std::numeric_limits<float>::infinity();
@@ -142,6 +146,9 @@ void testGeometryAndDreamyConfig(TestContext &test)
                "non-finite fall speed returns to default");
     test.check(normalized.windStrength == -2.0f,
                "dreamy wind is clamped to minimum");
+    invalid.windStrength = std::numeric_limits<float>::quiet_NaN();
+    test.check(yuki::normalizeDreamySnowConfig(invalid).windStrength == 0.0f,
+               "non-finite wind strength normalizes to 0.0f");
     test.check(normalized.maxPileHeightDip == 8.0f,
                "dreamy pile height is clamped to minimum");
     test.check(normalized.crystalCount <= 45U,
@@ -1013,6 +1020,83 @@ void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
                    pixelsBgra.size() == pixelsRgba.size() && hasOpaqueSnow,
                "cross-platform sand rasterizer produces non-empty BGRA and RGBA velvet snowdrifts");
 
+    yuki::DreamyRoofPile roofPile{};
+    roofPile.windowId           = {88U};
+    roofPile.leftDip            = 100.0f;
+    roofPile.baseYDip           = 300.0f;
+    roofPile.cellDip            = 2.0f;
+    roofPile.gridWidth          = 30U;
+    roofPile.gridHeight         = 10U;
+    roofPile.visibleSpans       = {{100.0f, 130.0f}, {130.0f, 160.0f}};
+    roofPile.visibleSpanHeights = {100.0f, 4.0f};
+    roofPile.cells.assign(300U, 0U);
+    for (std::uint32_t gy = 3U; gy < 10U; ++gy)
+    {
+        for (std::uint32_t gx = 0U; gx < 30U; ++gx)
+            roofPile.cells[gy * 30U + gx] = 1U;
+    }
+    std::vector<std::uint32_t> roofPixels;
+    std::uint32_t              rw = 0U;
+    std::uint32_t              rh = 0U;
+    const bool okRoof = yuki::rasterizeRoofSnowPile(
+        roofPile,
+        yuki::DreamyPalette::twilightSnowscape,
+        roofPixels,
+        rw,
+        rh,
+        yuki::PixelChannelOrder::bgraPremultiplied);
+    bool cappedAboveCeilingClean = true;
+    bool uncappedSideTall        = false;
+    for (std::uint32_t py = 0U; py < 16U && okRoof; ++py)
+    {
+        for (std::uint32_t px = 30U; px < 60U; ++px)
+            cappedAboveCeilingClean &= ((roofPixels[py * rw + px] >> 24U) == 0U);
+        for (std::uint32_t px = 10U; px < 25U; ++px)
+            uncappedSideTall |= ((roofPixels[py * rw + px] >> 24U) > 0U);
+    }
+    const bool seamBaseContinuous =
+        okRoof && ((roofPixels[19U * rw + 30U] >> 24U) > 0U);
+    test.check(okRoof && rw == 60U && rh == 20U && cappedAboveCeilingClean &&
+                   uncappedSideTall && seamBaseContinuous,
+               "roof snow rasterizer clips vertical height below front windows without seam dents");
+
+    std::vector<yuki::SnowDriftContourSpan> bottomContours;
+    yuki::buildBottomSnowContours(band, bottomContours);
+    test.check(!bottomContours.empty() &&
+                   bottomContours.front().upperCurve.size() >= 3U &&
+                   !bottomContours.front().lowerBase.empty(),
+               "bottom contour builder produces smooth spline control runs");
+
+    yuki::DreamyRoofPile fullRoof = roofPile;
+    fullRoof.visibleSpans       = {{100.0f, 160.0f}};
+    fullRoof.visibleSpanHeights = {};
+    std::vector<yuki::SnowDriftContourSpan> exposedRoofContours;
+    yuki::buildRoofSnowContours(fullRoof, exposedRoofContours);
+    test.check(!exposedRoofContours.empty() &&
+                   exposedRoofContours.front().upperCurve.front().x < 100.0f &&
+                   exposedRoofContours.front().upperCurve.front().y > 300.5f &&
+                   exposedRoofContours.front().upperCurve.back().x > 160.0f &&
+                   exposedRoofContours.front().upperCurve.back().y > 300.5f,
+               "exposed roof snow contour hugs window rounded corners smoothly");
+
+    yuki::DreamyRoofPile interiorRoof = roofPile;
+    interiorRoof.visibleSpans         = {{115.0f, 145.0f}};
+    interiorRoof.visibleSpanHeights   = {5.0f};
+    std::vector<yuki::SnowDriftContourSpan> clippedRoofContours;
+    yuki::buildRoofSnowContours(interiorRoof, clippedRoofContours);
+    bool withinBoundsAndHeight = !clippedRoofContours.empty();
+    for (const auto &span : clippedRoofContours)
+    {
+        for (const auto &pt : span.upperCurve)
+        {
+            withinBoundsAndHeight &=
+                (pt.x >= 115.0f - 0.05f && pt.x <= 145.0f + 0.05f &&
+                 pt.y >= 300.0f - 5.05f);
+        }
+    }
+    test.check(withinBoundsAndHeight,
+               "interior occluded roof contour stays within horizontal span and height limit");
+
     yuki::DesktopSnapshot initSnap{};
     initSnap.revision             = 1U;
     initSnap.timestampNanoseconds = 1'000'000'000LL;
@@ -1072,6 +1156,29 @@ void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
 
     yuki::ConsolePresenter presenter;
     yuki::DreamySnowConfig sliderCfg{};
+    test.check(yuki::ConsolePresenter::formatSliderValueUtf8(
+                   sliderCfg, yuki::ConsoleSliderKind::windStrength) == "无风",
+               "zero wind formats as 无风");
+    sliderCfg.windStrength = 0.1f;
+    test.check(yuki::ConsolePresenter::formatSliderValueUtf8(
+                   sliderCfg, yuki::ConsoleSliderKind::windStrength) == "右 0.1",
+               "positive light wind formats with 右 prefix");
+    sliderCfg.windStrength = 2.0f;
+    test.check(yuki::ConsolePresenter::formatSliderValueUtf8(
+                   sliderCfg, yuki::ConsoleSliderKind::windStrength) == "右 2.0",
+               "max positive wind formats as 右 2.0");
+    sliderCfg.windStrength = -0.1f;
+    test.check(yuki::ConsolePresenter::formatSliderValueUtf8(
+                   sliderCfg, yuki::ConsoleSliderKind::windStrength) == "左 0.1",
+               "negative light wind formats with 左 prefix");
+    sliderCfg.windStrength = -2.0f;
+    test.check(yuki::ConsolePresenter::formatSliderValueUtf8(
+                   sliderCfg, yuki::ConsoleSliderKind::windStrength) == "左 2.0",
+               "max negative wind formats as 左 2.0");
+    (void)presenter.applyNormalizedSlider(
+        sliderCfg, yuki::ConsoleSliderKind::windStrength, 0.5f);
+    test.check(sliderCfg.windStrength == 0.0f,
+               "centered wind slider snaps cleanly to 0.0f");
     const yuki::CharacterReaction windReact =
         presenter.applyNormalizedSlider(
             sliderCfg, yuki::ConsoleSliderKind::windStrength, 0.95f);

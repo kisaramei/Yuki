@@ -772,6 +772,37 @@ bool WindowsAppHost::openOrFocusConsole()
     callbacks.onRequestUpdateCheck = [this]() {
         triggerAsyncUpdateCheck(true);
     };
+    callbacks.onSceneWindowEvent = [this](HWND                  consoleHwnd,
+                                          NativeWindowEventKind kind) {
+        if (!windowSceneProvider_ || consoleHwnd == nullptr)
+            return;
+        const auto nowMs = static_cast<std::uint64_t>(GetTickCount64());
+        (void)windowSceneProvider_->recordEvent(
+            {kind,
+             static_cast<NativeWindowToken>(
+                 reinterpret_cast<std::uintptr_t>(consoleHwnd)),
+             static_cast<std::uint32_t>(GetCurrentProcessId()),
+             nowMs});
+        if (!displayRefreshRetryPending_ && !displayRefreshRetry_.active() &&
+            (kind == NativeWindowEventKind::show ||
+             kind == NativeWindowEventKind::hide ||
+             kind == NativeWindowEventKind::destroy ||
+             kind == NativeWindowEventKind::minimize ||
+             kind == NativeWindowEventKind::restore ||
+             kind == NativeWindowEventKind::foreground))
+        {
+            if (const auto request =
+                    windowSceneProvider_->beginImmediateRefresh(nowMs))
+            {
+                (void)captureAndPublishWindowScene(
+                    *request, nowMs, L"console_window");
+            }
+        }
+        else
+        {
+            scheduleWindowSceneRefresh(nowMs);
+        }
+    };
 
     if (!themeConsole_.OpenOrFocus(hInstance_, controllerWindow_, callbacks))
     {
@@ -1547,21 +1578,23 @@ bool WindowsAppHost::captureAndPublishWindowScene(
         return false;
 
     std::vector<NativeWindowToken> ignored;
-    ignored.reserve(overlayHost_.count() + 2U);
+    ignored.reserve(overlayHost_.count() + 1U);
     if (controllerWindow_ != nullptr)
     {
         ignored.push_back(static_cast<NativeWindowToken>(
             reinterpret_cast<std::uintptr_t>(controllerWindow_)));
     }
-    if (themeConsole_.hwnd() != nullptr)
-    {
-        ignored.push_back(static_cast<NativeWindowToken>(
-            reinterpret_cast<std::uintptr_t>(themeConsole_.hwnd())));
-    }
     overlayHost_.appendWindowTokens(ignored);
 
+    std::vector<NativeWindowToken> includedSelf;
+    if (themeConsole_.isOpen())
+    {
+        includedSelf.push_back(static_cast<NativeWindowToken>(
+            reinterpret_cast<std::uintptr_t>(themeConsole_.hwnd())));
+    }
+
     const WindowSceneCapture capture =
-        windowSceneProvider_->capture(ignored, &request);
+        windowSceneProvider_->capture(ignored, &request, includedSelf);
     const std::uint64_t completedAtMs = GetTickCount64();
     const std::uint64_t elapsedMs =
         completedAtMs >= startedAtMilliseconds

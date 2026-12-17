@@ -76,6 +76,7 @@ struct DreamyRoofPile
     std::uint32_t             gridHeight = 0;
     std::uint64_t             revision   = 0;
     std::vector<Range>        visibleSpans;
+    std::vector<float>        visibleSpanHeights;
     std::vector<std::uint8_t> cells;
 };
 

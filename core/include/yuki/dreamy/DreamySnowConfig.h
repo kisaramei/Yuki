@@ -18,7 +18,7 @@ struct DreamySnowConfig
     DreamyPalette palette                   = DreamyPalette::twilightSnowscape;
     float         densityScale              = 1.0f;  // 0.0 .. 2.5
     float         fallSpeedScale            = 1.0f;  // 0.25 .. 2.5
-    float         windStrength              = 0.15f; // -2.0 .. 2.0
+    float         windStrength              = 0.0f;  // -2.0 .. 2.0
     float         maxPileHeightDip          = 20.0f; // 8.0 .. 56.0 DIP comfortable cap
     std::uint32_t crystalCount              = 8U;    // 5..10 hero crystals sweet spot (0..45)
     bool          accumulationEnabled       = true;

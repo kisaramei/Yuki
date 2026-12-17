@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | 运行时总控 | `yuki/runtime/AppRuntime.h` | 60Hz 固定步长推进、实时参数预览与取消回滚（`beginEditSession` / `commitEditSession` / `rollbackEditSession`）、`16ms` 活跃与 `500ms` 零功耗待机帧率决策 |
 | 飘雪与落沙物理 | `yuki/dreamy/DreamySnowEngine.h` | 四层景深飘雪、长周期呼吸风场、`2-DIP` 落沙网格、屋檐挡雪、移窗重力雪崩、鼠标轨迹推雪 |
-| 主题色板与雪丘位图 | `yuki/dreamy/DreamyPaletteSpec.h`<br>`yuki/dreamy/DreamySandRasterizer.h` | 四套雪景主题色值、底部与窗口顶边丝绒雪丘高斯平滑位图光栅化（支持 `bgraPremultiplied` 与 `rgbaPremultiplied` 双字节序，可直接上传 Metal / OpenGL / Vulkan / Cairo 纹理） |
+| 主题色板与雪丘轮廓 | `yuki/dreamy/DreamyPaletteSpec.h`<br>`yuki/dreamy/DreamySandRasterizer.h` | 四套雪景主题色值（含矢量积雪渐变色 `snowDriftTop` / `snowDriftBottom` / `snowDriftCrest`）、HiDPI 矢量雪丘样条轮廓提取（`buildBottomSnowContours` / `buildRoofSnowContours`）及底部/窗口顶边软件位图光栅化回退（`rasterizeBottomSandBand` / `rasterizeRoofSnowPile`，支持 `bgraPremultiplied` 与 `rgbaPremultiplied` 双字节序，可直接上传 Metal / OpenGL / Vulkan / Cairo 纹理） |
 | 场景与全屏策略 | `yuki/scene/WindowScene.h`<br>`yuki/scene/SceneTracker.h`<br>`yuki/runtime/SuspendPolicy.h` | Z 序可见顶边裁剪（`BuildWindowScene`）、跨帧稳定 `(WindowId, DisplayId)` 承雪生命周期、多屏独立全屏避让判定 |
 | 配置与双源更新 | `yuki/config/AppSettings.h`<br>`yuki/update/ReleaseUpdatePolicy.h` | `settings.json` 解析/序列化、Gitee 主源 → GitHub 备源版本比对（平台仅需注入一个 `HttpGetCallback`） |
 | 控制台状态与互动 | `yuki/ui/ConsolePresenter.h` | 深浅主题色令表、5 组滑块归一化/量化/文本格式化、角色表情差分与事件触发台词状态机 |
@@ -44,7 +44,8 @@
   - **Wayland 会话**：通过 `wl_output` / `xdg_output_manager_v1` 获取多屏尺寸与缩放；在通用合成器（如 GNOME）下安全输出 `SnapshotHealth::failed`（自动进入 `DisplaySceneMode::groundFallback` 纯地面丝绒雪丘模式）；在 KDE KWin / Hyprland / Sway 下可选接入对应 IPC 获取窗口矩形。
 
 ### 3.2 `IOverlayBackend`（每屏透明鼠标穿透渲染层）
-- **macOS**：每块 `NSScreen` 创建一个无边框 `NSWindow`（`styleMask: .borderless`、`isOpaque = false`、`backgroundColor = .clear`、`ignoresMouseEvents = true`、`level = .screenSaver` 或 `.floating`、`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]`），承载 `CAMetalLayer` 或 `CGContext` 绘制四层雪花精灵并上传 `rasterizeBottomSandBand` / `rasterizeRoofSnowPile` 生成的 `rgbaPremultiplied` 位图。
+- **原生矢量雪线优先，位图光栅化回退**：新平台优先使用 `buildBottomSnowContours` / `buildRoofSnowContours` 输出的 `SnowDriftContourSpan` 连续轮廓与 `DreamyPaletteSpec` 中的 `snowDriftTop` / `snowDriftBottom` / `snowDriftCrest` 配色，以中点二次贝塞尔样条绘制高分屏抗锯齿积雪填充与雪脊高光；若目标图形后端暂不方便构造矢量路径，可直接回退调用 `rasterizeBottomSandBand` / `rasterizeRoofSnowPile` 生成 `rgbaPremultiplied` 纹理上传。
+- **macOS**：每块 `NSScreen` 创建一个无边框 `NSWindow`（`styleMask: .borderless`、`isOpaque = false`、`backgroundColor = .clear`、`ignoresMouseEvents = true`、`level = .screenSaver` 或 `.floating`、`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]`），承载 `CAMetalLayer` / CoreGraphics / Metal 绘制四层雪花精灵，并基于 `buildBottomSnowContours` / `buildRoofSnowContours`（或回退位图纹理）渲染底部与窗口顶边积雪。
 - **Linux**：
   - **Wayland**：基于 `zwlr_layer_shell_v1`（`ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY`，`keyboard_interactivity = none`）配合空的 `wl_region`（`wl_surface_set_input_region`）实现零遮挡鼠标穿透，使用 OpenGL ES / Vulkan / Cairo 渲染。
   - **X11**：`override_redirect` ARGB32 窗口 + `XFixesCreateRegion` 空输入区域（`ShapeInput`）实现鼠标穿透。
