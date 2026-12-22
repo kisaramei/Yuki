@@ -67,347 +67,129 @@ HRESULT CreateRadialSprite(ID2D1DeviceContext              *ctx,
     return rt->GetBitmap(outBitmap.GetAddressOf());
 }
 
-void DrawCrystalBranches(ID2D1RenderTarget *rt,
-                         ID2D1Brush        *brush,
-                         ID2D1StrokeStyle  *roundStroke,
-                         float              cx,
-                         float              cy,
-                         float              armR,
-                         float              strokeWidth,
-                         std::uint32_t      variant)
+HRESULT CreateShadowedRadialSprite(ID2D1DeviceContext       *ctx,
+                                   float                     sideDip,
+                                   const D2D1_GRADIENT_STOP *shadowStops,
+                                   UINT32                    shadowStopCount,
+                                   float                     shadowOffsetY,
+                                   float                     shadowRadius,
+                                   const D2D1_GRADIENT_STOP *stops,
+                                   UINT32                    stopCount,
+                                   ComPtr<ID2D1Bitmap>      &outBitmap)
 {
-    constexpr float kPi = 3.14159265359f;
+    ComPtr<ID2D1BitmapRenderTarget> rt;
+    HRESULT hr = ctx->CreateCompatibleRenderTarget(
+        D2D1::SizeF(sideDip, sideDip),
+        D2D1::SizeU(static_cast<UINT32>(sideDip), static_cast<UINT32>(sideDip)),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+        rt.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    rt->SetDpi(96.0f, 96.0f);
+    const float half = sideDip * 0.5f;
+
+    ComPtr<ID2D1GradientStopCollection> shCol;
+    ComPtr<ID2D1RadialGradientBrush>    shBrush;
+    if (shadowStops != nullptr && shadowStopCount > 0U)
+    {
+        hr = rt->CreateGradientStopCollection(shadowStops,
+                                              shadowStopCount,
+                                              D2D1_GAMMA_2_2,
+                                              D2D1_EXTEND_MODE_CLAMP,
+                                              shCol.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        hr = rt->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(half, half + shadowOffsetY),
+                D2D1::Point2F(0.0f, 0.0f),
+                shadowRadius,
+                shadowRadius),
+            shCol.Get(),
+            shBrush.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+    }
+
+    ComPtr<ID2D1GradientStopCollection> collection;
+    hr = rt->CreateGradientStopCollection(stops,
+                                          stopCount,
+                                          D2D1_GAMMA_2_2,
+                                          D2D1_EXTEND_MODE_CLAMP,
+                                          collection.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    ComPtr<ID2D1RadialGradientBrush> brush;
+    hr = rt->CreateRadialGradientBrush(
+        D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(half, half), D2D1::Point2F(0.0f, 0.0f), half, half),
+        collection.Get(),
+        brush.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    if (shBrush)
+    {
+        rt->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(half, half + shadowOffsetY),
+                          shadowRadius,
+                          shadowRadius),
+            shBrush.Get());
+    }
+    rt->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(half, half), half, half), brush.Get());
+    hr = rt->EndDraw();
+    if (FAILED(hr))
+        return hr;
+
+    return rt->GetBitmap(outBitmap.GetAddressOf());
+}
+
+void DrawCrystalArmSkeleton(ID2D1RenderTarget *rt,
+                            ID2D1Brush        *brush,
+                            ID2D1StrokeStyle  *roundStroke,
+                            float              kHalf,
+                            float              kArmR,
+                            const float       *branchStops,
+                            int                stopCount,
+                            float              mainWidth,
+                            float              subWidth,
+                            float              offsetY) noexcept
+{
     for (int i = 0; i < 6; ++i)
     {
         const float angleDeg = static_cast<float>(i) * 60.0f;
         rt->SetTransform(
-            D2D1::Matrix3x2F::Rotation(angleDeg, D2D1::Point2F(cx, cy)));
-
-        // Main branch
-        rt->DrawLine(D2D1::Point2F(cx, cy),
-                     D2D1::Point2F(cx, cy - armR),
+            D2D1::Matrix3x2F::Rotation(angleDeg, D2D1::Point2F(kHalf, kHalf)));
+        const float cy = kHalf + offsetY;
+        rt->DrawLine(D2D1::Point2F(kHalf, cy),
+                     D2D1::Point2F(kHalf, cy - kArmR),
                      brush,
-                     strokeWidth,
+                     mainWidth,
                      roundStroke);
-
-        if (variant == 0U)
+        for (int si = 0; si < stopCount; ++si)
         {
-            // Fern crystal: 3 lush chevrons
-            const float stops[3] = {0.36f, 0.62f, 0.83f};
-            for (float t : stops)
-            {
-                const float len = armR * 0.34f * (1.10f - t * 0.45f);
-                const float y   = cy - armR * t;
-                rt->DrawLine(D2D1::Point2F(cx, y),
-                             D2D1::Point2F(cx - len * 0.82f, y - len * 0.58f),
-                             brush,
-                             strokeWidth * 0.85f,
-                             roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx, y),
-                             D2D1::Point2F(cx + len * 0.82f, y - len * 0.58f),
-                             brush,
-                             strokeWidth * 0.85f,
-                             roundStroke);
-            }
-        }
-        else if (variant == 1U)
-        {
-            // Star-Crown crystal: wider crown forks + starlet tips
-            const float stops[2] = {0.46f, 0.74f};
-            for (float t : stops)
-            {
-                const float len = armR * 0.38f * (1.08f - t * 0.38f);
-                const float y   = cy - armR * t;
-                rt->DrawLine(D2D1::Point2F(cx, y),
-                             D2D1::Point2F(cx - len * 0.86f, y - len * 0.52f),
-                             brush,
-                             strokeWidth * 0.90f,
-                             roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx, y),
-                             D2D1::Point2F(cx + len * 0.86f, y - len * 0.52f),
-                             brush,
-                             strokeWidth * 0.90f,
-                             roundStroke);
-            }
-        }
-        else if (variant == 2U)
-        {
-            // Hex-Petal crystal: inner hexagon ring + delicate outer forks
-            const float hexR = armR * 0.42f;
-            const float nextX = cx + hexR * std::sin(kPi / 3.0f);
-            const float nextY = cy - hexR * std::cos(kPi / 3.0f);
-            rt->DrawLine(D2D1::Point2F(cx, cy - hexR),
-                         D2D1::Point2F(nextX, nextY),
+            const float t   = branchStops[si];
+            const float len = kArmR * 0.30f * (1.08f - t * 0.40f);
+            const float y   = cy - kArmR * t;
+            rt->DrawLine(D2D1::Point2F(kHalf, y),
+                         D2D1::Point2F(kHalf - len * 0.80f, y - len * 0.56f),
                          brush,
-                         strokeWidth * 0.88f,
+                         subWidth,
                          roundStroke);
-            const float y   = cy - armR * 0.68f;
-            const float len = armR * 0.26f;
-            rt->DrawLine(D2D1::Point2F(cx, y),
-                         D2D1::Point2F(cx - len * 0.80f, y - len * 0.60f),
+            rt->DrawLine(D2D1::Point2F(kHalf, y),
+                         D2D1::Point2F(kHalf + len * 0.80f, y - len * 0.56f),
                          brush,
-                         strokeWidth * 0.82f,
-                         roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx, y),
-                         D2D1::Point2F(cx + len * 0.80f, y - len * 0.60f),
-                         brush,
-                         strokeWidth * 0.82f,
-                         roundStroke);
-        }
-        else
-        {
-            // Stellar-Dendrite needle crystal: diamond mid-ribs + fine tip forks
-            const float midY = cy - armR * 0.48f;
-            const float dLen = armR * 0.22f;
-            rt->DrawLine(D2D1::Point2F(cx, cy - armR * 0.26f),
-                         D2D1::Point2F(cx - dLen, midY),
-                         brush,
-                         strokeWidth * 0.80f,
-                         roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx, cy - armR * 0.26f),
-                         D2D1::Point2F(cx + dLen, midY),
-                         brush,
-                         strokeWidth * 0.80f,
-                         roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - dLen, midY),
-                         D2D1::Point2F(cx, cy - armR * 0.66f),
-                         brush,
-                         strokeWidth * 0.80f,
-                         roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + dLen, midY),
-                         D2D1::Point2F(cx, cy - armR * 0.66f),
-                         brush,
-                         strokeWidth * 0.80f,
+                         subWidth,
                          roundStroke);
         }
     }
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-}
-
-HRESULT CreateGlowingCrystalSprite(ID2D1Factory1       *factory,
-                                   ID2D1DeviceContext  *ctx,
-                                   const RgbaColor     &glowColor,
-                                   const RgbaColor     &secondaryGlow,
-                                   std::uint32_t        variant,
-                                   ComPtr<ID2D1Bitmap> &outBitmap)
-{
-    constexpr float kSide = 128.0f;
-    constexpr float kHalf = 64.0f;
-    constexpr float kArmR = 40.0f;
-
-    ComPtr<ID2D1BitmapRenderTarget> rt;
-    HRESULT hr = ctx->CreateCompatibleRenderTarget(
-        D2D1::SizeF(kSide, kSide),
-        D2D1::SizeU(128U, 128U),
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                          D2D1_ALPHA_MODE_PREMULTIPLIED),
-        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-        rt.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    rt->SetDpi(96.0f, 96.0f);
-    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-    ComPtr<ID2D1StrokeStyle> roundStroke;
-    hr = factory->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,
-                                    D2D1_CAP_STYLE_ROUND,
-                                    D2D1_CAP_STYLE_ROUND,
-                                    D2D1_LINE_JOIN_ROUND),
-        nullptr,
-        0,
-        roundStroke.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    // Ambient Y2K colored aura behind the crystal
-    const D2D1_GRADIENT_STOP auraStops[4] = {
-        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.78f)},
-        {0.26f, D2D1::ColorF(glowColor.r, glowColor.g, glowColor.b, 0.44f)},
-        {0.68f,
-         D2D1::ColorF(
-             secondaryGlow.r, secondaryGlow.g, secondaryGlow.b, 0.16f)},
-        {1.00f,
-         D2D1::ColorF(
-             secondaryGlow.r, secondaryGlow.g, secondaryGlow.b, 0.0f)},
-    };
-    ComPtr<ID2D1GradientStopCollection> auraCollection;
-    hr = rt->CreateGradientStopCollection(auraStops,
-                                          4U,
-                                          D2D1_GAMMA_2_2,
-                                          D2D1_EXTEND_MODE_CLAMP,
-                                          auraCollection.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    ComPtr<ID2D1RadialGradientBrush> auraBrush;
-    hr = rt->CreateRadialGradientBrush(
-        D2D1::RadialGradientBrushProperties(D2D1::Point2F(kHalf, kHalf),
-                                            D2D1::Point2F(0.0f, 0.0f),
-                                            kArmR * 1.42f,
-                                            kArmR * 1.42f),
-        auraCollection.Get(),
-        auraBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    // Bright center star nucleus
-    const D2D1_GRADIENT_STOP coreStops[3] = {
-        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
-        {0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.82f)},
-        {1.00f, D2D1::ColorF(glowColor.r, glowColor.g, glowColor.b, 0.0f)},
-    };
-    ComPtr<ID2D1GradientStopCollection> coreCollection;
-    hr = rt->CreateGradientStopCollection(coreStops,
-                                          3U,
-                                          D2D1_GAMMA_2_2,
-                                          D2D1_EXTEND_MODE_CLAMP,
-                                          coreCollection.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    ComPtr<ID2D1RadialGradientBrush> coreBrush;
-    hr = rt->CreateRadialGradientBrush(
-        D2D1::RadialGradientBrushProperties(
-            D2D1::Point2F(kHalf, kHalf), D2D1::Point2F(0.0f, 0.0f), 11.5f, 11.5f),
-        coreCollection.Get(),
-        coreBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    ComPtr<ID2D1SolidColorBrush> outerGlowBrush;
-    ComPtr<ID2D1SolidColorBrush> innerGlowBrush;
-    ComPtr<ID2D1SolidColorBrush> whiteCoreBrush;
-    hr = rt->CreateSolidColorBrush(
-        D2D1::ColorF(glowColor.r, glowColor.g, glowColor.b, 0.34f),
-        outerGlowBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    hr = rt->CreateSolidColorBrush(
-        D2D1::ColorF(0.88f + glowColor.r * 0.12f,
-                     0.94f + glowColor.g * 0.06f,
-                     1.00f,
-                     0.62f),
-        innerGlowBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    hr = rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f),
-                                   whiteCoreBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    rt->BeginDraw();
-    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-    rt->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), kArmR * 1.42f, kArmR * 1.42f),
-        auraBrush.Get());
-
-    // Multi-pass luminous branches: wide colored glow -> soft frost halo -> crisp white core
-    DrawCrystalBranches(rt.Get(),
-                        outerGlowBrush.Get(),
-                        roundStroke.Get(),
-                        kHalf,
-                        kHalf,
-                        kArmR,
-                        6.8f,
-                        variant);
-    DrawCrystalBranches(rt.Get(),
-                        innerGlowBrush.Get(),
-                        roundStroke.Get(),
-                        kHalf,
-                        kHalf,
-                        kArmR,
-                        3.8f,
-                        variant);
-    DrawCrystalBranches(rt.Get(),
-                        whiteCoreBrush.Get(),
-                        roundStroke.Get(),
-                        kHalf,
-                        kHalf,
-                        kArmR,
-                        1.9f,
-                        variant);
-
-    rt->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), 11.5f, 11.5f), coreBrush.Get());
-
-    hr = rt->EndDraw();
-    if (FAILED(hr))
-        return hr;
-
-    return rt->GetBitmap(outBitmap.GetAddressOf());
-}
-
-HRESULT CreateStarGlintSprite(ID2D1Factory1       *factory,
-                              ID2D1DeviceContext  *ctx,
-                              const RgbaColor     &glowColor,
-                              ComPtr<ID2D1Bitmap> &outBitmap)
-{
-    constexpr float kSide = 48.0f;
-    constexpr float kHalf = 24.0f;
-
-    ComPtr<ID2D1BitmapRenderTarget> rt;
-    HRESULT hr = ctx->CreateCompatibleRenderTarget(
-        D2D1::SizeF(kSide, kSide),
-        D2D1::SizeU(48U, 48U),
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                          D2D1_ALPHA_MODE_PREMULTIPLIED),
-        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-        rt.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    rt->SetDpi(96.0f, 96.0f);
-
-    ComPtr<ID2D1StrokeStyle> roundStroke;
-    hr = factory->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_TRIANGLE,
-                                    D2D1_CAP_STYLE_TRIANGLE,
-                                    D2D1_CAP_STYLE_ROUND,
-                                    D2D1_LINE_JOIN_ROUND),
-        nullptr,
-        0,
-        roundStroke.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    ComPtr<ID2D1SolidColorBrush> glowBrush;
-    ComPtr<ID2D1SolidColorBrush> whiteBrush;
-    hr = rt->CreateSolidColorBrush(
-        D2D1::ColorF(glowColor.r, glowColor.g, glowColor.b, 0.55f),
-        glowBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    hr = rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f),
-                                   whiteBrush.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-
-    rt->BeginDraw();
-    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    rt->DrawLine(D2D1::Point2F(4.0f, kHalf),
-                 D2D1::Point2F(kSide - 4.0f, kHalf),
-                 glowBrush.Get(),
-                 3.2f,
-                 roundStroke.Get());
-    rt->DrawLine(D2D1::Point2F(kHalf, 4.0f),
-                 D2D1::Point2F(kHalf, kSide - 4.0f),
-                 glowBrush.Get(),
-                 3.2f,
-                 roundStroke.Get());
-    rt->DrawLine(D2D1::Point2F(5.0f, kHalf),
-                 D2D1::Point2F(kSide - 5.0f, kHalf),
-                 whiteBrush.Get(),
-                 1.4f,
-                 roundStroke.Get());
-    rt->DrawLine(D2D1::Point2F(kHalf, 5.0f),
-                 D2D1::Point2F(kHalf, kSide - 5.0f),
-                 whiteBrush.Get(),
-                 1.4f,
-                 roundStroke.Get());
-    hr = rt->EndDraw();
-    if (FAILED(hr))
-        return hr;
-
-    return rt->GetBitmap(outBitmap.GetAddressOf());
 }
 
 // Mode-A Soft-Core Feathered Blossom Crystal + True Iridescent Branch Shimmer!
@@ -415,6 +197,7 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
                                            ID2D1DeviceContext  *ctx,
                                            std::uint32_t        variant,
                                            bool                 iridescentOverlay,
+                                           bool                 lightBackdrop,
                                            ComPtr<ID2D1Bitmap> &outBitmap)
 {
     constexpr float kSide = 128.0f;
@@ -451,12 +234,49 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
     const float *branchStops = (variant == 0U) ? stops2 : stops3;
     const int    stopCount   = (variant == 0U) ? 2 : 3;
 
+    const D2D1_COLOR_F shadowColor =
+        lightBackdrop ? D2D1::ColorF(0.188f, 0.298f, 0.478f, 0.44f)
+                      : D2D1::ColorF(0.259f, 0.369f, 0.541f, 0.28f);
+    const float shadowOffY = lightBackdrop ? 3.0f : 2.4f;
+
+    const D2D1_GRADIENT_STOP shCoreStops[3] = {
+        {0.00f, D2D1::ColorF(shadowColor.r, shadowColor.g, shadowColor.b,
+                             shadowColor.a * 0.52f)},
+        {0.55f, D2D1::ColorF(shadowColor.r, shadowColor.g, shadowColor.b,
+                             shadowColor.a * 0.16f)},
+        {1.00f, D2D1::ColorF(shadowColor.r, shadowColor.g, shadowColor.b, 0.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> shCoreCol;
+    hr = rt->CreateGradientStopCollection(
+        shCoreStops, 3U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+        shCoreCol.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    ComPtr<ID2D1RadialGradientBrush> shCoreBrush;
+    hr = rt->CreateRadialGradientBrush(
+        D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(kHalf, kHalf + shadowOffY),
+            D2D1::Point2F(0.0f, 0.0f),
+            kArmR * 1.15f,
+            kArmR * 1.15f),
+        shCoreCol.Get(),
+        shCoreBrush.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    ComPtr<ID2D1SolidColorBrush> shArmBrush;
+    hr = rt->CreateSolidColorBrush(shadowColor, shArmBrush.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
     if (iridescentOverlay)
     {
         const D2D1_GRADIENT_STOP bloomStops[4] = {
-            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f)},
-            {0.32f, D2D1::ColorF(0.62f, 0.89f, 1.0f, 0.44f)},
-            {0.68f, D2D1::ColorF(0.85f, 0.72f, 1.0f, 0.24f)},
+            {0.00f, lightBackdrop ? D2D1::ColorF(0.329f, 0.761f, 0.949f, 0.42f)
+                                  : D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.90f)},
+            {0.34f, lightBackdrop ? D2D1::ColorF(0.612f, 0.525f, 0.918f, 0.24f)
+                                  : D2D1::ColorF(0.62f, 0.89f, 1.00f, 0.44f)},
+            {0.68f, lightBackdrop ? D2D1::ColorF(0.612f, 0.525f, 0.918f, 0.12f)
+                                  : D2D1::ColorF(0.85f, 0.72f, 1.00f, 0.24f)},
             {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
         };
         ComPtr<ID2D1GradientStopCollection> bloomCol;
@@ -479,9 +299,12 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
             return hr;
 
         const D2D1_GRADIENT_STOP irStops[3] = {
-            {0.00f, D2D1::ColorF(0.48f, 0.91f, 1.00f, 0.96f)},
-            {0.50f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.00f)},
-            {1.00f, D2D1::ColorF(0.88f, 0.71f, 1.00f, 0.96f)},
+            {0.00f, lightBackdrop ? D2D1::ColorF(0.267f, 0.635f, 0.878f, 0.98f)
+                                  : D2D1::ColorF(0.48f, 0.91f, 1.00f, 0.96f)},
+            {0.48f, lightBackdrop ? D2D1::ColorF(0.949f, 0.976f, 1.000f, 1.00f)
+                                  : D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.00f)},
+            {1.00f, lightBackdrop ? D2D1::ColorF(0.557f, 0.455f, 0.855f, 0.96f)
+                                  : D2D1::ColorF(0.88f, 0.71f, 1.00f, 0.96f)},
         };
         ComPtr<ID2D1GradientStopCollection> irCol;
         hr = rt->CreateGradientStopCollection(irStops,
@@ -503,6 +326,21 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
 
         rt->BeginDraw();
         rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        rt->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf + shadowOffY),
+                          kArmR * 1.15f,
+                          kArmR * 1.15f),
+            shCoreBrush.Get());
+        DrawCrystalArmSkeleton(rt.Get(),
+                               shArmBrush.Get(),
+                               roundStroke.Get(),
+                               kHalf,
+                               kArmR,
+                               branchStops,
+                               stopCount,
+                               5.2f,
+                               3.5f,
+                               shadowOffY);
         rt->FillEllipse(
             D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), kArmR * 1.22f, kArmR * 1.22f),
             bloomBrush.Get());
@@ -545,11 +383,13 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
         return rt->GetBitmap(outBitmap.GetAddressOf());
     }
 
-    // Calm base state: pure luminous snow-white core + soft feathered petal arms
+    // Dual-contrast crystal body: soft ambient ice shadow + glacier-blue facet + bright specular arms
     const D2D1_GRADIENT_STOP coreStops[3] = {
-        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.82f)},
-        {0.35f, D2D1::ColorF(0.85f, 0.92f, 1.0f, 0.32f)},
-        {1.00f, D2D1::ColorF(0.76f, 0.85f, 1.0f, 0.0f)},
+        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, lightBackdrop ? 0.92f : 0.84f)},
+        {0.38f, lightBackdrop ? D2D1::ColorF(0.761f, 0.867f, 0.973f, 0.56f)
+                              : D2D1::ColorF(0.769f, 0.863f, 0.973f, 0.36f)},
+        {1.00f, lightBackdrop ? D2D1::ColorF(0.412f, 0.596f, 0.812f, 0.0f)
+                              : D2D1::ColorF(0.541f, 0.682f, 0.871f, 0.0f)},
     };
     ComPtr<ID2D1GradientStopCollection> coreCol;
     hr = rt->CreateGradientStopCollection(
@@ -568,9 +408,12 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
         return hr;
 
     const D2D1_GRADIENT_STOP armStops[3] = {
-        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f)},
-        {0.72f, D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.88f)},
-        {1.00f, D2D1::ColorF(0.92f, 0.96f, 1.0f, 0.25f)},
+        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.00f)},
+        {lightBackdrop ? 0.48f : 0.62f,
+         lightBackdrop ? D2D1::ColorF(0.761f, 0.867f, 0.973f, 0.96f)
+                       : D2D1::ColorF(0.831f, 0.906f, 0.988f, 0.92f)},
+        {1.00f, lightBackdrop ? D2D1::ColorF(0.412f, 0.596f, 0.812f, 0.82f)
+                              : D2D1::ColorF(0.659f, 0.780f, 0.925f, 0.42f)},
     };
     ComPtr<ID2D1GradientStopCollection> armCol;
     hr = rt->CreateGradientStopCollection(
@@ -586,14 +429,62 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
     if (FAILED(hr))
         return hr;
 
-    ComPtr<ID2D1SolidColorBrush> featherPetalBrush;
-    hr = rt->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.30f),
-                                   featherPetalBrush.GetAddressOf());
+    ComPtr<ID2D1SolidColorBrush> facetBrush;
+    hr = rt->CreateSolidColorBrush(
+        lightBackdrop ? D2D1::ColorF(0.282f, 0.463f, 0.698f, 0.58f)
+                      : D2D1::ColorF(0.510f, 0.659f, 0.855f, 0.32f),
+        facetBrush.GetAddressOf());
     if (FAILED(hr))
         return hr;
 
+    ComPtr<ID2D1SolidColorBrush> featherPetalBrush;
+    hr = rt->CreateSolidColorBrush(
+        lightBackdrop ? D2D1::ColorF(0.643f, 0.792f, 0.949f, 0.48f)
+                      : D2D1::ColorF(0.800f, 0.878f, 0.973f, 0.36f),
+        featherPetalBrush.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    const D2D1_GRADIENT_STOP pinStops[2] = {
+        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f)},
+        {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> pinCol;
+    ComPtr<ID2D1RadialGradientBrush>    pinBrush;
+    if (lightBackdrop)
+    {
+        hr = rt->CreateGradientStopCollection(
+            pinStops, 2U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+            pinCol.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        hr = rt->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(kHalf, kHalf), D2D1::Point2F(0.0f, 0.0f), 8.0f, 8.0f),
+            pinCol.Get(),
+            pinBrush.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+    }
+
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    rt->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf + shadowOffY),
+                      kArmR * 1.15f,
+                      kArmR * 1.15f),
+        shCoreBrush.Get());
+    DrawCrystalArmSkeleton(rt.Get(),
+                           shArmBrush.Get(),
+                           roundStroke.Get(),
+                           kHalf,
+                           kArmR,
+                           branchStops,
+                           stopCount,
+                           4.8f,
+                           3.2f,
+                           shadowOffY);
+
     rt->FillEllipse(
         D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), kArmR * 0.96f, kArmR * 0.96f),
         coreBrush.Get());
@@ -603,12 +494,30 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
         const float angleDeg = static_cast<float>(i) * 60.0f;
         rt->SetTransform(
             D2D1::Matrix3x2F::Rotation(angleDeg, D2D1::Point2F(kHalf, kHalf)));
-
         rt->FillEllipse(
             D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf - kArmR * 0.52f),
                           4.4f,
                           kArmR * 0.44f),
             featherPetalBrush.Get());
+    }
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    DrawCrystalArmSkeleton(rt.Get(),
+                           facetBrush.Get(),
+                           roundStroke.Get(),
+                           kHalf,
+                           kArmR,
+                           branchStops,
+                           stopCount,
+                           lightBackdrop ? 3.35f : 3.1f,
+                           lightBackdrop ? 2.4f : 2.2f,
+                           0.75f);
+
+    for (int i = 0; i < 6; ++i)
+    {
+        const float angleDeg = static_cast<float>(i) * 60.0f;
+        rt->SetTransform(
+            D2D1::Matrix3x2F::Rotation(angleDeg, D2D1::Point2F(kHalf, kHalf)));
 
         rt->DrawLine(D2D1::Point2F(kHalf, kHalf),
                      D2D1::Point2F(kHalf, kHalf - kArmR),
@@ -634,6 +543,12 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
         }
     }
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (pinBrush)
+    {
+        rt->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), 8.0f, 8.0f),
+            pinBrush.Get());
+    }
     hr = rt->EndDraw();
     if (FAILED(hr))
         return hr;
@@ -644,6 +559,7 @@ HRESULT CreateTwilightBlossomCrystalSprite(ID2D1Factory1       *factory,
 // Irregular Multi-Lobe Organic Snow Flock Sprite (matches photographic snow tufts!)
 HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
                                      std::uint32_t        variant,
+                                     bool                 lightBackdrop,
                                      ComPtr<ID2D1Bitmap> &outBitmap)
 {
     constexpr float kSide = 64.0f;
@@ -661,10 +577,28 @@ HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
         return hr;
     rt->SetDpi(96.0f, 96.0f);
 
+    const D2D1_COLOR_F shRgb =
+        lightBackdrop ? D2D1::ColorF(0.188f, 0.298f, 0.478f, 0.36f)
+                      : D2D1::ColorF(0.259f, 0.369f, 0.541f, 0.24f);
+    const float shOffY = lightBackdrop ? 2.3f : 2.1f;
+
+    const D2D1_GRADIENT_STOP shStops[3] = {
+        {0.00f, D2D1::ColorF(shRgb.r, shRgb.g, shRgb.b, shRgb.a * 0.88f)},
+        {0.55f, D2D1::ColorF(shRgb.r, shRgb.g, shRgb.b, shRgb.a * 0.34f)},
+        {1.00f, D2D1::ColorF(shRgb.r, shRgb.g, shRgb.b, 0.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> shCol;
+    hr = rt->CreateGradientStopCollection(
+        shStops, 3U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, shCol.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
     const D2D1_GRADIENT_STOP mistStops[3] = {
-        {0.00f, D2D1::ColorF(0.85f, 0.91f, 1.0f, 0.35f)},
-        {0.55f, D2D1::ColorF(0.71f, 0.80f, 0.99f, 0.12f)},
-        {1.00f, D2D1::ColorF(0.71f, 0.80f, 0.99f, 0.0f)},
+        {0.00f, lightBackdrop ? D2D1::ColorF(0.463f, 0.620f, 0.831f, 0.28f)
+                              : D2D1::ColorF(0.580f, 0.702f, 0.871f, 0.24f)},
+        {0.55f, lightBackdrop ? D2D1::ColorF(0.267f, 0.408f, 0.627f, 0.12f)
+                              : D2D1::ColorF(0.384f, 0.510f, 0.698f, 0.09f)},
+        {1.00f, D2D1::ColorF(0.384f, 0.510f, 0.698f, 0.0f)},
     };
     ComPtr<ID2D1GradientStopCollection> mistCol;
     hr = rt->CreateGradientStopCollection(
@@ -681,10 +615,15 @@ HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
         return hr;
 
     const D2D1_GRADIENT_STOP lobeStops[4] = {
-        {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.96f)},
-        {0.38f, D2D1::ColorF(0.96f, 0.98f, 1.00f, 0.72f)},
-        {0.74f, D2D1::ColorF(0.80f, 0.87f, 1.00f, 0.22f)},
-        {1.00f, D2D1::ColorF(0.80f, 0.87f, 1.00f, 0.0f)},
+        {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, lightBackdrop ? 0.99f : 0.98f)},
+        {lightBackdrop ? 0.36f : 0.40f,
+         lightBackdrop ? D2D1::ColorF(0.831f, 0.906f, 0.980f, 0.88f)
+                       : D2D1::ColorF(0.910f, 0.949f, 1.000f, 0.80f)},
+        {lightBackdrop ? 0.72f : 0.74f,
+         lightBackdrop ? D2D1::ColorF(0.463f, 0.635f, 0.839f, 0.36f)
+                       : D2D1::ColorF(0.604f, 0.722f, 0.886f, 0.28f)},
+        {1.00f, lightBackdrop ? D2D1::ColorF(0.306f, 0.463f, 0.682f, 0.0f)
+                              : D2D1::ColorF(0.510f, 0.635f, 0.824f, 0.0f)},
     };
     ComPtr<ID2D1GradientStopCollection> lobeCol;
     hr = rt->CreateGradientStopCollection(
@@ -713,6 +652,22 @@ HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
 
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    for (int i = 0; i < lobeCount; ++i)
+    {
+        const float sx = kHalf + lobes[i].ox;
+        const float sy = kHalf + lobes[i].oy + shOffY;
+        const float sr = lobes[i].r * 1.18f;
+        ComPtr<ID2D1RadialGradientBrush> sb;
+        if (SUCCEEDED(rt->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(
+                    D2D1::Point2F(sx, sy), D2D1::Point2F(0.0f, 0.0f), sr, sr),
+                shCol.Get(),
+                sb.GetAddressOf())) &&
+            sb)
+        {
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), sr, sr), sb.Get());
+        }
+    }
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kHalf, kHalf), 26.0f, 26.0f),
                     mistBrush.Get());
 
@@ -737,6 +692,232 @@ HRESULT CreateOrganicSnowFlockSprite(ID2D1DeviceContext  *ctx,
     if (FAILED(hr))
         return hr;
 
+    return rt->GetBitmap(outBitmap.GetAddressOf());
+}
+
+HRESULT CreateSomeiSakuraPetalSprite(ID2D1Factory1       *factory,
+                                     ID2D1DeviceContext  *ctx,
+                                     std::uint32_t        pose,
+                                     ComPtr<ID2D1Bitmap> &outBitmap)
+{
+    constexpr float kSide  = 96.0f;
+    constexpr float kHalf  = 48.0f;
+    constexpr float kScale = 1.72f;
+    const float     ox     = kHalf;
+    const float     oy     = kHalf + 1.5f;
+
+    ComPtr<ID2D1BitmapRenderTarget> rt;
+    HRESULT hr = ctx->CreateCompatibleRenderTarget(
+        D2D1::SizeF(kSide, kSide),
+        D2D1::SizeU(96U, 96U),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+        rt.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    rt->SetDpi(96.0f, 96.0f);
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    ComPtr<ID2D1PathGeometry> bodyGeo;
+    hr = factory->CreatePathGeometry(bodyGeo.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = bodyGeo->Open(sink.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    auto pt = [ox, oy, kScale](float dx, float dy) noexcept {
+        return D2D1::Point2F(ox + dx * kScale, oy + dy * kScale);
+    };
+
+    if (pose == 1U)
+    {
+        sink->BeginFigure(pt(0.0f, 22.0f), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(-13.0f, 12.0f), pt(-16.0f, -9.0f), pt(-5.5f, -24.0f)));
+        sink->AddQuadraticBezier(
+            D2D1::QuadraticBezierSegment(pt(-1.2f, -19.5f), pt(0.8f, -19.0f)));
+        sink->AddQuadraticBezier(
+            D2D1::QuadraticBezierSegment(pt(4.0f, -21.0f), pt(6.8f, -23.5f)));
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(13.5f, -10.0f), pt(9.5f, 11.0f), pt(0.0f, 22.0f)));
+    }
+    else if (pose == 2U)
+    {
+        sink->BeginFigure(pt(0.0f, 22.0f), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(-12.0f, 10.0f), pt(-17.0f, -7.0f), pt(-5.8f, -23.5f)));
+        sink->AddLine(pt(-0.5f, -19.2f));
+        sink->AddLine(pt(5.8f, -24.0f));
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(18.0f, -8.0f), pt(12.0f, 11.0f), pt(0.0f, 22.0f)));
+    }
+    else
+    {
+        sink->BeginFigure(pt(0.0f, 22.0f), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(-15.0f, 13.0f), pt(-17.5f, -10.0f), pt(-5.8f, -23.5f)));
+        sink->AddQuadraticBezier(
+            D2D1::QuadraticBezierSegment(pt(-1.8f, -20.2f), pt(0.0f, -19.4f)));
+        sink->AddQuadraticBezier(
+            D2D1::QuadraticBezierSegment(pt(2.0f, -20.2f), pt(6.2f, -23.2f)));
+        sink->AddBezier(
+            D2D1::BezierSegment(pt(17.5f, -10.0f), pt(14.5f, 13.0f), pt(0.0f, 22.0f)));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    hr = sink->Close();
+    if (FAILED(hr))
+        return hr;
+
+    const float baseAlpha = (pose == 3U) ? 0.84f : 1.0f;
+    const D2D1_GRADIENT_STOP petalStops[4] = {
+        {0.00f, D2D1::ColorF(1.000f, 0.922f, 0.949f, baseAlpha)},
+        {0.42f, D2D1::ColorF(1.000f, 0.776f, 0.855f, baseAlpha)},
+        {0.76f, D2D1::ColorF(1.000f, 0.620f, 0.753f, baseAlpha)},
+        {1.00f, D2D1::ColorF(0.941f, 0.459f, 0.635f, baseAlpha)},
+    };
+    ComPtr<ID2D1GradientStopCollection> petalCol;
+    hr = rt->CreateGradientStopCollection(
+        petalStops, 4U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, petalCol.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    ComPtr<ID2D1LinearGradientBrush> petalBrush;
+    hr = rt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(
+            pt(pose == 1U ? -10.0f : 0.0f, -24.0f),
+            pt(pose == 1U ? 8.0f : 0.0f, 22.0f)),
+        petalCol.Get(),
+        petalBrush.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    // Soft warm-rose cushion glow behind foreground poses so petals stay crisp on white pages too
+    if (pose != 3U)
+    {
+        const D2D1_GRADIENT_STOP cushStops[3] = {
+            {0.00f, D2D1::ColorF(0.941f, 0.490f, 0.659f, 0.20f)},
+            {0.58f, D2D1::ColorF(0.941f, 0.490f, 0.659f, 0.08f)},
+            {1.00f, D2D1::ColorF(0.941f, 0.490f, 0.659f, 0.00f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> cCol;
+        ComPtr<ID2D1RadialGradientBrush>    cBrush;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(
+                cushStops, 3U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, cCol.GetAddressOf())) &&
+            SUCCEEDED(rt->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(
+                    D2D1::Point2F(ox, oy), D2D1::Point2F(0.0f, 0.0f), 32.0f, 40.0f),
+                cCol.Get(), cBrush.GetAddressOf())))
+        {
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ox, oy), 32.0f, 40.0f),
+                            cBrush.Get());
+        }
+    }
+
+    rt->FillGeometry(bodyGeo.Get(), petalBrush.Get());
+
+    if (pose == 1U)
+    {
+        ComPtr<ID2D1PathGeometry> foldGeo;
+        if (SUCCEEDED(factory->CreatePathGeometry(foldGeo.GetAddressOf())))
+        {
+            ComPtr<ID2D1GeometrySink> fSink;
+            if (SUCCEEDED(foldGeo->Open(fSink.GetAddressOf())))
+            {
+                fSink->BeginFigure(pt(0.0f, 22.0f), D2D1_FIGURE_BEGIN_FILLED);
+                fSink->AddBezier(D2D1::BezierSegment(
+                    pt(-13.0f, 12.0f), pt(-16.0f, -9.0f), pt(-5.5f, -24.0f)));
+                fSink->AddBezier(D2D1::BezierSegment(
+                    pt(-6.2f, -7.0f), pt(-4.5f, 9.0f), pt(0.0f, 22.0f)));
+                fSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                if (SUCCEEDED(fSink->Close()))
+                {
+                    const D2D1_GRADIENT_STOP fStops[3] = {
+                        {0.00f, D2D1::ColorF(1.000f, 0.976f, 0.988f, 0.95f)},
+                        {0.70f, D2D1::ColorF(1.000f, 0.878f, 0.922f, 0.82f)},
+                        {1.00f, D2D1::ColorF(0.980f, 0.722f, 0.827f, 0.44f)},
+                    };
+                    ComPtr<ID2D1GradientStopCollection> fCol;
+                    ComPtr<ID2D1LinearGradientBrush>    fBrush;
+                    if (SUCCEEDED(rt->CreateGradientStopCollection(
+                            fStops, 3U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                            fCol.GetAddressOf())) &&
+                        SUCCEEDED(rt->CreateLinearGradientBrush(
+                            D2D1::LinearGradientBrushProperties(
+                                pt(-14.0f, -20.0f), pt(-2.0f, 18.0f)),
+                            fCol.Get(), fBrush.GetAddressOf())))
+                    {
+                        rt->FillGeometry(foldGeo.Get(), fBrush.Get());
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        ComPtr<ID2D1Layer> clipLayer;
+        if (SUCCEEDED(rt->CreateLayer(clipLayer.GetAddressOf())))
+        {
+            rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), bodyGeo.Get()),
+                          clipLayer.Get());
+
+            const D2D1_GRADIENT_STOP hlStops[2] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.56f * baseAlpha)},
+                {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> hlCol;
+            ComPtr<ID2D1RadialGradientBrush>    hlBrush;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(
+                    hlStops, 2U, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                    hlCol.GetAddressOf())) &&
+                SUCCEEDED(rt->CreateRadialGradientBrush(
+                    D2D1::RadialGradientBrushProperties(
+                        pt(-3.0f, -7.0f), D2D1::Point2F(0.0f, 0.0f), 17.0f * kScale,
+                        17.0f * kScale),
+                    hlCol.Get(), hlBrush.GetAddressOf())))
+            {
+                rt->FillEllipse(
+                    D2D1::Ellipse(pt(-3.0f, -7.0f), 17.0f * kScale, 17.0f * kScale),
+                    hlBrush.Get());
+            }
+
+            if (pose == 0U)
+            {
+                ComPtr<ID2D1SolidColorBrush> veinBrush;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(
+                        D2D1::ColorF(0.922f, 0.431f, 0.616f, 0.28f),
+                        veinBrush.GetAddressOf())))
+                {
+                    constexpr float kBends[3] = {-5.5f, 0.0f, 5.5f};
+                    for (float bend : kBends)
+                    {
+                        ComPtr<ID2D1PathGeometry> vGeo;
+                        ComPtr<ID2D1GeometrySink> vSink;
+                        if (SUCCEEDED(factory->CreatePathGeometry(vGeo.GetAddressOf())) &&
+                            SUCCEEDED(vGeo->Open(vSink.GetAddressOf())))
+                        {
+                            vSink->BeginFigure(pt(0.0f, 20.0f),
+                                               D2D1_FIGURE_BEGIN_HOLLOW);
+                            vSink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+                                pt(bend * 0.65f, 2.0f), pt(bend, -17.0f)));
+                            vSink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            if (SUCCEEDED(vSink->Close()))
+                                rt->DrawGeometry(vGeo.Get(), veinBrush.Get(), 1.25f);
+                        }
+                    }
+                }
+            }
+            rt->PopLayer();
+        }
+    }
+
+    hr = rt->EndDraw();
+    if (FAILED(hr))
+        return hr;
     return rt->GetBitmap(outBitmap.GetAddressOf());
 }
 
@@ -1031,13 +1212,17 @@ HRESULT DreamySnowRenderer::EnsureDeviceResources(HWND  window,
     return S_OK;
 }
 
-HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
+HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette,
+                                                   bool          lightBackdrop)
 {
-    if (spritesReady_ && cachedPalette_ == palette)
+    if (spritesReady_ && cachedPalette_ == palette &&
+        cachedLightBackdrop_ == lightBackdrop)
+    {
         return S_OK;
+    }
 
     const DreamyPaletteSpec spec     = getDreamyPaletteSpec(palette);
-    const bool        twilight = (palette == DreamyPalette::twilightSnowscape);
+    const bool              twilight = (palette == DreamyPalette::twilightSnowscape);
 
     if (twilight)
     {
@@ -1047,13 +1232,19 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
             crystalSprites_[i].Reset();
             crystalShimmerSprites_[i].Reset();
             HRESULT hr = CreateTwilightBlossomCrystalSprite(
-                factory_.Get(), context_.Get(), i, false, crystalSprites_[i]);
+                factory_.Get(),
+                context_.Get(),
+                i,
+                false,
+                lightBackdrop,
+                crystalSprites_[i]);
             if (FAILED(hr))
                 return hr;
             hr = CreateTwilightBlossomCrystalSprite(factory_.Get(),
                                                     context_.Get(),
                                                     i,
                                                     true,
+                                                    lightBackdrop,
                                                     crystalShimmerSprites_[i]);
             if (FAILED(hr))
                 return hr;
@@ -1061,17 +1252,35 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
         crystalSprites_[2] = crystalSprites_[0];
         crystalSprites_[3] = crystalSprites_[1];
 
-        // Starry snow grain (crisp white pinpoint + twilight periwinkle air halo)
+        // Starry snow grain (crisp white pinpoint + cool shadow cushion for light backdrops)
         starGrainSprite_.Reset();
-        const D2D1_GRADIENT_STOP starStops[5] = {
-            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.00f)},
-            {0.20f, D2D1::ColorF(0.98f, 0.99f, 1.00f, 0.92f)},
-            {0.46f, D2D1::ColorF(0.77f, 0.84f, 1.00f, 0.34f)},
-            {0.78f, D2D1::ColorF(0.69f, 0.77f, 0.97f, 0.08f)},
-            {1.00f, D2D1::ColorF(0.69f, 0.77f, 0.97f, 0.00f)},
+        const D2D1_GRADIENT_STOP starShStops[3] = {
+            {0.00f, lightBackdrop ? D2D1::ColorF(0.188f, 0.298f, 0.478f, 0.38f)
+                                  : D2D1::ColorF(0.259f, 0.369f, 0.541f, 0.26f)},
+            {0.45f, lightBackdrop ? D2D1::ColorF(0.188f, 0.298f, 0.478f, 0.17f)
+                                  : D2D1::ColorF(0.259f, 0.369f, 0.541f, 0.12f)},
+            {1.00f, D2D1::ColorF(0.188f, 0.298f, 0.478f, 0.0f)},
         };
-        HRESULT hr = CreateRadialSprite(
-            context_.Get(), 32.0f, starStops, 5U, starGrainSprite_);
+        const D2D1_GRADIENT_STOP starStops[5] = {
+            {0.00f, lightBackdrop ? D2D1::ColorF(0.973f, 0.988f, 1.000f, 1.00f)
+                                  : D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.00f)},
+            {0.20f, lightBackdrop ? D2D1::ColorF(0.761f, 0.867f, 0.973f, 0.95f)
+                                  : D2D1::ColorF(0.910f, 0.949f, 1.000f, 0.92f)},
+            {0.48f, lightBackdrop ? D2D1::ColorF(0.412f, 0.596f, 0.812f, 0.44f)
+                                  : D2D1::ColorF(0.569f, 0.698f, 0.878f, 0.36f)},
+            {0.78f, lightBackdrop ? D2D1::ColorF(0.251f, 0.400f, 0.620f, 0.16f)
+                                  : D2D1::ColorF(0.376f, 0.502f, 0.698f, 0.12f)},
+            {1.00f, D2D1::ColorF(0.251f, 0.400f, 0.620f, 0.00f)},
+        };
+        HRESULT hr = CreateShadowedRadialSprite(context_.Get(),
+                                                32.0f,
+                                                starShStops,
+                                                3U,
+                                                lightBackdrop ? 1.7f : 1.5f,
+                                                13.5f,
+                                                starStops,
+                                                5U,
+                                                starGrainSprite_);
         if (FAILED(hr))
             return hr;
 
@@ -1079,20 +1288,22 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
         for (std::uint32_t i = 0; i < 3U; ++i)
         {
             flockSprites_[i].Reset();
-            hr = CreateOrganicSnowFlockSprite(context_.Get(), i, flockSprites_[i]);
+            hr = CreateOrganicSnowFlockSprite(
+                context_.Get(), i, lightBackdrop, flockSprites_[i]);
             if (FAILED(hr))
                 return hr;
         }
-        fluffSprites_[0] = flockSprites_[0];
-        fluffSprites_[1] = flockSprites_[1];
 
         // Soft pearlescent flash for mid snow flocks
         flockFlashSprite_.Reset();
         const D2D1_GRADIENT_STOP flashStops[5] = {
             {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.00f)},
-            {0.24f, D2D1::ColorF(0.84f, 0.95f, 1.00f, 0.80f)},
-            {0.55f, D2D1::ColorF(0.67f, 0.84f, 1.00f, 0.30f)},
-            {0.82f, D2D1::ColorF(0.85f, 0.74f, 1.00f, 0.14f)},
+            {0.24f, lightBackdrop ? D2D1::ColorF(0.600f, 0.812f, 0.960f, 0.84f)
+                                  : D2D1::ColorF(0.84f, 0.95f, 1.00f, 0.80f)},
+            {0.55f, lightBackdrop ? D2D1::ColorF(0.412f, 0.640f, 0.890f, 0.36f)
+                                  : D2D1::ColorF(0.67f, 0.84f, 1.00f, 0.30f)},
+            {0.82f, lightBackdrop ? D2D1::ColorF(0.560f, 0.510f, 0.870f, 0.18f)
+                                  : D2D1::ColorF(0.85f, 0.74f, 1.00f, 0.14f)},
             {1.00f, D2D1::ColorF(0.85f, 0.74f, 1.00f, 0.00f)},
         };
         hr = CreateRadialSprite(
@@ -1102,99 +1313,82 @@ HRESULT DreamySnowRenderer::EnsurePaletteResources(DreamyPalette palette)
 
         // Near-lens solid milky Gaussian snow puff (zero soap-bubble rim!)
         lensPuffSprite_.Reset();
-        const D2D1_GRADIENT_STOP puffStops[5] = {
-            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.64f)},
-            {0.24f, D2D1::ColorF(0.96f, 0.98f, 1.00f, 0.45f)},
-            {0.54f, D2D1::ColorF(0.83f, 0.89f, 1.00f, 0.18f)},
-            {0.82f, D2D1::ColorF(0.75f, 0.82f, 0.99f, 0.05f)},
-            {1.00f, D2D1::ColorF(0.75f, 0.82f, 0.99f, 0.00f)},
+        const D2D1_GRADIENT_STOP puffShStops[3] = {
+            {0.00f, lightBackdrop ? D2D1::ColorF(0.220f, 0.345f, 0.541f, 0.22f)
+                                  : D2D1::ColorF(0.282f, 0.400f, 0.580f, 0.14f)},
+            {0.55f, lightBackdrop ? D2D1::ColorF(0.220f, 0.345f, 0.541f, 0.08f)
+                                  : D2D1::ColorF(0.282f, 0.400f, 0.580f, 0.05f)},
+            {1.00f, D2D1::ColorF(0.220f, 0.345f, 0.541f, 0.00f)},
         };
-        hr = CreateRadialSprite(
-            context_.Get(), 96.0f, puffStops, 5U, lensPuffSprite_);
+        const D2D1_GRADIENT_STOP puffStops[5] = {
+            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, lightBackdrop ? 0.66f : 0.62f)},
+            {0.26f, lightBackdrop ? D2D1::ColorF(0.816f, 0.894f, 0.980f, 0.46f)
+                                  : D2D1::ColorF(0.886f, 0.933f, 0.988f, 0.42f)},
+            {0.56f, lightBackdrop ? D2D1::ColorF(0.533f, 0.682f, 0.863f, 0.24f)
+                                  : D2D1::ColorF(0.643f, 0.753f, 0.902f, 0.19f)},
+            {0.84f, lightBackdrop ? D2D1::ColorF(0.322f, 0.471f, 0.690f, 0.09f)
+                                  : D2D1::ColorF(0.463f, 0.588f, 0.776f, 0.06f)},
+            {1.00f, D2D1::ColorF(0.322f, 0.471f, 0.690f, 0.00f)},
+        };
+        hr = CreateShadowedRadialSprite(context_.Get(),
+                                        96.0f,
+                                        puffShStops,
+                                        3U,
+                                        2.5f,
+                                        42.0f,
+                                        puffStops,
+                                        5U,
+                                        lensPuffSprite_);
         if (FAILED(hr))
             return hr;
     }
     else
     {
-        // Preserved Y2K Palettes: 4 Glowing 6-Branch Crystals
-        for (std::uint32_t i = 0; i < 4U; ++i)
+        // Sakura Blossom: 3 full-scale sculpted Somei-Yoshino poses + soft-feathered Pose 3 for far/sweep petals
+        for (std::uint32_t i = 0; i < 3U; ++i)
         {
             crystalSprites_[i].Reset();
-            const HRESULT hr = CreateGlowingCrystalSprite(
-                factory_.Get(),
-                context_.Get(),
-                spec.crystalGlow[i],
-                spec.crystalGlow[(i + 1U) % 4U],
-                i,
-                crystalSprites_[i]);
+            const HRESULT hr = CreateSomeiSakuraPetalSprite(
+                factory_.Get(), context_.Get(), i, crystalSprites_[i]);
             if (FAILED(hr))
                 return hr;
         }
+        crystalSprites_[3] = crystalSprites_[0];
 
-        // 4 Dreamy Optical Bokeh Orbs
-        for (std::uint32_t i = 0; i < 4U; ++i)
-        {
-            bokehSprites_[i].Reset();
-            const RgbaColor         &c        = spec.bokehOrb[i];
-            const D2D1_GRADIENT_STOP stops[4] = {
-                {0.00f, D2D1::ColorF(c.r, c.g, c.b, 0.13f)},
-                {0.48f, D2D1::ColorF(c.r, c.g, c.b, 0.09f)},
-                {0.78f, D2D1::ColorF(c.r, c.g, c.b, 0.04f)},
-                {1.00f, D2D1::ColorF(c.r, c.g, c.b, 0.0f)},
-            };
-            const HRESULT hr = CreateRadialSprite(
-                context_.Get(), 96.0f, stops, 4U, bokehSprites_[i]);
-            if (FAILED(hr))
-                return hr;
-        }
-
-        // 2 Crisp Fine Snow Fluffs
-        for (std::uint32_t i = 0; i < 2U; ++i)
-        {
-            fluffSprites_[i].Reset();
-            const RgbaColor         &g        = spec.fluffGlow[i];
-            const D2D1_GRADIENT_STOP stops[4] = {
-                {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f)},
-                {0.34f,
-                 D2D1::ColorF(0.85f + g.r * 0.15f,
-                              0.90f + g.g * 0.10f,
-                              1.0f,
-                              0.62f)},
-                {0.68f, D2D1::ColorF(g.r, g.g, g.b, 0.22f)},
-                {1.00f, D2D1::ColorF(g.r, g.g, g.b, 0.0f)},
-            };
-            const HRESULT hr = CreateRadialSprite(
-                context_.Get(), 48.0f, stops, 4U, fluffSprites_[i]);
-            if (FAILED(hr))
-                return hr;
-        }
-
-        glintSprite_.Reset();
-        const HRESULT glintHr = CreateStarGlintSprite(
-            factory_.Get(), context_.Get(), spec.crystalGlow[0], glintSprite_);
-        if (FAILED(glintHr))
-            return glintHr;
+        flockSprites_[0].Reset();
+        const HRESULT hr = CreateSomeiSakuraPetalSprite(
+            factory_.Get(), context_.Get(), 3U, flockSprites_[0]);
+        if (FAILED(hr))
+            return hr;
     }
 
     grainDotSprite_.Reset();
+    const D2D1_COLOR_F grainOuter =
+        (twilight && lightBackdrop)
+            ? D2D1::ColorF(0.360f, 0.520f, 0.760f, 0.0f)
+            : D2D1::ColorF(spec.sandHalo.r, spec.sandHalo.g, spec.sandHalo.b, 0.0f);
+    const D2D1_COLOR_F grainMid =
+        (twilight && lightBackdrop)
+            ? D2D1::ColorF(0.604f, 0.729f, 0.878f, 0.90f)
+            : D2D1::ColorF(spec.sandBase.r, spec.sandBase.g, spec.sandBase.b, 0.85f);
     const D2D1_GRADIENT_STOP grainStops[3] = {
         {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f)},
-        {0.65f,
-         D2D1::ColorF(spec.sandBase.r, spec.sandBase.g, spec.sandBase.b, 0.85f)},
-        {1.00f,
-         D2D1::ColorF(spec.sandHalo.r, spec.sandHalo.g, spec.sandHalo.b, 0.0f)},
+        {0.65f, grainMid},
+        {1.00f, grainOuter},
     };
     const HRESULT hr = CreateRadialSprite(
         context_.Get(), 16.0f, grainStops, 3U, grainDotSprite_);
     if (FAILED(hr))
         return hr;
 
-    cachedPalette_      = palette;
-    spritesReady_       = true;
+    cachedPalette_       = palette;
+    cachedLightBackdrop_ = lightBackdrop;
+    spritesReady_        = true;
     return S_OK;
 }
 
-HRESULT DreamySnowRenderer::EnsureSnowDriftBrushes(DreamyPalette palette)
+HRESULT DreamySnowRenderer::EnsureSnowDriftBrushes(DreamyPalette palette,
+                                                   bool          lightBackdrop)
 {
     if (!snowCrestStroke_ && factory_)
     {
@@ -1210,20 +1404,18 @@ HRESULT DreamySnowRenderer::EnsureSnowDriftBrushes(DreamyPalette palette)
     }
 
     if (snowBrushesReady_ && snowBrushPalette_ == palette &&
-        snowFillBrush_ && snowCrestBrush_)
+        snowBrushLightBackdrop_ == lightBackdrop && snowFillBrush_ &&
+        snowCrestBrush_ && snowShadowOuterBrush_ && snowShadowInnerBrush_)
     {
         return S_OK;
     }
 
-    const DreamyPaletteSpec spec = getDreamyPaletteSpec(palette);
-    const D2D1_COLOR_F topCol = D2D1::ColorF(spec.snowDriftTop.r,
-                                             spec.snowDriftTop.g,
-                                             spec.snowDriftTop.b,
-                                             spec.snowDriftTop.a);
-    const D2D1_COLOR_F botCol = D2D1::ColorF(spec.snowDriftBottom.r,
-                                             spec.snowDriftBottom.g,
-                                             spec.snowDriftBottom.b,
-                                             spec.snowDriftBottom.a);
+    const DreamySnowDriftStyle drift =
+        getDreamySnowDriftStyle(palette, lightBackdrop);
+    const D2D1_COLOR_F topCol = D2D1::ColorF(
+        drift.top.r, drift.top.g, drift.top.b, drift.top.a);
+    const D2D1_COLOR_F botCol = D2D1::ColorF(
+        drift.bottom.r, drift.bottom.g, drift.bottom.b, drift.bottom.a);
 
     const D2D1_GRADIENT_STOP stops[2] = {
         {0.0f, topCol},
@@ -1247,16 +1439,34 @@ HRESULT DreamySnowRenderer::EnsureSnowDriftBrushes(DreamyPalette palette)
 
     snowCrestBrush_.Reset();
     hr = context_->CreateSolidColorBrush(
-        D2D1::ColorF(spec.snowDriftCrest.r,
-                     spec.snowDriftCrest.g,
-                     spec.snowDriftCrest.b,
-                     spec.snowDriftCrest.a),
+        D2D1::ColorF(drift.crest.r, drift.crest.g, drift.crest.b, drift.crest.a),
         snowCrestBrush_.GetAddressOf());
     if (FAILED(hr))
         return hr;
 
-    snowBrushPalette_ = palette;
-    snowBrushesReady_ = true;
+    snowShadowOuterBrush_.Reset();
+    hr = context_->CreateSolidColorBrush(
+        D2D1::ColorF(drift.shadow.r,
+                     drift.shadow.g,
+                     drift.shadow.b,
+                     drift.shadow.a * 0.32f),
+        snowShadowOuterBrush_.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    snowShadowInnerBrush_.Reset();
+    hr = context_->CreateSolidColorBrush(
+        D2D1::ColorF(drift.shadow.r,
+                     drift.shadow.g,
+                     drift.shadow.b,
+                     drift.shadow.a * 0.65f),
+        snowShadowInnerBrush_.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    snowBrushPalette_       = palette;
+    snowBrushLightBackdrop_ = lightBackdrop;
+    snowBrushesReady_       = true;
     return S_OK;
 }
 
@@ -1266,8 +1476,23 @@ void DreamySnowRenderer::DrawSnowVectorMesh(
     if (!mesh.fillGeometry || !snowFillBrush_)
         return;
 
-    context_->SetTransform(D2D1::Matrix3x2F::Identity());
     context_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (mesh.crestGeometry && snowShadowOuterBrush_ && snowShadowInnerBrush_)
+    {
+        const float outerWidth = snowBrushLightBackdrop_ ? 7.0f : 5.5f;
+        const float innerWidth = snowBrushLightBackdrop_ ? 3.4f : 2.6f;
+        context_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -0.8f));
+        context_->DrawGeometry(mesh.crestGeometry.Get(),
+                               snowShadowOuterBrush_.Get(),
+                               outerWidth,
+                               snowCrestStroke_.Get());
+        context_->DrawGeometry(mesh.crestGeometry.Get(),
+                               snowShadowInnerBrush_.Get(),
+                               innerWidth,
+                               snowCrestStroke_.Get());
+    }
+
+    context_->SetTransform(D2D1::Matrix3x2F::Identity());
     snowFillBrush_->SetStartPoint(D2D1::Point2F(0.0f, mesh.minY));
     snowFillBrush_->SetEndPoint(
         D2D1::Point2F(0.0f, std::max(mesh.minY + 2.0f, mesh.maxY)));
@@ -1276,7 +1501,7 @@ void DreamySnowRenderer::DrawSnowVectorMesh(
     {
         context_->DrawGeometry(mesh.crestGeometry.Get(),
                                snowCrestBrush_.Get(),
-                               1.15f,
+                               1.25f,
                                snowCrestStroke_.Get());
     }
 }
@@ -1540,7 +1765,7 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         return hr;
     }
 
-    hr = EnsurePaletteResources(frame.palette);
+    hr = EnsurePaletteResources(frame.palette, frame.useLightBackdropContrast);
     if (FAILED(hr))
     {
         if (IsDeviceLost(hr))
@@ -1548,7 +1773,7 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         return hr;
     }
 
-    hr = EnsureSnowDriftBrushes(frame.palette);
+    hr = EnsureSnowDriftBrushes(frame.palette, frame.useLightBackdropContrast);
     if (FAILED(hr))
     {
         if (IsDeviceLost(hr))
@@ -1589,25 +1814,11 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
 
     const bool twilight = (frame.palette == DreamyPalette::twilightSnowscape);
 
-    // Draw distant bokeh by sprite variant.
-    if (!twilight)
-    {
-        for (std::size_t variant = 0; variant < bokehSprites_.size(); ++variant)
-        {
-            for (const DreamyBokehInstance &b : frame.bokeh)
-            {
-                if (b.colorIndex % bokehSprites_.size() == variant)
-                    QueueAxisAlignedSprite(b.center, b.radius, b.opacity);
-            }
-            FlushAxisAlignedBatch(bokehSprites_[variant].Get());
-        }
-    }
-
     if (twilight)
     {
         for (const DreamyFluffInstance &f : frame.fluffs)
         {
-            if (f.isStarDust)
+            if (f.isStarDust && f.center.y + f.radius * 2.1f > 0.0f)
                 QueueAxisAlignedSprite(f.center, f.radius * 2.1f, f.opacity);
         }
         FlushAxisAlignedBatch(starGrainSprite_.Get());
@@ -1616,8 +1827,10 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         {
             if (f.isStarDust)
                 continue;
+            const float rad = f.radius * 1.95f;
+            if (f.center.y + rad * 1.5f <= 0.0f)
+                continue;
             ID2D1Bitmap        *sp       = flockSprites_[f.variant % 3U].Get();
-            const float         rad      = f.radius * 1.95f;
             const float         angleDeg = f.angleRadians * 57.2957795f;
             const D2D1_POINT_2F pt       = D2D1::Point2F(f.center.x, f.center.y);
             context_->SetTransform(
@@ -1638,82 +1851,126 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         }
         context_->SetTransform(D2D1::Matrix3x2F::Identity());
         FlushAxisAlignedBatch(flockFlashSprite_.Get());
+
+        for (const DreamyCrystalInstance &c : frame.crystals)
+        {
+            const float drawRad = c.radius * (64.0f / 42.0f);
+            if (c.center.y + drawRad * 1.12f <= 0.0f)
+                continue;
+            ID2D1Bitmap        *sp       = crystalSprites_[c.variant % 2U].Get();
+            const float         angleDeg = c.angleRadians * 57.2957795f;
+            const D2D1_POINT_2F pt       = D2D1::Point2F(c.center.x, c.center.y);
+            context_->SetTransform(
+                D2D1::Matrix3x2F::Scale(c.tiltScale, c.tiltScaleY, pt) *
+                D2D1::Matrix3x2F::Rotation(angleDeg, pt));
+            const D2D1_RECT_F rc = D2D1::RectF(c.center.x - drawRad,
+                                               c.center.y - drawRad,
+                                               c.center.x + drawRad,
+                                               c.center.y + drawRad);
+            context_->DrawBitmap(
+                sp, rc, c.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+
+            if (c.shimmerStrength > 0.04f)
+            {
+                ID2D1Bitmap      *shimmerSp = crystalShimmerSprites_[c.variant % 2U].Get();
+                const float       sRad      = drawRad * 1.08f;
+                const D2D1_RECT_F sRc       = D2D1::RectF(c.center.x - sRad,
+                                                          c.center.y - sRad,
+                                                          c.center.x + sRad,
+                                                          c.center.y + sRad);
+                context_->DrawBitmap(shimmerSp,
+                                     sRc,
+                                     std::min(1.0f, c.shimmerStrength * 0.98f),
+                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        }
+
+        if (lensPuffSprite_)
+        {
+            for (const DreamyBokehInstance &b : frame.bokeh)
+            {
+                if (b.center.y + b.radius * 1.3f <= 0.0f)
+                    continue;
+                const float         angleDeg = b.angleRadians * 57.2957795f;
+                const D2D1_POINT_2F pt       = D2D1::Point2F(b.center.x, b.center.y);
+                context_->SetTransform(
+                    D2D1::Matrix3x2F::Scale(1.22f, 0.88f, pt) *
+                    D2D1::Matrix3x2F::Rotation(angleDeg, pt));
+                const D2D1_RECT_F rc = D2D1::RectF(b.center.x - b.radius,
+                                                   b.center.y - b.radius,
+                                                   b.center.x + b.radius,
+                                                   b.center.y + b.radius);
+                context_->DrawBitmap(lensPuffSprite_.Get(),
+                                     rc,
+                                     b.opacity,
+                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        }
+        context_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
     else
     {
-        for (std::size_t variant = 0; variant < fluffSprites_.size(); ++variant)
-        {
-            for (const DreamyFluffInstance &f : frame.fluffs)
-            {
-                if (f.variant % fluffSprites_.size() == variant)
-                    QueueAxisAlignedSprite(f.center, f.radius * 1.95f, f.opacity);
-            }
-            FlushAxisAlignedBatch(fluffSprites_[variant].Get());
-        }
-
+        // Sakura Blossom: 100% pure 3-layer cherry blossom petals + near-lens petal sweeps (zero dots!)
         for (const DreamyFluffInstance &f : frame.fluffs)
         {
-            if (f.glintStrength > 0.05f)
-            {
-                QueueAxisAlignedSprite(f.center, f.radius * 2.6f,
-                                       f.glintStrength * 0.92f);
-            }
+            const float rad = f.radius;
+            if (f.center.y + rad * 1.1f <= 0.0f)
+                continue;
+            ID2D1Bitmap *sp = f.isStarDust
+                                  ? flockSprites_[0].Get()
+                                  : crystalSprites_[f.variant % 3U].Get();
+            const float         angleDeg = f.angleRadians * 57.2957795f;
+            const D2D1_POINT_2F pt       = D2D1::Point2F(f.center.x, f.center.y);
+            context_->SetTransform(
+                D2D1::Matrix3x2F::Scale(f.stretchX, f.squashY, pt) *
+                D2D1::Matrix3x2F::Rotation(angleDeg, pt));
+            const D2D1_RECT_F rc = D2D1::RectF(f.center.x - rad,
+                                               f.center.y - rad,
+                                               f.center.x + rad,
+                                               f.center.y + rad);
+            context_->DrawBitmap(
+                sp, rc, f.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
-        FlushAxisAlignedBatch(glintSprite_.Get());
-    }
 
-    // 4. Near Layer: Mode-A Pearlescent Blossom Crystals (or Y2K Crystals) with 3D Leaf Flutter
-    for (const DreamyCrystalInstance &c : frame.crystals)
-    {
-        ID2D1Bitmap *sp =
-            crystalSprites_[c.variant % (twilight ? 2U : 4U)].Get();
-        const float         angleDeg = c.angleRadians * 57.2957795f;
-        const float         drawRad  = c.radius * (64.0f / 42.0f);
-        const D2D1_POINT_2F pt       = D2D1::Point2F(c.center.x, c.center.y);
-        context_->SetTransform(D2D1::Matrix3x2F::Scale(c.tiltScale, 1.0f, pt) *
-                               D2D1::Matrix3x2F::Rotation(angleDeg, pt));
-        const D2D1_RECT_F rc = D2D1::RectF(c.center.x - drawRad,
-                                           c.center.y - drawRad,
-                                           c.center.x + drawRad,
-                                           c.center.y + drawRad);
-        context_->DrawBitmap(
-            sp, rc, c.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-
-        if (twilight && c.shimmerStrength > 0.04f)
+        for (const DreamyCrystalInstance &c : frame.crystals)
         {
-            ID2D1Bitmap *shimmerSp = crystalShimmerSprites_[c.variant % 2U].Get();
-            const float  sRad      = drawRad * 1.08f;
-            const D2D1_RECT_F sRc  = D2D1::RectF(c.center.x - sRad,
-                                                 c.center.y - sRad,
-                                                 c.center.x + sRad,
-                                                 c.center.y + sRad);
-            context_->DrawBitmap(shimmerSp,
-                                 sRc,
-                                 std::min(1.0f, c.shimmerStrength * 0.98f),
-                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            const float drawRad = c.radius;
+            if (c.center.y + drawRad * 1.1f <= 0.0f)
+                continue;
+            ID2D1Bitmap        *sp       = crystalSprites_[c.variant % 3U].Get();
+            const float         angleDeg = c.angleRadians * 57.2957795f;
+            const D2D1_POINT_2F pt       = D2D1::Point2F(c.center.x, c.center.y);
+            context_->SetTransform(
+                D2D1::Matrix3x2F::Scale(c.tiltScale, c.tiltScaleY, pt) *
+                D2D1::Matrix3x2F::Rotation(angleDeg, pt));
+            const D2D1_RECT_F rc = D2D1::RectF(c.center.x - drawRad,
+                                               c.center.y - drawRad,
+                                               c.center.x + drawRad,
+                                               c.center.y + drawRad);
+            context_->DrawBitmap(
+                sp, rc, c.opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
-    }
 
-    // 4.5. Near-Camera Fast Out-of-Focus Milky Snow Puffs (Twilight foreground parallax!)
-    if (twilight && lensPuffSprite_)
-    {
         for (const DreamyBokehInstance &b : frame.bokeh)
         {
+            if (b.center.y + b.radius * 1.25f <= 0.0f)
+                continue;
             const float         angleDeg = b.angleRadians * 57.2957795f;
             const D2D1_POINT_2F pt       = D2D1::Point2F(b.center.x, b.center.y);
-            context_->SetTransform(D2D1::Matrix3x2F::Scale(1.22f, 0.88f, pt) *
-                                   D2D1::Matrix3x2F::Rotation(angleDeg, pt));
+            context_->SetTransform(
+                D2D1::Matrix3x2F::Scale(b.aspectX, b.aspectY, pt) *
+                D2D1::Matrix3x2F::Rotation(angleDeg, pt));
             const D2D1_RECT_F rc = D2D1::RectF(b.center.x - b.radius,
                                                b.center.y - b.radius,
                                                b.center.x + b.radius,
                                                b.center.y + b.radius);
-            context_->DrawBitmap(lensPuffSprite_.Get(),
+            context_->DrawBitmap(flockSprites_[0].Get(),
                                  rc,
                                  b.opacity,
                                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
+        context_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
-    context_->SetTransform(D2D1::Matrix3x2F::Identity());
 
     if (hasWindowMask)
         context_->PopLayer();
@@ -1738,7 +1995,7 @@ HRESULT DreamySnowRenderer::Render(HWND                     window,
         if (a.isMist)
             QueueAxisAlignedSprite(a.center, a.radius, a.opacity);
     }
-    FlushAxisAlignedBatch(fluffSprites_[0].Get());
+    FlushAxisAlignedBatch(flockSprites_[0].Get());
 
     for (const DreamyAvalancheInstance &a : frame.avalanche)
     {
@@ -1787,18 +2044,15 @@ void DreamySnowRenderer::DiscardDeviceResources() noexcept
         sp.Reset();
     for (auto &sp : flockSprites_)
         sp.Reset();
-    for (auto &sp : bokehSprites_)
-        sp.Reset();
-    for (auto &sp : fluffSprites_)
-        sp.Reset();
     starGrainSprite_.Reset();
     flockFlashSprite_.Reset();
     lensPuffSprite_.Reset();
-    glintSprite_.Reset();
     grainDotSprite_.Reset();
     debugBrush_.Reset();
     snowFillBrush_.Reset();
     snowCrestBrush_.Reset();
+    snowShadowOuterBrush_.Reset();
+    snowShadowInnerBrush_.Reset();
     snowBrushesReady_ = false;
     bottomSnowMesh_   = {};
     roofLayers_.clear();

@@ -34,6 +34,7 @@ enum class CharacterTriggerEvent : std::uint8_t
     themeSwitched,
     pauseToggled,
     paletteChanged,
+    backdropModeChanged,
     frontSnowToggled,
     pointerInteractionToggled,
     accumulationToggled,

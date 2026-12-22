@@ -7,16 +7,38 @@ namespace yuki
 
 enum class DreamyPalette : std::uint8_t
 {
-    twilightSnowscape = 0, // 暮色漫雪 + A款珠光羽晶 (新默认)
-    y2kDreamy         = 1, // 冰蓝粉紫千禧梦幻 (保留)
-    pureIce           = 2, // 清透纯冰蓝白 (保留)
-    warmGlow          = 3, // 冬日暖金柔光 (保留)
+    twilightSnowscape = 0, // 暮色漫雪 · 写实冬夜羽晶 (默认)
+    sakuraBlossom     = 1, // 春樱吹雪 · 染井吉野落樱
 };
+
+enum class DreamyBackdropMode : std::uint8_t
+{
+    autoDetect    = 0,
+    darkBackdrop  = 1,
+    lightBackdrop = 2,
+};
+
+[[nodiscard]] constexpr bool resolveLightBackdrop(
+    DreamyBackdropMode mode,
+    bool               detectedLightBackdrop) noexcept
+{
+    switch (mode)
+    {
+    case DreamyBackdropMode::lightBackdrop:
+        return true;
+    case DreamyBackdropMode::darkBackdrop:
+        return false;
+    case DreamyBackdropMode::autoDetect:
+    default:
+        return detectedLightBackdrop;
+    }
+}
 
 struct DreamySnowConfig
 {
-    DreamyPalette palette                   = DreamyPalette::twilightSnowscape;
-    float         densityScale              = 1.0f;  // 0.0 .. 2.5
+    DreamyPalette      palette                   = DreamyPalette::twilightSnowscape;
+    DreamyBackdropMode backdropMode              = DreamyBackdropMode::autoDetect;
+    float              densityScale              = 1.0f;  // 0.0 .. 2.5
     float         fallSpeedScale            = 1.0f;  // 0.25 .. 2.5
     float         windStrength              = 0.0f;  // -2.0 .. 2.0
     float         maxPileHeightDip          = 20.0f; // 8.0 .. 56.0 DIP comfortable cap

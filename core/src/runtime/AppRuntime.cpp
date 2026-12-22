@@ -184,6 +184,8 @@ void AppRuntime::buildRenderFrame(DisplayId          displayId,
                                   bool               showDebugOverlay) const
 {
     engine_.buildRenderFrame(displayId, outFrame);
+    outFrame.useLightBackdropContrast = resolveLightBackdrop(
+        liveSettings_.snow.backdropMode, detectedLightBackdrop_);
     outFrame.showDisplayDebugOverlay = showDebugOverlay;
 }
 

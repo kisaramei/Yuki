@@ -132,21 +132,39 @@ void TrayAndPowerMonitor::showContextMenu(
                 L"风格 · 暮色漫雪 (默认)");
     AppendMenuW(hMenu,
                 MF_STRING |
-                    (s.palette == yuki::DreamyPalette::y2kDreamy ? MF_CHECKED
-                                                                 : 0),
-                IDM_TRAY_PALETTE_Y2K,
-                L"风格 · 千禧粉紫");
-    AppendMenuW(hMenu,
-                MF_STRING |
-                    (s.palette == yuki::DreamyPalette::pureIce ? MF_CHECKED : 0),
-                IDM_TRAY_PALETTE_ICE,
-                L"风格 · 清透纯冰");
-    AppendMenuW(hMenu,
-                MF_STRING |
-                    (s.palette == yuki::DreamyPalette::warmGlow ? MF_CHECKED
-                                                                : 0),
-                IDM_TRAY_PALETTE_WARM,
-                L"风格 · 暖金街灯");
+                    (s.palette == yuki::DreamyPalette::sakuraBlossom
+                         ? MF_CHECKED
+                         : 0),
+                IDM_TRAY_PALETTE_SAKURA,
+                L"风格 · 春樱吹雪");
+    if (const HMENU backdropMenu = CreatePopupMenu())
+    {
+        AppendMenuW(backdropMenu,
+                    MF_STRING |
+                        (s.backdropMode == yuki::DreamyBackdropMode::autoDetect
+                             ? MF_CHECKED
+                             : 0),
+                    IDM_TRAY_BACKDROP_AUTO,
+                    L"自动识别壁纸明暗 (默认)");
+        AppendMenuW(backdropMenu,
+                    MF_STRING |
+                        (s.backdropMode == yuki::DreamyBackdropMode::darkBackdrop
+                             ? MF_CHECKED
+                             : 0),
+                    IDM_TRAY_BACKDROP_DARK,
+                    L"深底珠光（轻柔双栖）");
+        AppendMenuW(backdropMenu,
+                    MF_STRING |
+                        (s.backdropMode == yuki::DreamyBackdropMode::lightBackdrop
+                             ? MF_CHECKED
+                             : 0),
+                    IDM_TRAY_BACKDROP_LIGHT,
+                    L"浅底冰晶（纯白高对比）");
+        AppendMenuW(hMenu,
+                    MF_POPUP,
+                    reinterpret_cast<UINT_PTR>(backdropMenu),
+                    L"底色适配");
+    }
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(hMenu,

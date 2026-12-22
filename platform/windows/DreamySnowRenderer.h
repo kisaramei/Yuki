@@ -52,8 +52,8 @@ class DreamySnowRenderer
                                   float dpiX,
                                   float dpiY);
     HRESULT BindBackBuffer(float dpiX, float dpiY);
-    HRESULT EnsurePaletteResources(DreamyPalette palette);
-    HRESULT EnsureSnowDriftBrushes(DreamyPalette palette);
+    HRESULT EnsurePaletteResources(DreamyPalette palette, bool lightBackdrop);
+    HRESULT EnsureSnowDriftBrushes(DreamyPalette palette, bool lightBackdrop);
     HRESULT UpdateBottomSnowMesh(const DreamySandBand &band);
     HRESULT UpdateWindowMaskGeometry(const Size              &logicalSize,
                                      const std::vector<Rect> &windowMasks);
@@ -79,20 +79,20 @@ class DreamySnowRenderer
     std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap>, 4> crystalSprites_{};
     std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap>, 2> crystalShimmerSprites_{};
     std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap>, 3> flockSprites_{};
-    std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap>, 4> bokehSprites_{};
-    std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap>, 2> fluffSprites_{};
     Microsoft::WRL::ComPtr<ID2D1Bitmap>                starGrainSprite_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap>                flockFlashSprite_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap>                lensPuffSprite_;
-    Microsoft::WRL::ComPtr<ID2D1Bitmap>                glintSprite_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap>                grainDotSprite_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>       debugBrush_;
 
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> snowFillBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>     snowCrestBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>     snowShadowOuterBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>     snowShadowInnerBrush_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle>         snowCrestStroke_;
-    DreamyPalette snowBrushPalette_ = DreamyPalette::twilightSnowscape;
-    bool          snowBrushesReady_ = false;
+    DreamyPalette snowBrushPalette_       = DreamyPalette::twilightSnowscape;
+    bool          snowBrushLightBackdrop_ = false;
+    bool          snowBrushesReady_       = false;
 
     SnowVectorMesh bottomSnowMesh_{};
     std::uint64_t  bottomSandRevision_   = 0;
@@ -123,8 +123,9 @@ class DreamySnowRenderer
     UINT                height_        = 0;
     float               dpiX_          = 96.0f;
     float               dpiY_          = 96.0f;
-    DreamyPalette       cachedPalette_ = DreamyPalette::y2kDreamy;
-    bool                spritesReady_  = false;
+    DreamyPalette       cachedPalette_       = DreamyPalette::sakuraBlossom;
+    bool                cachedLightBackdrop_ = false;
+    bool                spritesReady_        = false;
     DreamyRendererStats stats_{};
 };
 

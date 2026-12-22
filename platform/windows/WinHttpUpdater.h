@@ -12,7 +12,7 @@
 namespace yuki::windows
 {
 
-inline constexpr wchar_t kCurrentVersionWide[] = L"2.3.0";
+inline constexpr wchar_t kCurrentVersionWide[] = L"2.4.0";
 
 struct WideUpdateCheckResult
 {

@@ -305,8 +305,17 @@ D2D1_RECT_F ThemeConsoleWindow::CloseBtnRect() noexcept
 }
 D2D1_RECT_F ThemeConsoleWindow::SwatchCardRect(int index) noexcept
 {
-    const float left = 24.0f + static_cast<float>(index) * 162.0f;
-    return D2D1::RectF(left, 118.0f, left + 148.0f, 198.0f);
+    const float left = (index == 0) ? 24.0f : 350.0f;
+    return D2D1::RectF(left, 118.0f, left + 310.0f, 198.0f);
+}
+D2D1_RECT_F ThemeConsoleWindow::BackdropPillRect() noexcept
+{
+    return D2D1::RectF(494.0f, 87.0f, 660.0f, 111.0f);
+}
+D2D1_RECT_F ThemeConsoleWindow::BackdropSegmentRect(int index) noexcept
+{
+    const float left = 496.0f + static_cast<float>(index) * 54.0f;
+    return D2D1::RectF(left, 89.0f, left + 54.0f, 109.0f);
 }
 float ThemeConsoleWindow::SliderRowCenterY(int index) noexcept
 {
@@ -379,7 +388,15 @@ ThemeConsoleWindow::HitZone ThemeConsoleWindow::HitTestDip(
     if (PointInRect(pt, CheckUpdateBtnRect()))
         return HitZone::checkUpdateBtn;
 
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
+    {
+        if (PointInRect(pt, BackdropSegmentRect(i)))
+        {
+            return static_cast<HitZone>(static_cast<int>(HitZone::backdropAuto) +
+                                        i);
+        }
+    }
+    for (int i = 0; i < 2; ++i)
     {
         if (PointInRect(pt, SwatchCardRect(i)))
             return static_cast<HitZone>(static_cast<int>(HitZone::card0) + i);
@@ -504,14 +521,10 @@ void ThemeConsoleWindow::TriggerZoneAction(HitZone zone)
         return;
 
     case HitZone::card0:
-    case HitZone::card1:
-    case HitZone::card2:
-    case HitZone::card3: {
-        constexpr std::array<DreamyPalette, 4> kPalettes = {
+    case HitZone::card1: {
+        constexpr std::array<DreamyPalette, 2> kPalettes = {
             DreamyPalette::twilightSnowscape,
-            DreamyPalette::y2kDreamy,
-            DreamyPalette::pureIce,
-            DreamyPalette::warmGlow};
+            DreamyPalette::sakuraBlossom};
         const int idx =
             static_cast<int>(zone) - static_cast<int>(HitZone::card0);
         cfg.snow.palette = kPalettes[static_cast<std::size_t>(idx)];
@@ -519,6 +532,25 @@ void ThemeConsoleWindow::TriggerZoneAction(HitZone zone)
             callbacks_.onLivePreviewChanged();
         ShowReaction(presenter_.reactToEvent(
             yuki::CharacterTriggerEvent::paletteChanged, cfg, startupEnabled_));
+        break;
+    }
+
+    case HitZone::backdropAuto:
+    case HitZone::backdropDark:
+    case HitZone::backdropLight: {
+        constexpr std::array<DreamyBackdropMode, 3> kModes = {
+            DreamyBackdropMode::autoDetect,
+            DreamyBackdropMode::darkBackdrop,
+            DreamyBackdropMode::lightBackdrop};
+        const int idx =
+            static_cast<int>(zone) - static_cast<int>(HitZone::backdropAuto);
+        cfg.snow.backdropMode = kModes[static_cast<std::size_t>(idx)];
+        if (callbacks_.onLivePreviewChanged)
+            callbacks_.onLivePreviewChanged();
+        ShowReaction(presenter_.reactToEvent(
+            yuki::CharacterTriggerEvent::backdropModeChanged,
+            cfg,
+            startupEnabled_));
         break;
     }
 
@@ -1173,7 +1205,8 @@ D2D1_COLOR_F ThemeConsoleWindow::Hex(std::uint32_t rgb, float alpha) noexcept
 
 void ThemeConsoleWindow::DrawSwatchGradient(D2D1_RECT_F   stripRc,
                                             std::uint32_t cLeft,
-                                            std::uint32_t cRight)
+                                            std::uint32_t cRight,
+                                            DreamyPalette palette)
 {
     D2D1_GRADIENT_STOP stops[2]{};
     stops[0].position = 0.0f;
@@ -1200,6 +1233,52 @@ void ThemeConsoleWindow::DrawSwatchGradient(D2D1_RECT_F   stripRc,
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(stripRc, 6.5f, 6.5f),
                                         grad.Get());
 
+    const float sw = stripRc.right - stripRc.left;
+    const float sh = stripRc.bottom - stripRc.top;
+
+    if (palette == DreamyPalette::sakuraBlossom)
+    {
+        // Panoramic sakura banner: 5 tilted two-tone sakura petals + subtle blush blossom-blanket strip
+        struct PetalSpot
+        {
+            float rx;
+            float ry;
+            float deg;
+            float scale;
+            bool  bright;
+        };
+        constexpr std::array<PetalSpot, 5> kBannerPetals = {
+            {{0.14f, 0.38f, -28.0f, 1.05f, true},
+             {0.31f, 0.62f, 22.0f, 0.88f, false},
+             {0.51f, 0.32f, -15.0f, 1.15f, true},
+             {0.71f, 0.54f, 34.0f, 0.96f, false},
+             {0.87f, 0.35f, -38.0f, 0.82f, true}}};
+        for (const PetalSpot &p : kBannerPetals)
+        {
+            const float px = stripRc.left + sw * p.rx;
+            const float py = stripRc.top + sh * p.ry;
+            renderTarget_->SetTransform(
+                D2D1::Matrix3x2F::Rotation(p.deg, D2D1::Point2F(px, py)));
+            brush_->SetColor(Hex(p.bright ? 0xFFE6F0 : 0xFFAEC8, 0.94f));
+            renderTarget_->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(px, py),
+                              3.6f * p.scale,
+                              6.0f * p.scale),
+                brush_.Get());
+        }
+        renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
+        brush_->SetColor(Hex(0xFFD6E5, 0.52f));
+        renderTarget_->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(stripRc.left + 8.0f, stripRc.bottom - 5.5f,
+                            stripRc.right - 8.0f, stripRc.bottom - 1.5f),
+                2.0f,
+                2.0f),
+            brush_.Get());
+        return;
+    }
+
+    // Panoramic twilight snow banner: multi-depth snow dots + miniature 6-arm white feather crystal + bottom drift
     struct Dot
     {
         float rx;
@@ -1207,13 +1286,12 @@ void ThemeConsoleWindow::DrawSwatchGradient(D2D1_RECT_F   stripRc,
         float r;
         float a;
     };
-    constexpr std::array<Dot, 5> kDots = {{{0.12f, 0.34f, 1.8f, 0.90f},
-                                           {0.34f, 0.72f, 1.1f, 0.60f},
-                                           {0.50f, 0.28f, 1.2f, 0.72f},
-                                           {0.70f, 0.65f, 2.3f, 0.95f},
-                                           {0.88f, 0.38f, 1.3f, 0.78f}}};
-    const float sw = stripRc.right - stripRc.left;
-    const float sh = stripRc.bottom - stripRc.top;
+    constexpr std::array<Dot, 6> kDots = {{{0.11f, 0.34f, 1.9f, 0.90f},
+                                           {0.26f, 0.68f, 1.2f, 0.62f},
+                                           {0.42f, 0.28f, 1.4f, 0.78f},
+                                           {0.58f, 0.62f, 2.2f, 0.94f},
+                                           {0.72f, 0.32f, 1.3f, 0.72f},
+                                           {0.91f, 0.56f, 1.6f, 0.80f}}};
     for (const Dot &d : kDots)
     {
         brush_->SetColor(Hex(0xFFFFFF, d.a));
@@ -1224,6 +1302,27 @@ void ThemeConsoleWindow::DrawSwatchGradient(D2D1_RECT_F   stripRc,
                 d.r),
             brush_.Get());
     }
+    const D2D1_POINT_2F cr =
+        D2D1::Point2F(stripRc.left + sw * 0.82f, stripRc.top + sh * 0.44f);
+    brush_->SetColor(Hex(0xEEF6FF, 0.92f));
+    for (int i = 0; i < 3; ++i)
+    {
+        const float a  = static_cast<float>(i) * 1.04719755f;
+        const float dx = std::cos(a) * 6.5f;
+        const float dy = std::sin(a) * 6.5f;
+        renderTarget_->DrawLine(D2D1::Point2F(cr.x - dx, cr.y - dy),
+                                D2D1::Point2F(cr.x + dx, cr.y + dy),
+                                brush_.Get(),
+                                1.2f);
+    }
+    brush_->SetColor(Hex(0xE8F2FC, 0.48f));
+    renderTarget_->FillRoundedRectangle(
+        D2D1::RoundedRect(
+            D2D1::RectF(stripRc.left + 8.0f, stripRc.bottom - 5.5f,
+                        stripRc.right - 8.0f, stripRc.bottom - 1.5f),
+            2.0f,
+            2.0f),
+        brush_.Get());
 }
 
 void ThemeConsoleWindow::DrawCheckmark(D2D1_POINT_2F center,
@@ -1372,7 +1471,7 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                              titleRc,
                              brush_.Get());
 
-    std::wstring subtitle = L"v2.3 · ";
+    std::wstring subtitle = L"v2.4 · ";
     if (cfg.paused)
     {
         subtitle += L"茶歇待机中（飘雪已暂停）";
@@ -1511,48 +1610,109 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                             brush_.Get(),
                             1.0f);
 
-    // 2. Snow Style Swatch Cards
+    // 2. Style Swatch Cards (2 Wide Flagship Themes)
     brush_->SetColor(txtPrimary);
-    const wchar_t *secStyle = L"雪景风格";
+    const wchar_t *secStyle = L"飘落风格";
     renderTarget_->DrawTextW(secStyle,
                              static_cast<UINT32>(std::wcslen(secStyle)),
                              fmtSection_.Get(),
                              D2D1::RectF(24.0f, 89.0f, 200.0f, 111.0f),
                              brush_.Get());
 
-    const wchar_t *palDesc = L"珠光羽晶";
-    if (cfg.snow.palette == DreamyPalette::y2kDreamy)
-        palDesc = L"梦核散景";
-    else if (cfg.snow.palette == DreamyPalette::pureIce)
-        palDesc = L"极简纯冰";
-    else if (cfg.snow.palette == DreamyPalette::warmGlow)
-        palDesc = L"冬夜暖光";
+    const bool detectedLight =
+        callbacks_.queryDetectedLightBackdrop &&
+        callbacks_.queryDetectedLightBackdrop();
+    const wchar_t *backdropStatus = L"底色 · 自动(深)";
+    switch (cfg.snow.backdropMode)
+    {
+    case DreamyBackdropMode::lightBackdrop:
+        backdropStatus = L"底色 · 浅底冰晶";
+        break;
+    case DreamyBackdropMode::darkBackdrop:
+        backdropStatus = L"底色 · 深底珠光";
+        break;
+    case DreamyBackdropMode::autoDetect:
+    default:
+        backdropStatus = detectedLight ? L"底色 · 自动(浅)" : L"底色 · 自动(深)";
+        break;
+    }
     brush_->SetColor(txtMuted);
-    renderTarget_->DrawTextW(palDesc,
-                             static_cast<UINT32>(std::wcslen(palDesc)),
+    renderTarget_->DrawTextW(backdropStatus,
+                             static_cast<UINT32>(std::wcslen(backdropStatus)),
                              fmtValueRight_.Get(),
-                             D2D1::RectF(480.0f, 89.0f, 658.0f, 111.0f),
+                             D2D1::RectF(330.0f, 89.0f, 486.0f, 111.0f),
                              brush_.Get());
+
+    const D2D1_RECT_F backdropPill = BackdropPillRect();
+    brush_->SetColor(sliderPill);
+    renderTarget_->FillRoundedRectangle(
+        D2D1::RoundedRect(backdropPill, 12.0f, 12.0f), brush_.Get());
+    brush_->SetColor(borderOuter);
+    renderTarget_->DrawRoundedRectangle(
+        D2D1::RoundedRect(backdropPill, 12.0f, 12.0f), brush_.Get(), 1.0f);
+
+    constexpr std::array<const wchar_t *, 3> kBackdropLabels = {
+        L"自动", L"深底", L"浅底"};
+    constexpr std::array<DreamyBackdropMode, 3> kBackdropModes = {
+        DreamyBackdropMode::autoDetect,
+        DreamyBackdropMode::darkBackdrop,
+        DreamyBackdropMode::lightBackdrop};
+    for (int i = 0; i < 3; ++i)
+    {
+        const D2D1_RECT_F segRc = BackdropSegmentRect(i);
+        const bool        active =
+            cfg.snow.backdropMode == kBackdropModes[static_cast<std::size_t>(i)];
+        const HitZone segZone =
+            static_cast<HitZone>(static_cast<int>(HitZone::backdropAuto) + i);
+        const bool hovered = hoverZone_ == segZone;
+        if (active)
+        {
+            brush_->SetColor(mintAccent);
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(segRc, 10.0f, 10.0f), brush_.Get());
+        }
+        else if (hovered)
+        {
+            brush_->SetColor(light ? Hex(0xE3DBD0) : Hex(0x232D3B));
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(segRc, 10.0f, 10.0f), brush_.Get());
+        }
+        brush_->SetColor(
+            active ? (light ? Hex(0xFFFFFF) : Hex(0x10201C)) : txtMuted);
+        const wchar_t *segText = kBackdropLabels[static_cast<std::size_t>(i)];
+        renderTarget_->DrawTextW(segText,
+                                 static_cast<UINT32>(std::wcslen(segText)),
+                                 fmtMicroCenter_.Get(),
+                                 segRc,
+                                 brush_.Get());
+    }
 
     struct SwatchSpec
     {
         DreamyPalette  pal;
         const wchar_t *name;
+        const wchar_t *tag;
         std::uint32_t  c0;
         std::uint32_t  c1;
     };
-    constexpr std::array<SwatchSpec, 4> kSwatches = {
-        {{DreamyPalette::twilightSnowscape, L"暮色漫雪", 0x30494B, 0x6F8F8C},
-         {DreamyPalette::y2kDreamy, L"千禧粉紫", 0x4E3E55, 0x9E80A2},
-         {DreamyPalette::pureIce, L"清透纯冰", 0x3E5565, 0x90AEBE},
-         {DreamyPalette::warmGlow, L"暖金街灯", 0x564433, 0xB69567}}};
+    constexpr std::array<SwatchSpec, 2> kSwatches = {
+        {{DreamyPalette::twilightSnowscape,
+          L"暮色漫雪",
+          L"四层冬雪 · 珠光羽晶",
+          0x263B40,
+          0x5E8285},
+         {DreamyPalette::sakuraBlossom,
+          L"春樱吹雪",
+          L"三层花雨 · 染井落樱",
+          0x3E2B3D,
+          0xC888A6}}};
 
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 2; ++i)
     {
         const D2D1_RECT_F cardRc = SwatchCardRect(i);
-        const bool        active =
-            cfg.snow.palette == kSwatches[static_cast<std::size_t>(i)].pal;
-        const HitZone cardZone =
+        const auto       &swSpec = kSwatches[static_cast<std::size_t>(i)];
+        const bool        active = cfg.snow.palette == swSpec.pal;
+        const HitZone     cardZone =
             static_cast<HitZone>(static_cast<int>(HitZone::card0) + i);
         const bool hovered = hoverZone_ == cardZone;
 
@@ -1570,9 +1730,7 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                                                 cardRc.top + 5.0f,
                                                 cardRc.right - 5.0f,
                                                 cardRc.top + 46.0f);
-        DrawSwatchGradient(stripRc,
-                           kSwatches[static_cast<std::size_t>(i)].c0,
-                           kSwatches[static_cast<std::size_t>(i)].c1);
+        DrawSwatchGradient(stripRc, swSpec.c0, swSpec.c1, swSpec.pal);
 
         brush_->SetColor(
             active ? mintAccent : (hovered ? Hex(0x6D7B8E) : borderOuter));
@@ -1583,13 +1741,23 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
 
         brush_->SetColor(active ? txtPrimary : txtLabel);
         renderTarget_->DrawTextW(
-            kSwatches[static_cast<std::size_t>(i)].name,
-            static_cast<UINT32>(
-                std::wcslen(kSwatches[static_cast<std::size_t>(i)].name)),
+            swSpec.name,
+            static_cast<UINT32>(std::wcslen(swSpec.name)),
             fmtLabel_.Get(),
-            D2D1::RectF(cardRc.left + 11.0f,
+            D2D1::RectF(cardRc.left + 12.0f,
                         cardRc.top + 50.0f,
-                        cardRc.right - 26.0f,
+                        cardRc.left + 96.0f,
+                        cardRc.bottom - 4.0f),
+            brush_.Get());
+
+        brush_->SetColor(txtMuted);
+        renderTarget_->DrawTextW(
+            swSpec.tag,
+            static_cast<UINT32>(std::wcslen(swSpec.tag)),
+            fmtValueRight_.Get(),
+            D2D1::RectF(cardRc.left + 96.0f,
+                        cardRc.top + 50.0f,
+                        cardRc.right - 30.0f,
                         cardRc.bottom - 4.0f),
             brush_.Get());
 
@@ -1622,8 +1790,13 @@ void ThemeConsoleWindow::RenderConsole(HWND hWnd)
                              D2D1::RectF(44.0f, 217.0f, 240.0f, 241.0f),
                              brush_.Get());
 
-    static constexpr std::array<const wchar_t *, 5> kSliderLabels = {
-        L"雪花密度", L"飘落速度", L"风向风力", L"积雪厚度", L"羽晶数量"};
+    const bool isSakura = (cfg.snow.palette == DreamyPalette::sakuraBlossom);
+    const std::array<const wchar_t *, 5> kSliderLabels = {
+        isSakura ? L"落樱密度" : L"雪花密度",
+        L"飘落速度",
+        L"风向风力",
+        isSakura ? L"花毯厚度" : L"积雪厚度",
+        isSakura ? L"特写大瓣" : L"羽晶数量"};
 
     for (int i = 0; i < 5; ++i)
     {

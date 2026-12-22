@@ -1,4 +1,5 @@
 #include "DisplayRegistry.h"
+#include "WallpaperBackdropDetector.h"
 #include "WindowsAppHost.h"
 #include "WindowsPlatformContracts.h"
 
@@ -2246,6 +2247,39 @@ void TestLiveEnumeration(TestContext &test)
                "repeated live enumeration preserves session IDs");
 }
 
+void TestWallpaperBackdropDetector(TestContext &test)
+{
+    const std::array<std::uint8_t, 16> whitePixels = {
+        255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255};
+    const float whiteLum =
+        yuki::windows::ComputeBgraLuminance(whitePixels.data(), 4U);
+    test.check(NearlyEqual(whiteLum, 1.0f, 0.005f) &&
+                   yuki::windows::IsLightBackdropLuminance(whiteLum),
+               "pure white BGRA pixels classify as light backdrop");
+
+    const std::array<std::uint8_t, 16> blackPixels = {};
+    const float blackLum =
+        yuki::windows::ComputeBgraLuminance(blackPixels.data(), 4U);
+    test.check(NearlyEqual(blackLum, 0.0f, 0.005f) &&
+                   !yuki::windows::IsLightBackdropLuminance(blackLum),
+               "pure black BGRA pixels classify as dark backdrop");
+
+    const std::array<std::uint8_t, 16> navyPixels = {
+        0x30, 0x20, 0x15, 0xFF, 0x30, 0x20, 0x15, 0xFF,
+        0x30, 0x20, 0x15, 0xFF, 0x30, 0x20, 0x15, 0xFF};
+    const float navyLum =
+        yuki::windows::ComputeBgraLuminance(navyPixels.data(), 4U);
+    test.check(navyLum < 0.2f &&
+                   !yuki::windows::IsLightBackdropLuminance(navyLum),
+               "twilight navy BGRA pixels classify as dark backdrop");
+
+    const auto sample = yuki::windows::DetectDesktopWallpaperBackdrop();
+    test.check(std::isfinite(sample.luminance) && sample.luminance >= 0.0f &&
+                   sample.luminance <= 1.0f,
+               "live wallpaper backdrop detector returns finite normalized luminance");
+}
+
 }  // namespace
 
 int main()
@@ -2264,6 +2298,7 @@ int main()
     TestTaskbarFullscreenExposure(test);
     TestShellTaskbarImplicitRegion(test);
     TestWindowsPlatformContracts(test);
+    TestWallpaperBackdropDetector(test);
     TestLiveEnumeration(test);
     return test.finish();
 }

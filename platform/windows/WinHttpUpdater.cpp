@@ -42,7 +42,7 @@ yuki::HttpFetchResponse FetchHttpsJsonWinHttp(const char *hostUtf8,
         return outcome;
 
     const HINTERNET hSession = WinHttpOpen(
-        L"Yuki-Desktop-Snow/2.3.0",
+        L"Yuki-Desktop-Snow/2.4.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,

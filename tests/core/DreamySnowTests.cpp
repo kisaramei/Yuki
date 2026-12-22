@@ -1,6 +1,7 @@
 #include "yuki/dreamy/DreamySnowConfig.h"
 #include "yuki/dreamy/DreamySnowEngine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -178,7 +179,7 @@ int main()
 
         engine.reset(scene);
 
-        for (int i = 0; i < 120; ++i)
+        for (int i = 0; i < 260; ++i)
             engine.step(scene);
 
         yuki::DreamyRenderFrame earlyFrame;
@@ -293,7 +294,7 @@ int main()
 
         yuki::TrackedScene scene = makeSingleDisplayScene(360.0f, 260.0f);
         engine.reset(scene);
-        for (int i = 0; i < 300; ++i)
+        for (int i = 0; i < 450; ++i)
             engine.step(scene);
 
         const auto beforeBrush = engine.stats();
@@ -394,6 +395,321 @@ int main()
         const std::size_t afterSmoothRetire = engine.stats().airborneFlakeCount;
         t.check(afterSmoothRetire < beforeDrop / 2U,
                 "excess snowflakes smoothly fade out and retire within ~2s");
+    }
+
+    // 5. True calm zero-wind (no net rightward bias) + Pure 3-layer Sakura petal rain
+    {
+        yuki::DreamySnowEngine engine(20261218U);
+        const auto             scene = makeSingleDisplayScene(1920.0f, 1080.0f);
+
+        // Zero-wind balance check over first 12s (mean horizontal displacement per 0.5s window stays near zero)
+        yuki::DreamySnowConfig calmCfg{};
+        calmCfg.windStrength = 0.0f;
+        engine.setConfig(calmCfg);
+        engine.reset(scene);
+        bool balancedCalmDrift = true;
+        for (int sample = 0; sample < 24; ++sample)
+        {
+            yuki::DreamyRenderFrame fA;
+            engine.buildRenderFrame({1}, fA);
+            for (int k = 0; k < 30; ++k)
+                engine.step(scene);
+            yuki::DreamyRenderFrame fB;
+            engine.buildRenderFrame({1}, fB);
+
+            double            sumDx  = 0.0;
+            int               paired = 0;
+            const std::size_t n = std::min(fA.fluffs.size(), fB.fluffs.size());
+            for (std::size_t idx = 0U; idx < n; ++idx)
+            {
+                const float dx = fB.fluffs[idx].center.x - fA.fluffs[idx].center.x;
+                const float dy = fB.fluffs[idx].center.y - fA.fluffs[idx].center.y;
+                if (dy > 1.0f && std::fabs(dx) < 200.0f)
+                {
+                    sumDx += dx;
+                    ++paired;
+                }
+            }
+            if (paired > 20)
+            {
+                const double meanDx = sumDx / static_cast<double>(paired);
+                if (std::fabs(meanDx) >= 0.75)
+                    balancedCalmDrift = false;
+            }
+        }
+        t.check(balancedCalmDrift,
+                "zero-wind mode produces balanced calm air with zero net rightward bias");
+
+        // All 2 themes obey crystalCount == 0 and crystalCount > 0
+        for (const yuki::DreamyPalette pal :
+             {yuki::DreamyPalette::twilightSnowscape,
+              yuki::DreamyPalette::sakuraBlossom})
+        {
+            yuki::DreamySnowConfig cfg{};
+            cfg.palette      = pal;
+            cfg.crystalCount = 0U;
+            engine.setConfig(cfg);
+            engine.reset(scene);
+            yuki::DreamyRenderFrame zeroCrystalFrame;
+            engine.buildRenderFrame({1}, zeroCrystalFrame);
+            t.check(zeroCrystalFrame.crystals.empty(),
+                    "both flagship themes obey crystalCount == 0");
+
+            cfg.crystalCount = 8U;
+            engine.setConfig(cfg);
+            engine.reset(scene);
+            engine.step(scene);
+            yuki::DreamyRenderFrame activeFrame;
+            engine.buildRenderFrame({1}, activeFrame);
+            t.check(!activeFrame.crystals.empty(),
+                    "both flagship themes spawn foreground hero sprites when crystalCount > 0");
+        }
+
+        // Sakura 3 full petal layers (zero tiny dots!) & dual-axis zero-wind glide-tumble
+        yuki::DreamySnowConfig sakuraCfg{};
+        sakuraCfg.palette      = yuki::DreamyPalette::sakuraBlossom;
+        sakuraCfg.windStrength = 0.0f;
+        engine.setConfig(sakuraCfg);
+        engine.reset(scene);
+        for (int i = 0; i < 15; ++i)
+            engine.step(scene);
+        yuki::DreamyRenderFrame sakuraFrame;
+        engine.buildRenderFrame({1}, sakuraFrame);
+
+        bool allFluffsAreFullPetals = !sakuraFrame.fluffs.empty();
+        for (const auto &f : sakuraFrame.fluffs)
+        {
+            if (f.radius < 6.0f)
+                allFluffsAreFullPetals = false;
+        }
+        bool allHeroPetalsLarge = !sakuraFrame.crystals.empty();
+        bool hasDualAxisTilt    = false;
+        for (const auto &c : sakuraFrame.crystals)
+        {
+            if (c.radius < 14.5f)
+                allHeroPetalsLarge = false;
+            if (c.tiltScaleY < 0.99f)
+                hasDualAxisTilt = true;
+        }
+        t.check(allFluffsAreFullPetals && allHeroPetalsLarge &&
+                    !sakuraFrame.bokeh.empty(),
+                "sakuraBlossom renders 3 full petal layers with zero tiny snow dots");
+        t.check(hasDualAxisTilt,
+                "sakura petals exhibit dual-axis 3D glide-tumble scaling even at zero wind");
+    }
+
+    // 6. Top-down launch & theme-switch startup (100% above y=0 at t=0, gradual top-to-bottom accumulation)
+    {
+        yuki::DreamySnowEngine engine(20261219U);
+        const auto             scene = makeSingleDisplayScene(1920.0f, 1080.0f);
+
+        for (const yuki::DreamyPalette pal :
+             {yuki::DreamyPalette::twilightSnowscape,
+              yuki::DreamyPalette::sakuraBlossom})
+        {
+            yuki::DreamySnowConfig cfg{};
+            cfg.palette = pal;
+            engine.setConfig(cfg);
+            engine.reset(scene);
+
+            yuki::DreamyRenderFrame startupFrame;
+            engine.buildRenderFrame({1}, startupFrame);
+            bool allAboveTopEdge = !startupFrame.bokeh.empty() &&
+                                   !startupFrame.fluffs.empty() &&
+                                   !startupFrame.crystals.empty();
+            for (const auto &b : startupFrame.bokeh)
+            {
+                if (b.center.y + b.radius > 0.0f)
+                    allAboveTopEdge = false;
+            }
+            for (const auto &f : startupFrame.fluffs)
+            {
+                if (f.center.y + f.radius > 0.0f)
+                    allAboveTopEdge = false;
+            }
+            for (const auto &c : startupFrame.crystals)
+            {
+                if (c.center.y + c.radius > 0.0f)
+                    allAboveTopEdge = false;
+            }
+            const auto startupStats = engine.stats();
+            t.check(allAboveTopEdge && startupStats.sandGrainCount == 0U &&
+                        startupStats.roofGrainCount == 0U,
+                    "startup spawns 100% of particles strictly above top edge with empty snowbank");
+        }
+
+        // Progressive 1080p cascade: 1.5s top entry -> 7.5s mid descent -> 22.5s bottom accumulation
+        yuki::DreamySnowConfig snowCfg{};
+        snowCfg.palette           = yuki::DreamyPalette::twilightSnowscape;
+        snowCfg.bottomMeltEnabled = false;
+        engine.setConfig(snowCfg);
+        engine.reset(scene);
+
+        for (int i = 0; i < 90; ++i)
+            engine.step(scene);
+        yuki::DreamyRenderFrame earlyFrame;
+        engine.buildRenderFrame({1}, earlyFrame);
+        std::size_t upperCount15 = 0U;
+        std::size_t lowerCount15 = 0U;
+        for (const auto &f : earlyFrame.fluffs)
+        {
+            if (f.center.y >= 0.0f && f.center.y < 360.0f)
+                ++upperCount15;
+            else if (f.center.y >= 360.0f)
+                ++lowerCount15;
+        }
+        t.check(upperCount15 > 0U && lowerCount15 == 0U &&
+                    engine.stats().sandGrainCount == 0U,
+                "at 1.5s snowflakes enter from the top while lower screen and bottom remain clear");
+
+        for (int i = 0; i < 360; ++i)
+            engine.step(scene);
+        yuki::DreamyRenderFrame midFrame;
+        engine.buildRenderFrame({1}, midFrame);
+        std::size_t midCount75 = 0U;
+        for (const auto &f : midFrame.fluffs)
+        {
+            if (f.center.y >= 300.0f && f.center.y < 850.0f)
+                ++midCount75;
+        }
+        t.check(midCount75 > 0U,
+                "by 7.5s snowflakes descend into the middle band of the display");
+
+        for (int i = 0; i < 900; ++i)
+            engine.step(scene);
+        const std::size_t grainsBeforeSwitch = engine.stats().sandGrainCount;
+        t.check(grainsBeforeSwitch > 0U,
+                "by 22.5s descending snowflakes accumulate onto the bottom snowbank");
+
+        // Early-launch theme switch (at 1.5s): inherits upper-screen descent wavefront without popping full-screen,
+        // fades in softly over ~0.45s, and preserves zero lower-screen particles across both switch directions.
+        {
+            yuki::DreamySnowEngine earlySwitchEngine(20261220U);
+            yuki::DreamySnowConfig earlyCfg{};
+            earlyCfg.palette = yuki::DreamyPalette::twilightSnowscape;
+            earlySwitchEngine.setConfig(earlyCfg);
+            earlySwitchEngine.reset(scene);
+
+            for (int i = 0; i < 90; ++i)
+                earlySwitchEngine.step(scene);
+
+            earlyCfg.palette = yuki::DreamyPalette::sakuraBlossom;
+            earlySwitchEngine.setConfig(earlyCfg);
+            yuki::DreamyRenderFrame switchedEarlyFrame;
+            earlySwitchEngine.buildRenderFrame({1}, switchedEarlyFrame);
+
+            std::size_t upperSakura     = 0U;
+            std::size_t lowerSakuraAny  = 0U;
+            float       maxEarlyOpacity = 0.0f;
+            for (const auto &f : switchedEarlyFrame.fluffs)
+            {
+                if (f.center.y >= 0.0f && f.center.y < 360.0f)
+                {
+                    ++upperSakura;
+                    maxEarlyOpacity = std::max(maxEarlyOpacity, f.opacity);
+                }
+                else if (f.center.y >= 360.0f)
+                {
+                    ++lowerSakuraAny;
+                }
+            }
+            for (const auto &c : switchedEarlyFrame.crystals)
+            {
+                if (c.center.y >= 360.0f)
+                    ++lowerSakuraAny;
+            }
+            for (const auto &b : switchedEarlyFrame.bokeh)
+            {
+                if (b.center.y >= 360.0f)
+                    ++lowerSakuraAny;
+            }
+            t.check(upperSakura > 0U && lowerSakuraAny == 0U &&
+                        maxEarlyOpacity > 0.0f && maxEarlyOpacity < 0.25f,
+                    "early theme switch at 1.5s inherits upper-screen descent with soft fade-in and zero lower pop-in");
+
+            for (int i = 0; i < 30; ++i)
+                earlySwitchEngine.step(scene);
+            yuki::DreamyRenderFrame fadedInEarlyFrame;
+            earlySwitchEngine.buildRenderFrame({1}, fadedInEarlyFrame);
+            float       maxFadedInEarly = 0.0f;
+            std::size_t bottomHalfEarly = 0U;
+            for (const auto &f : fadedInEarlyFrame.fluffs)
+            {
+                maxFadedInEarly = std::max(maxFadedInEarly, f.opacity);
+                if (f.center.y >= 540.0f)
+                    ++bottomHalfEarly;
+            }
+            for (const auto &c : fadedInEarlyFrame.crystals)
+            {
+                maxFadedInEarly = std::max(maxFadedInEarly, c.opacity);
+                if (c.center.y >= 540.0f)
+                    ++bottomHalfEarly;
+            }
+            for (const auto &b : fadedInEarlyFrame.bokeh)
+            {
+                if (b.center.y >= 540.0f)
+                    ++bottomHalfEarly;
+            }
+            t.check(maxFadedInEarly > 0.80f && bottomHalfEarly == 0U,
+                    "early theme switch fades in to full opacity within ~0.5s while keeping bottom half clear");
+
+            earlyCfg.palette = yuki::DreamyPalette::twilightSnowscape;
+            earlySwitchEngine.setConfig(earlyCfg);
+            yuki::DreamyRenderFrame switchedBackFrame;
+            earlySwitchEngine.buildRenderFrame({1}, switchedBackFrame);
+            std::size_t bottomHalfBack = 0U;
+            for (const auto &f : switchedBackFrame.fluffs)
+            {
+                if (f.center.y >= 540.0f)
+                    ++bottomHalfBack;
+            }
+            for (const auto &c : switchedBackFrame.crystals)
+            {
+                if (c.center.y >= 540.0f)
+                    ++bottomHalfBack;
+            }
+            for (const auto &b : switchedBackFrame.bokeh)
+            {
+                if (b.center.y >= 540.0f)
+                    ++bottomHalfBack;
+            }
+            t.check(bottomHalfBack == 0U && !switchedBackFrame.fluffs.empty(),
+                    "switching back from sakura to twilight also preserves the falling wavefront");
+        }
+
+        // Steady-state theme switch (at 22.5s): preserves accumulated snowbank, spans full screen, and fades in smoothly
+        snowCfg.palette = yuki::DreamyPalette::sakuraBlossom;
+        engine.setConfig(snowCfg);
+        yuki::DreamyRenderFrame switchFrame;
+        engine.buildRenderFrame({1}, switchFrame);
+        std::size_t topBand     = 0U;
+        std::size_t midBand     = 0U;
+        std::size_t lowerBand   = 0U;
+        float       maxOpacity0 = 0.0f;
+        for (const auto &f : switchFrame.fluffs)
+        {
+            maxOpacity0 = std::max(maxOpacity0, f.opacity);
+            if (f.center.y >= 0.0f && f.center.y < 360.0f)
+                ++topBand;
+            else if (f.center.y >= 360.0f && f.center.y < 720.0f)
+                ++midBand;
+            else if (f.center.y >= 720.0f && f.center.y <= 1080.0f)
+                ++lowerBand;
+        }
+        t.check(topBand > 0U && midBand > 0U && lowerBand > 0U &&
+                    maxOpacity0 > 0.0f && maxOpacity0 < 0.25f &&
+                    engine.stats().sandGrainCount == grainsBeforeSwitch,
+                "steady-state palette switch keeps snowbank, spans full screen, and starts with soft fade-in");
+
+        for (int i = 0; i < 30; ++i)
+            engine.step(scene);
+        yuki::DreamyRenderFrame switchSettledFrame;
+        engine.buildRenderFrame({1}, switchSettledFrame);
+        float maxOpacity30 = 0.0f;
+        for (const auto &c : switchSettledFrame.crystals)
+            maxOpacity30 = std::max(maxOpacity30, c.opacity);
+        t.check(maxOpacity30 > 0.85f,
+                "steady-state palette switch reaches full petal opacity within ~0.5s");
     }
 
     return t.finish();

@@ -185,7 +185,11 @@ std::string ConsolePresenter::formatSliderValueUtf8(
         break;
     case ConsoleSliderKind::crystalCount:
     default:
-        std::snprintf(buf, sizeof(buf), "%u 颗", config.crystalCount);
+        std::snprintf(buf,
+                      sizeof(buf),
+                      config.palette == DreamyPalette::sakuraBlossom ? "%u 瓣"
+                                                                     : "%u 颗",
+                      config.crystalCount);
         break;
     }
     return std::string(buf);
@@ -235,22 +239,33 @@ CharacterReaction ConsolePresenter::reactToEvent(
     case CharacterTriggerEvent::paletteChanged:
         switch (settings.snow.palette)
         {
-        case DreamyPalette::y2kDreamy:
-            r.expression = CharacterExpression::smug;
-            r.textUtf8   = "「千禧粉紫」梦核光玉？行吧，偶尔浪漫一把也挺顺眼。";
-            break;
-        case DreamyPalette::pureIce:
-            r.expression = CharacterExpression::focused;
-            r.textUtf8   = "「清透纯冰」就位，冷冽干净，最适合敲代码看文档。";
-            break;
-        case DreamyPalette::warmGlow:
+        case DreamyPalette::sakuraBlossom:
             r.expression = CharacterExpression::happy;
-            r.textUtf8   = "「暖金街灯」开啦，像冬夜路灯下的积雪一样暖和。";
+            r.textUtf8   = "切到「春樱吹雪」啦！整片屏幕都是染井吉野樱，是不是比小雪点好看多了？";
             break;
         case DreamyPalette::twilightSnowscape:
         default:
             r.expression = CharacterExpression::happy;
-            r.textUtf8   = "「暮色漫雪」——本女仆特调的冬夜羽晶，耐看度第一。";
+            r.textUtf8   = "「暮色漫雪」——本女仆特调的写实冬夜羽晶，耐看度第一。";
+            break;
+        }
+        break;
+
+    case CharacterTriggerEvent::backdropModeChanged:
+        switch (settings.snow.backdropMode)
+        {
+        case DreamyBackdropMode::lightBackdrop:
+            r.expression = CharacterExpression::happy;
+            r.textUtf8   = "开启「晴冬冰晶」浅底高对比模式！纯白壁纸上每颗雪晶都清清楚楚。";
+            break;
+        case DreamyBackdropMode::darkBackdrop:
+            r.expression = CharacterExpression::calm;
+            r.textUtf8   = "锁定「深底珠光」档咯，保留一点轻柔冷影，滑过白窗口也看得见。";
+            break;
+        case DreamyBackdropMode::autoDetect:
+        default:
+            r.expression = CharacterExpression::happy;
+            r.textUtf8   = "底色适配切回自动识别啦，壁纸一换我就会自己调整雪花对比度。";
             break;
         }
         break;

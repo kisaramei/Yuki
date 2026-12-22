@@ -70,6 +70,15 @@ class AppRuntime
     void clearAccumulatedSnow();
     void reconcileTopology(const DesktopSnapshot &snapshot);
 
+    void setDetectedLightBackdrop(bool isLight) noexcept
+    {
+        detectedLightBackdrop_ = isLight;
+    }
+    [[nodiscard]] bool detectedLightBackdrop() const noexcept
+    {
+        return detectedLightBackdrop_;
+    }
+
     [[nodiscard]] RuntimeSuspendInputs makeSuspendInputs(
         bool sessionLocked,
         bool displayPoweredOff,
@@ -113,6 +122,7 @@ class AppRuntime
     AppSettings        savedBaseline_{};
     std::int64_t       previousFrameTimestampNs_ = 0;
     bool               hasPreviousFrameTime_     = false;
+    bool               detectedLightBackdrop_    = false;
 };
 
 }  // namespace yuki

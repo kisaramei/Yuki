@@ -106,6 +106,7 @@ if(WIN32)
       platform/windows/TaskbarSceneCollector.cpp
       platform/windows/ThemeConsoleWindow.cpp
       platform/windows/TrayAndPowerMonitor.cpp
+      platform/windows/WallpaperBackdropDetector.cpp
       platform/windows/WinHttpUpdater.cpp
       platform/windows/WindowSceneProvider.cpp
       platform/windows/WindowsAppHost.cpp

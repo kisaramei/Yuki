@@ -9,7 +9,7 @@
 namespace yuki
 {
 
-inline constexpr char kCurrentVersion[] = "2.3.0";
+inline constexpr char kCurrentVersion[] = "2.4.0";
 
 inline constexpr char kGiteeReleasesPageUrl[] =
     "https://gitee.com/kisarakira/Yuki/releases";

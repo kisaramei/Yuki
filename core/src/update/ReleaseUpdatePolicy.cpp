@@ -279,7 +279,7 @@ ReleaseUpdateResult checkDualSourceReleases(HttpGetCallback fetchFn,
         return res;
 
     const SemanticVersion currentVer =
-        parseSemanticVersion(kCurrentVersion).value_or(SemanticVersion{2, 2, 0});
+        parseSemanticVersion(kCurrentVersion).value_or(SemanticVersion{2, 4, 0});
 
     struct EndpointSpec
     {

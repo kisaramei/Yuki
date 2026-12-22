@@ -22,6 +22,9 @@ struct AppSettings
 [[nodiscard]] const char *dreamyPaletteToId(DreamyPalette palette) noexcept;
 [[nodiscard]] DreamyPalette dreamyPaletteFromId(std::string_view id) noexcept;
 
+[[nodiscard]] const char *dreamyBackdropModeToId(DreamyBackdropMode mode) noexcept;
+[[nodiscard]] DreamyBackdropMode dreamyBackdropModeFromId(std::string_view id) noexcept;
+
 [[nodiscard]] AppSettings normalizeAppSettings(AppSettings settings) noexcept;
 
 [[nodiscard]] AppSettings parseAppSettingsJson(std::string_view jsonText) noexcept;

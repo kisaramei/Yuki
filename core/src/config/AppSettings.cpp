@@ -69,12 +69,8 @@ const char *dreamyPaletteToId(DreamyPalette palette) noexcept
 {
     switch (palette)
     {
-    case DreamyPalette::y2kDreamy:
-        return "y2k_dreamy";
-    case DreamyPalette::pureIce:
-        return "pure_ice";
-    case DreamyPalette::warmGlow:
-        return "warm_glow";
+    case DreamyPalette::sakuraBlossom:
+        return "sakura_blossom";
     case DreamyPalette::twilightSnowscape:
     default:
         return "twilight_snowscape";
@@ -83,13 +79,32 @@ const char *dreamyPaletteToId(DreamyPalette palette) noexcept
 
 DreamyPalette dreamyPaletteFromId(std::string_view id) noexcept
 {
-    if (id == "y2k_dreamy")
-        return DreamyPalette::y2kDreamy;
-    if (id == "pure_ice")
-        return DreamyPalette::pureIce;
-    if (id == "warm_glow")
-        return DreamyPalette::warmGlow;
+    if (id == "sakura_blossom" || id == "pure_ice")
+        return DreamyPalette::sakuraBlossom;
     return DreamyPalette::twilightSnowscape;
+}
+
+const char *dreamyBackdropModeToId(DreamyBackdropMode mode) noexcept
+{
+    switch (mode)
+    {
+    case DreamyBackdropMode::darkBackdrop:
+        return "dark";
+    case DreamyBackdropMode::lightBackdrop:
+        return "light";
+    case DreamyBackdropMode::autoDetect:
+    default:
+        return "auto";
+    }
+}
+
+DreamyBackdropMode dreamyBackdropModeFromId(std::string_view id) noexcept
+{
+    if (id == "dark")
+        return DreamyBackdropMode::darkBackdrop;
+    if (id == "light")
+        return DreamyBackdropMode::lightBackdrop;
+    return DreamyBackdropMode::autoDetect;
 }
 
 AppSettings normalizeAppSettings(AppSettings settings) noexcept
@@ -106,6 +121,7 @@ AppSettings parseAppSettingsJson(std::string_view jsonText) noexcept
 
     float schemaVersion = 1.0f;
     readJsonFloat(jsonText, "version", schemaVersion);
+    std::string backdropModeStr;
     if (schemaVersion >= 2.0f)
     {
         std::string paletteStr;
@@ -113,6 +129,10 @@ AppSettings parseAppSettingsJson(std::string_view jsonText) noexcept
         if (!paletteStr.empty())
             settings.snow.palette = dreamyPaletteFromId(paletteStr);
     }
+
+    readJsonString(jsonText, "backdropMode", backdropModeStr);
+    if (!backdropModeStr.empty())
+        settings.snow.backdropMode = dreamyBackdropModeFromId(backdropModeStr);
 
     float crystalCountF = static_cast<float>(settings.snow.crystalCount);
     readJsonFloat(jsonText, "crystalCount", crystalCountF);
@@ -125,6 +145,11 @@ AppSettings parseAppSettingsJson(std::string_view jsonText) noexcept
     readJsonFloat(jsonText, "densityScale", settings.snow.densityScale);
     readJsonFloat(jsonText, "fallSpeedScale", settings.snow.fallSpeedScale);
     readJsonFloat(jsonText, "windStrength", settings.snow.windStrength);
+    if (schemaVersion < 3.0f &&
+        std::fabs(settings.snow.windStrength - 0.15f) < 0.06f)
+    {
+        settings.snow.windStrength = 0.0f;
+    }
     readJsonFloat(jsonText, "maxPileHeightDip", settings.snow.maxPileHeightDip);
     readJsonBool(
         jsonText, "accumulationEnabled", settings.snow.accumulationEnabled);
@@ -145,13 +170,14 @@ AppSettings parseAppSettingsJson(std::string_view jsonText) noexcept
 std::string serializeAppSettingsJson(const AppSettings &settings)
 {
     const DreamySnowConfig s = normalizeDreamySnowConfig(settings.snow);
-    char                   numberBuf[512]{};
+    char                   numberBuf[640]{};
     const int              written = std::snprintf(
         numberBuf,
         sizeof(numberBuf),
         "{\n"
-        "  \"version\": 2,\n"
+        "  \"version\": 3,\n"
         "  \"palette\": \"%s\",\n"
+        "  \"backdropMode\": \"%s\",\n"
         "  \"densityScale\": %.2f,\n"
         "  \"fallSpeedScale\": %.2f,\n"
         "  \"windStrength\": %.2f,\n"
@@ -166,6 +192,7 @@ std::string serializeAppSettingsJson(const AppSettings &settings)
         "  \"paused\": %s\n"
         "}\n",
         dreamyPaletteToId(s.palette),
+        dreamyBackdropModeToId(s.backdropMode),
         static_cast<double>(s.densityScale),
         static_cast<double>(s.fallSpeedScale),
         static_cast<double>(s.windStrength),

@@ -11,12 +11,21 @@ DreamySnowConfig normalizeDreamySnowConfig(DreamySnowConfig config) noexcept
     switch (config.palette)
     {
     case DreamyPalette::twilightSnowscape:
-    case DreamyPalette::y2kDreamy:
-    case DreamyPalette::pureIce:
-    case DreamyPalette::warmGlow:
+    case DreamyPalette::sakuraBlossom:
         break;
     default:
         config.palette = DreamyPalette::twilightSnowscape;
+        break;
+    }
+
+    switch (config.backdropMode)
+    {
+    case DreamyBackdropMode::autoDetect:
+    case DreamyBackdropMode::darkBackdrop:
+    case DreamyBackdropMode::lightBackdrop:
+        break;
+    default:
+        config.backdropMode = DreamyBackdropMode::autoDetect;
         break;
     }
 

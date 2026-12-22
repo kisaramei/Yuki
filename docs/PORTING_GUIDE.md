@@ -23,7 +23,8 @@
 | --- | --- | --- |
 | 运行时总控 | `yuki/runtime/AppRuntime.h` | 60Hz 固定步长推进、实时参数预览与取消回滚（`beginEditSession` / `commitEditSession` / `rollbackEditSession`）、`16ms` 活跃与 `500ms` 零功耗待机帧率决策 |
 | 飘雪与落沙物理 | `yuki/dreamy/DreamySnowEngine.h` | 四层景深飘雪、长周期呼吸风场、`2-DIP` 落沙网格、屋檐挡雪、移窗重力雪崩、鼠标轨迹推雪 |
-| 主题色板与雪丘轮廓 | `yuki/dreamy/DreamyPaletteSpec.h`<br>`yuki/dreamy/DreamySandRasterizer.h` | 四套雪景主题色值（含矢量积雪渐变色 `snowDriftTop` / `snowDriftBottom` / `snowDriftCrest`）、HiDPI 矢量雪丘样条轮廓提取（`buildBottomSnowContours` / `buildRoofSnowContours`）及底部/窗口顶边软件位图光栅化回退（`rasterizeBottomSandBand` / `rasterizeRoofSnowPile`，支持 `bgraPremultiplied` 与 `rgbaPremultiplied` 双字节序，可直接上传 Metal / OpenGL / Vulkan / Cairo 纹理） |
+| 主题色板与雪丘轮廓 | `yuki/dreamy/DreamyPaletteSpec.h`<br>`yuki/dreamy/DreamySandRasterizer.h` | 双旗舰主题色值（`twilightSnowscape` / `sakuraBlossom`）与深/浅底色积雪渐变/投影色表（`getDreamySnowDriftStyle`）、HiDPI 矢量雪丘样条轮廓提取（`buildBottomSnowContours` / `buildRoofSnowContours`）及底部/窗口顶边软件位图光栅化回退（`rasterizeBottomSandBand` / `rasterizeRoofSnowPile`，支持 `bgraPremultiplied` 与 `rgbaPremultiplied` 双字节序，可直接上传 Metal / OpenGL / Vulkan / Cairo 纹理） |
+| 底色明暗适配 | `yuki/dreamy/DreamySnowConfig.h`<br>`yuki/runtime/AppRuntime.h`<br>`yuki/dreamy/DreamySnowEngine.h` | `DreamyBackdropMode`（`autoDetect` / `darkBackdrop` / `lightBackdrop`）、`resolveLightBackdrop`、`AppRuntime::setDetectedLightBackdrop(bool)` 与渲染帧标志 `DreamyRenderFrame::useLightBackdropContrast`（由平台层在启动与壁纸变更时一次性注入亮度判定结果） |
 | 场景与全屏策略 | `yuki/scene/WindowScene.h`<br>`yuki/scene/SceneTracker.h`<br>`yuki/runtime/SuspendPolicy.h` | Z 序可见顶边裁剪（`BuildWindowScene`）、跨帧稳定 `(WindowId, DisplayId)` 承雪生命周期、多屏独立全屏避让判定 |
 | 配置与双源更新 | `yuki/config/AppSettings.h`<br>`yuki/update/ReleaseUpdatePolicy.h` | `settings.json` 解析/序列化、Gitee 主源 → GitHub 备源版本比对（平台仅需注入一个 `HttpGetCallback`） |
 | 控制台状态与互动 | `yuki/ui/ConsolePresenter.h` | 深浅主题色令表、5 组滑块归一化/量化/文本格式化、角色表情差分与事件触发台词状态机 |
@@ -44,7 +45,10 @@
   - **Wayland 会话**：通过 `wl_output` / `xdg_output_manager_v1` 获取多屏尺寸与缩放；在通用合成器（如 GNOME）下安全输出 `SnapshotHealth::failed`（自动进入 `DisplaySceneMode::groundFallback` 纯地面丝绒雪丘模式）；在 KDE KWin / Hyprland / Sway 下可选接入对应 IPC 获取窗口矩形。
 
 ### 3.2 `IOverlayBackend`（每屏透明鼠标穿透渲染层）
-- **原生矢量雪线优先，位图光栅化回退**：新平台优先使用 `buildBottomSnowContours` / `buildRoofSnowContours` 输出的 `SnowDriftContourSpan` 连续轮廓与 `DreamyPaletteSpec` 中的 `snowDriftTop` / `snowDriftBottom` / `snowDriftCrest` 配色，以中点二次贝塞尔样条绘制高分屏抗锯齿积雪填充与雪脊高光；若目标图形后端暂不方便构造矢量路径，可直接回退调用 `rasterizeBottomSandBand` / `rasterizeRoofSnowPile` 生成 `rgbaPremultiplied` 纹理上传。
+- **原生矢量雪线优先，位图光栅化回退**：新平台优先使用 `buildBottomSnowContours` / `buildRoofSnowContours` 输出的 `SnowDriftContourSpan` 连续轮廓与 `getDreamySnowDriftStyle(palette, frame.useLightBackdropContrast)` 配色，以中点二次贝塞尔样条绘制高分屏抗锯齿积雪填充、双层柔和接触投影与雪脊高光；若目标图形后端暂不方便构造矢量路径，可直接回退调用 `rasterizeBottomSandBand` / `rasterizeRoofSnowPile` 生成 `rgbaPremultiplied` 纹理上传。
+- **一次性壁纸明暗感知（零常驻开销）**：平台层可在启动及壁纸变更时对当前壁纸缩采样计算 Rec.709 亮度（参考 `platform/windows/WallpaperBackdropDetector.cpp`，阈值 `0.58f`），并调用 `AppRuntime::setDetectedLightBackdrop(bool)`：
+  - **macOS**：读取 `NSWorkspace.sharedWorkspace.desktopImageURLForScreen:`（配合 `NSWorkspaceActiveSpaceDidChangeNotification` 或定时/事件检查）；
+  - **Linux**：读取桌面壁纸路径（如 GNOME `gsettings` / KDE 配置 / X11 根窗口背景色）并采样。
 - **macOS**：每块 `NSScreen` 创建一个无边框 `NSWindow`（`styleMask: .borderless`、`isOpaque = false`、`backgroundColor = .clear`、`ignoresMouseEvents = true`、`level = .screenSaver` 或 `.floating`、`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]`），承载 `CAMetalLayer` / CoreGraphics / Metal 绘制四层雪花精灵，并基于 `buildBottomSnowContours` / `buildRoofSnowContours`（或回退位图纹理）渲染底部与窗口顶边积雪。
 - **Linux**：
   - **Wayland**：基于 `zwlr_layer_shell_v1`（`ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY`，`keyboard_interactivity = none`）配合空的 `wl_region`（`wl_surface_set_input_region`）实现零遮挡鼠标穿透，使用 OpenGL ES / Vulkan / Cairo 渲染。
@@ -78,6 +82,8 @@
   ctest --preset windows-msvc-release --output-on-failure
   ```
 - **macOS / Linux（核心层与测试现已可直接编译验证）**：
+  - macOS 前置依赖：`brew install cmake ninja`
+  - Ubuntu 前置依赖：`sudo apt install build-essential cmake ninja-build`
   ```bash
   cmake --preset macos-clang-release   # 或 linux-ninja-release
   cmake --build --preset macos-clang-release

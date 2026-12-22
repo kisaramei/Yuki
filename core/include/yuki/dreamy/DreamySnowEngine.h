@@ -20,6 +20,8 @@ struct DreamyBokehInstance
     float        angleRadians   = 0.0f;
     std::uint8_t colorIndex     = 0;
     bool         isNearLensPuff = false;
+    float        aspectX        = 1.0f;
+    float        aspectY        = 1.0f;
 };
 
 struct DreamyFluffInstance
@@ -44,6 +46,7 @@ struct DreamyCrystalInstance
     float        opacity         = 1.0f;
     float        shimmerStrength = 0.0f;
     std::uint8_t variant         = 0;
+    float        tiltScaleY      = 1.0f;
 };
 
 struct DreamyAvalancheInstance
@@ -87,6 +90,7 @@ struct DreamyRenderFrame
     Size                                 pixelSize;
     Vec2                                 devicePixelsPerLogicalUnit{1.0f, 1.0f};
     DreamyPalette                        palette                = DreamyPalette::twilightSnowscape;
+    bool                                 useLightBackdropContrast = false;
     std::uint64_t                        simulationTick         = 0;
     bool                                 showDisplayDebugOverlay = false;
     std::vector<DreamyBokehInstance>     bokeh;

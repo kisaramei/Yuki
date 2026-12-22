@@ -53,6 +53,16 @@ struct WindSample
                                            float windStrength) noexcept
 {
     const float absW = std::fabs(windStrength);
+    if (absW < 0.03f)
+    {
+        // True calm air: balanced ~380-DIP 2D micro-convection eddies with zero net screen-wide drift
+        const float eddyA  = x * 0.0165f + y * 0.0110f + timeSec * 0.42f;
+        const float eddyB  = x * 0.0115f - y * 0.0145f - timeSec * 0.31f + 1.7f;
+        const float calmVx = std::sin(eddyA) * 1.35f + std::cos(eddyB) * 0.95f;
+        const float calmVy = std::cos(eddyA * 0.8f) * 1.4f;
+        return {calmVx, calmVy};
+    }
+
     const float slowBreath = std::clamp(
         0.50f + 0.32f * std::sin(timeSec * 0.185f) +
             0.18f * std::cos(timeSec * 0.108f + 0.7f),
@@ -60,18 +70,9 @@ struct WindSample
         1.0f);
     const float gustMul = 0.56f + 0.80f * slowBreath; // [0.56, 1.36]
 
-    float macroVx = 0.0f;
-    if (absW >= 0.03f)
-    {
-        const float dir      = windStrength >= 0.0f ? 1.0f : -1.0f;
-        const float basePeak = absW * 42.0f + std::min(absW * 36.0f, 6.5f);
-        macroVx              = dir * basePeak * gustMul;
-    }
-    else
-    {
-        // Near-zero wind setting: ultra-slow ~56s gentle ambient air drift
-        macroVx = std::sin(timeSec * 0.112f) * 5.0f;
-    }
+    const float dir      = windStrength >= 0.0f ? 1.0f : -1.0f;
+    const float basePeak = absW * 42.0f + std::min(absW * 36.0f, 6.5f);
+    const float macroVx  = dir * basePeak * gustMul;
 
     const float wavePhase =
         x * 0.00085f + y * 0.00065f - timeSec * 0.085f;
@@ -161,6 +162,8 @@ struct BokehParticle
     float        phase          = 0.0f;
     float        retireAlpha    = 1.0f;
     float        retireRate     = 1.0f;
+    float        aspectX        = 1.0f;
+    float        aspectY        = 1.0f;
     std::uint8_t colorIndex     = 0;
     bool         isNearLensPuff = false;
     bool         retiring       = false;
@@ -186,6 +189,8 @@ struct FluffParticle
     float        settleLimitY = 0.0f;
     float        retireAlpha  = 1.0f;
     float        retireRate   = 1.0f;
+    float        glideAmp     = 0.0f;
+    float        rollPhase    = 0.0f;
     bool         settling     = false;
     bool         retiring     = false;
     bool         hasGlint     = false;
@@ -210,8 +215,11 @@ struct CrystalParticle
     float        settleLimitY = 0.0f;
     float        retireAlpha  = 1.0f;
     float        retireRate   = 1.0f;
+    float        glideAmp     = 0.0f;
+    float        rollPhase    = 0.0f;
     bool         settling     = false;
     bool         retiring     = false;
+    bool         autorotate   = false;
     std::uint8_t variant      = 0;
 };
 
@@ -567,6 +575,11 @@ struct DreamySnowEngine::Impl
         return config.palette == DreamyPalette::twilightSnowscape;
     }
 
+    [[nodiscard]] bool isSakuraMode() const noexcept
+    {
+        return config.palette == DreamyPalette::sakuraBlossom;
+    }
+
     [[nodiscard]] float currentTimeSeconds() const noexcept
     {
         return static_cast<float>(tickCount) * DreamySnowEngine::kFixedStepSeconds;
@@ -582,12 +595,54 @@ struct DreamySnowEngine::Impl
             0.46f);
     }
 
-    void spawnBokeh(BokehParticle &b, const DisplayWorld &w, bool initial)
+    enum class SpawnPlacement : std::uint8_t
+    {
+        topEdgeRespawn = 0,
+        skyColumnEntry = 1,
+    };
+
+    [[nodiscard]] static float bokehTopClear(float radius) noexcept
+    {
+        return radius * 1.30f + 2.0f;
+    }
+
+    [[nodiscard]] static float fluffTopClear(DreamyPalette palette,
+                                             float         radius) noexcept
+    {
+        return (palette == DreamyPalette::twilightSnowscape ? radius * 2.80f
+                                                            : radius * 1.20f) +
+               2.5f;
+    }
+
+    [[nodiscard]] static float crystalTopClear(DreamyPalette palette,
+                                               float         radius) noexcept
+    {
+        return (palette == DreamyPalette::twilightSnowscape ? radius * 1.70f
+                                                            : radius * 1.15f) +
+               3.0f;
+    }
+
+    [[nodiscard]] static float wrapHorizontal(float x,
+                                              float xMin,
+                                              float xSpan) noexcept
+    {
+        if (xSpan <= 1.0f)
+            return x;
+        while (x < xMin)
+            x += xSpan;
+        while (x > xMin + xSpan)
+            x -= xSpan;
+        return x;
+    }
+
+    void spawnBokeh(BokehParticle &b, const DisplayWorld &w, SpawnPlacement placement)
     {
         b.vel         = {};
         b.aeroFactor  = rng.uniform(0.80f, 1.24f);
         b.retireAlpha = 1.0f;
         b.retireRate  = rng.uniform(0.75f, 1.30f);
+        b.aspectX     = 1.0f;
+        b.aspectY     = 1.0f;
         b.retiring    = false;
         const float tSec = currentTimeSeconds();
 
@@ -598,10 +653,21 @@ struct DreamySnowEngine::Impl
             b.radius         = rng.uniform(8.2f, 16.8f);
             b.pos.x          = rng.uniform(-b.radius * 2.0f,
                                            w.display.logicalSize.width + b.radius * 2.0f);
-            b.pos.y =
-                initial
-                    ? rng.uniform(-b.radius, w.display.logicalSize.height + b.radius)
-                    : rng.uniform(-b.radius * 2.4f - 18.0f, -b.radius * 1.05f);
+            const float topClear = bokehTopClear(b.radius);
+            switch (placement)
+            {
+            case SpawnPlacement::skyColumnEntry:
+                b.pos.y = rng.uniform(
+                    -(w.display.logicalSize.height + b.radius * 3.0f +
+                      12.0f + topClear),
+                    -topClear);
+                break;
+            case SpawnPlacement::topEdgeRespawn:
+            default:
+                b.pos.y = rng.uniform(-topClear - b.radius * 1.4f - 18.0f,
+                                      -topClear);
+                break;
+            }
             b.speedY  = 68.0f + b.radius * 2.8f + rng.uniform(0.0f, 18.0f);
             b.driftX  = rng.uniform(-5.0f, 5.0f);
             const WindSample w0 =
@@ -613,24 +679,39 @@ struct DreamySnowEngine::Impl
             return;
         }
 
-        b.isNearLensPuff = false;
-        b.radius         = rng.uniform(15.0f, 30.0f);
-        b.pos.x  = rng.uniform(-b.radius, w.display.logicalSize.width + b.radius);
-        b.pos.y  = initial
-                       ? rng.uniform(-b.radius, w.display.logicalSize.height + b.radius)
-                       : rng.uniform(-b.radius * 2.0f, -b.radius);
-        b.speedY     = rng.uniform(10.0f, 20.0f);
-        b.driftX     = 0.0f;
+        // Sakura Blossom: near-camera fast out-of-focus foreground petal sweeps
+        b.isNearLensPuff = true;
+        b.radius         = rng.uniform(15.0f, 23.0f);
+        b.aspectX        = 1.18f;
+        b.aspectY        = 0.86f;
+        b.pos.x          = rng.uniform(-b.radius * 2.0f,
+                                       w.display.logicalSize.width + b.radius * 2.0f);
+        const float topClear = bokehTopClear(b.radius);
+        switch (placement)
+        {
+        case SpawnPlacement::skyColumnEntry:
+            b.pos.y = rng.uniform(
+                -(w.display.logicalSize.height + b.radius * 3.0f +
+                  12.0f + topClear),
+                -topClear);
+            break;
+        case SpawnPlacement::topEdgeRespawn:
+        default:
+            b.pos.y = rng.uniform(-topClear - b.radius * 1.5f - 20.0f,
+                                  -topClear);
+            break;
+        }
+        b.speedY  = rng.uniform(62.0f, 90.0f);
+        b.driftX  = rng.uniform(-12.0f, 12.0f);
         const WindSample w0 =
             sampleSpatialWind(b.pos.x, b.pos.y, tSec, config.windStrength);
-        b.lastVx     = w0.vx * 0.35f * b.aeroFactor;
-        b.opacity    = 1.0f;
+        b.lastVx     = w0.vx * 1.20f * b.aeroFactor + b.driftX;
+        b.opacity    = rng.uniform(0.28f, 0.42f);
         b.phase      = rng.uniform(0.0f, kTwoPi);
-        b.colorIndex = static_cast<std::uint8_t>(
-            static_cast<int>(rng.uniform(0.0f, 3.99f)));
+        b.colorIndex = 0;
     }
 
-    void spawnFluff(FluffParticle &f, const DisplayWorld &w, bool initial)
+    void spawnFluff(FluffParticle &f, const DisplayWorld &w, SpawnPlacement placement)
     {
         f.vel          = {};
         f.aeroFactor   = rng.uniform(0.76f, 1.28f);
@@ -638,6 +719,8 @@ struct DreamySnowEngine::Impl
         f.settleLimitY = 0.0f;
         f.retireAlpha  = 1.0f;
         f.retireRate   = rng.uniform(0.70f, 1.35f);
+        f.glideAmp     = 0.0f;
+        f.rollPhase    = rng.uniform(0.0f, kTwoPi);
         f.settling     = false;
         f.retiring     = false;
         f.phase        = rng.uniform(0.0f, kTwoPi);
@@ -677,23 +760,46 @@ struct DreamySnowEngine::Impl
         }
         else
         {
-            f.isStarDust   = false;
-            f.depth        = 1.0f;
-            f.radius       = std::clamp(rng.normal(3.2f, 0.95f), 2.0f, 5.2f);
-            f.baseSpeedY   = 26.0f + f.radius * 8.5f + rng.uniform(-4.0f, 8.0f);
-            f.baseOpacity  = 1.0f;
-            f.swayFreq     = rng.uniform(0.95f, 1.85f);
-            f.flutterSpeed = 1.8f;
+            // Sakura Blossom: 100% pure 3-layer cherry blossom petals (zero dot specks!)
+            // 42% far soft-focus petals + 58% mid crisp fluttering petals across Poses 0/1/2
+            const bool isFarPetal = rng.uniform(0.0f, 1.0f) < 0.42f;
+            f.isStarDust   = isFarPetal;
+            f.depth        = isFarPetal ? rng.uniform(0.45f, 0.95f) : 1.0f;
+            f.radius       = isFarPetal ? (6.2f + f.depth * 2.8f)
+                                        : rng.uniform(9.6f, 14.2f);
+            f.baseSpeedY   = isFarPetal ? (18.0f + f.depth * 10.0f)
+                                        : rng.uniform(23.0f, 35.0f);
+            f.baseOpacity  = isFarPetal ? (0.62f + f.depth * 0.20f)
+                                        : rng.uniform(0.88f, 0.98f);
+            f.swayFreq     = isFarPetal ? rng.uniform(0.95f, 1.45f)
+                                        : rng.uniform(1.05f, 1.60f);
+            f.flutterSpeed = isFarPetal ? rng.uniform(1.05f, 1.65f)
+                                        : rng.uniform(1.15f, 1.75f);
+            f.glideAmp     = isFarPetal ? rng.uniform(12.0f, 22.0f)
+                                        : rng.uniform(22.0f, 40.0f);
             f.stretchX     = 1.0f;
-            f.hasGlint     = rng.uniform(0.0f, 1.0f) < 0.16f;
-            f.variant      = rng.uniform(0.0f, 1.0f) < 0.5f ? 0U : 1U;
+            f.hasGlint     = false;
+            f.variant      = static_cast<std::uint8_t>(
+                static_cast<int>(rng.uniform(0.0f, 2.99f)));
         }
 
+        const float topClear = fluffTopClear(config.palette, f.radius);
+        float spawnY = 0.0f;
+        switch (placement)
+        {
+        case SpawnPlacement::skyColumnEntry:
+            spawnY = rng.uniform(
+                -(w.display.logicalSize.height + 26.0f + topClear),
+                -topClear);
+            break;
+        case SpawnPlacement::topEdgeRespawn:
+        default:
+            spawnY = rng.uniform(-topClear - 24.0f, -topClear);
+            break;
+        }
         f.pos = {rng.uniform(-kSpawnMarginDip,
                              w.display.logicalSize.width + kSpawnMarginDip),
-                 initial ? rng.uniform(-w.display.logicalSize.height * 0.20f,
-                                       w.display.logicalSize.height * 0.96f)
-                         : rng.uniform(-28.0f, -2.5f)};
+                 spawnY};
         f.prevPos = f.pos;
         const float depthMul = f.isStarDust ? (0.45f + 0.55f * f.depth) : 1.0f;
         const WindSample w0  = sampleSpatialWind(
@@ -701,31 +807,68 @@ struct DreamySnowEngine::Impl
         f.lastVx = w0.vx * depthMul * f.aeroFactor;
     }
 
-    void spawnCrystal(CrystalParticle &c, const DisplayWorld &w, bool initial)
+    void spawnCrystal(CrystalParticle &c, const DisplayWorld &w, SpawnPlacement placement)
     {
-        c.radius       = isTwilightMode() ? rng.uniform(9.2f, 14.0f)
-                                          : rng.uniform(8.0f, 13.8f);
-        c.baseSpeedY   = 21.0f + (c.radius - 8.0f) * 2.2f + rng.uniform(-2.0f, 4.0f);
-        c.aeroFactor   = rng.uniform(0.82f, 1.20f);
-        c.angle        = rng.uniform(0.0f, kTwoPi);
-        c.spinSpeed    = rng.uniform(-0.75f, 0.75f);
-        c.flutterPhase = rng.uniform(0.0f, kTwoPi);
-        c.flutterSpeed = rng.uniform(1.55f, 2.65f);
         c.vel          = {};
         c.settleAlpha  = 1.0f;
         c.settleLimitY = 0.0f;
         c.retireAlpha  = 1.0f;
         c.retireRate   = rng.uniform(0.75f, 1.25f);
+        c.glideAmp     = 0.0f;
+        c.rollPhase    = rng.uniform(0.0f, kTwoPi);
         c.settling     = false;
         c.retiring     = false;
-        c.variant      = static_cast<std::uint8_t>(
-            static_cast<int>(rng.uniform(0.0f, isTwilightMode() ? 1.99f : 3.99f)));
+        c.autorotate   = false;
 
+        if (isTwilightMode())
+        {
+            c.radius       = rng.uniform(9.2f, 14.0f);
+            c.baseSpeedY   = 21.0f + (c.radius - 8.0f) * 2.2f + rng.uniform(-2.0f, 4.0f);
+            c.aeroFactor   = rng.uniform(0.82f, 1.20f);
+            c.angle        = rng.uniform(0.0f, kTwoPi);
+            c.spinSpeed    = rng.uniform(-0.75f, 0.75f);
+            c.flutterPhase = rng.uniform(0.0f, kTwoPi);
+            c.flutterSpeed = rng.uniform(1.55f, 2.65f);
+            c.variant      = static_cast<std::uint8_t>(
+                static_cast<int>(rng.uniform(0.0f, 1.99f)));
+        }
+        else
+        {
+            // Sakura Blossom Layer 3: Large close-up sculpted foreground Somei-Yoshino hero petals
+            c.radius       = rng.uniform(14.5f, 20.5f);
+            c.baseSpeedY   = rng.uniform(26.0f, 38.0f);
+            c.aeroFactor   = rng.uniform(0.85f, 1.25f);
+            c.autorotate   = rng.uniform(0.0f, 1.0f) < 0.22f;
+            c.angle        = rng.uniform(0.0f, kTwoPi);
+            c.spinSpeed    = c.autorotate
+                                 ? rng.uniform(1.2f, 2.1f) *
+                                       (rng.uniform(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f)
+                                 : rng.uniform(-0.28f, 0.28f);
+            c.flutterPhase = rng.uniform(0.0f, kTwoPi);
+            c.flutterSpeed = rng.uniform(1.15f, 1.70f);
+            c.glideAmp     = rng.uniform(28.0f, 48.0f);
+            c.variant      = static_cast<std::uint8_t>(
+                static_cast<int>(rng.uniform(0.0f, 2.99f)));
+        }
+
+        const float topClear = crystalTopClear(config.palette, c.radius);
+        float spawnY = 0.0f;
+        switch (placement)
+        {
+        case SpawnPlacement::skyColumnEntry:
+            spawnY = rng.uniform(
+                -(w.display.logicalSize.height + 28.0f + topClear),
+                -topClear);
+            break;
+        case SpawnPlacement::topEdgeRespawn:
+        default:
+            spawnY = rng.uniform(-topClear - c.radius * 1.4f - 10.0f,
+                                 -topClear);
+            break;
+        }
         c.pos = {rng.uniform(-kSpawnMarginDip,
                              w.display.logicalSize.width + kSpawnMarginDip),
-                 initial ? rng.uniform(-w.display.logicalSize.height * 0.25f,
-                                       w.display.logicalSize.height * 0.92f)
-                         : rng.uniform(-c.radius * 2.4f - 8.0f, -c.radius * 1.1f)};
+                 spawnY};
         c.prevPos = c.pos;
         const WindSample w0 = sampleSpatialWind(
             c.pos.x, c.pos.y, currentTimeSeconds(), config.windStrength);
@@ -736,12 +879,12 @@ struct DreamySnowEngine::Impl
     void reconcileParticleQuota(std::vector<Particle> &vec,
                                 std::size_t            target,
                                 float                 &spawnBudget,
-                                bool                   initial,
+                                SpawnPlacement         placement,
                                 float                  dt,
                                 float                  trickleSeconds,
                                 SpawnFn              &&spawnOne)
     {
-        if (initial)
+        if (placement != SpawnPlacement::topEdgeRespawn)
         {
             spawnBudget = 0.0f;
             if (vec.size() > target)
@@ -749,7 +892,7 @@ struct DreamySnowEngine::Impl
             while (vec.size() < target)
             {
                 Particle p;
-                spawnOne(p, true);
+                spawnOne(p, placement);
                 vec.push_back(p);
             }
             return;
@@ -821,7 +964,7 @@ struct DreamySnowEngine::Impl
                 for (std::size_t i = 0U; i < toSpawn; ++i)
                 {
                     Particle p;
-                    spawnOne(p, false);
+                    spawnOne(p, SpawnPlacement::topEdgeRespawn);
                     vec.push_back(p);
                 }
             }
@@ -832,7 +975,7 @@ struct DreamySnowEngine::Impl
         }
     }
 
-    void syncAirborneQuotas(DisplayWorld &w, bool initial, float dt)
+    void syncAirborneQuotas(DisplayWorld &w, SpawnPlacement placement, float dt)
     {
         const float areaScale = std::clamp(
             (w.display.logicalSize.width * w.display.logicalSize.height) /
@@ -846,7 +989,7 @@ struct DreamySnowEngine::Impl
         std::size_t targetCrystals = 0U;
 
         const float desiredFlockRatio = targetTwilightFlockRatio();
-        if (initial || w.fluffs.empty())
+        if (placement != SpawnPlacement::topEdgeRespawn || w.fluffs.empty())
         {
             w.nextFlockProb = desiredFlockRatio;
         }
@@ -876,6 +1019,11 @@ struct DreamySnowEngine::Impl
 
         if (density > 0.001f)
         {
+            const float crystalAreaMul =
+                std::clamp(std::sqrt(areaScale), 0.70f, 1.50f);
+            const float crystalDensMul =
+                std::clamp(0.40f + 0.60f * density, 0.45f, 1.95f);
+
             if (isTwilightMode())
             {
                 // Default Twilight Snowscape: scales smoothly all the way to 250% heavy blizzard
@@ -889,10 +1037,6 @@ struct DreamySnowEngine::Impl
                     std::lround(560.0f * areaScale * density * heavyBoost));
                 if (config.crystalCount > 0U)
                 {
-                    const float crystalAreaMul =
-                        std::clamp(std::sqrt(areaScale), 0.70f, 1.50f);
-                    const float crystalDensMul =
-                        std::clamp(0.40f + 0.60f * density, 0.45f, 1.95f);
                     targetCrystals = std::max<std::size_t>(
                         1U,
                         static_cast<std::size_t>(std::lround(
@@ -902,13 +1046,20 @@ struct DreamySnowEngine::Impl
             }
             else
             {
-                // Preserved Y2K palettes
+                // Sakura Blossom: 100% pure 3-layer cherry blossom petal rain (zero dot specks!)
                 targetBokeh = static_cast<std::size_t>(std::lround(
-                    18.0f * areaScale * std::clamp(density, 0.35f, 2.2f)));
+                    6.0f * std::clamp(std::sqrt(areaScale), 0.65f, 1.75f) *
+                    std::clamp(density, 0.30f, 2.2f)));
                 targetFluffs = static_cast<std::size_t>(
-                    std::lround(260.0f * areaScale * density));
-                targetCrystals = static_cast<std::size_t>(
-                    std::lround(24.0f * areaScale * density));
+                    std::lround(205.0f * areaScale * density));
+                if (config.crystalCount > 0U)
+                {
+                    targetCrystals = std::max<std::size_t>(
+                        1U,
+                        static_cast<std::size_t>(std::lround(
+                            static_cast<float>(config.crystalCount) * 3.0f *
+                            crystalAreaMul * crystalDensMul)));
+                }
             }
         }
 
@@ -920,26 +1071,251 @@ struct DreamySnowEngine::Impl
             w.bokeh,
             targetBokeh,
             w.bokehSpawnBudget,
-            initial,
+            placement,
             dt,
             5.5f,
-            [&](BokehParticle &b, bool init) { spawnBokeh(b, w, init); });
+            [&](BokehParticle &b, SpawnPlacement mode) { spawnBokeh(b, w, mode); });
         reconcileParticleQuota(
             w.fluffs,
             targetFluffs,
             w.fluffSpawnBudget,
-            initial,
+            placement,
             dt,
             6.5f,
-            [&](FluffParticle &f, bool init) { spawnFluff(f, w, init); });
+            [&](FluffParticle &f, SpawnPlacement mode) { spawnFluff(f, w, mode); });
         reconcileParticleQuota(
             w.crystals,
             targetCrystals,
             w.crystalSpawnBudget,
-            initial,
+            placement,
             dt,
             6.0f,
-            [&](CrystalParticle &c, bool init) { spawnCrystal(c, w, init); });
+            [&](CrystalParticle &c, SpawnPlacement mode) { spawnCrystal(c, w, mode); });
+    }
+
+    struct InheritedProgressSample
+    {
+        float x      = 0.0f;
+        float deltaY = 0.0f;
+    };
+
+    struct InheritedPoolStats
+    {
+        float minSkyDeltaY      = -24.0f;
+        float maxOnScreenDeltaY = 0.0f;
+    };
+
+    [[nodiscard]] static InheritedPoolStats computeInheritedPoolStats(
+        const std::vector<InheritedProgressSample> &pool) noexcept
+    {
+        InheritedPoolStats stats{};
+        bool               hasSky = false;
+        for (const InheritedProgressSample &s : pool)
+        {
+            if (s.deltaY <= 0.0f)
+            {
+                stats.minSkyDeltaY =
+                    hasSky ? std::min(stats.minSkyDeltaY, s.deltaY) : s.deltaY;
+                hasSky = true;
+            }
+            else
+            {
+                stats.maxOnScreenDeltaY =
+                    std::max(stats.maxOnScreenDeltaY, s.deltaY);
+            }
+        }
+        return stats;
+    }
+
+    void transitionPaletteWithInheritedProgress(DisplayWorld &w,
+                                                DreamyPalette previousPalette)
+    {
+        std::vector<InheritedProgressSample> mainDonors;
+        mainDonors.reserve(w.fluffs.size() + w.crystals.size());
+        for (const FluffParticle &f : w.fluffs)
+        {
+            if (!f.retiring && !f.settling)
+            {
+                mainDonors.push_back(
+                    {f.pos.x, f.pos.y + fluffTopClear(previousPalette, f.radius)});
+            }
+        }
+        for (const CrystalParticle &c : w.crystals)
+        {
+            if (!c.retiring && !c.settling)
+            {
+                mainDonors.push_back(
+                    {c.pos.x, c.pos.y + crystalTopClear(previousPalette, c.radius)});
+            }
+        }
+        if (mainDonors.empty())
+        {
+            for (const FluffParticle &f : w.fluffs)
+            {
+                mainDonors.push_back(
+                    {f.pos.x, f.pos.y + fluffTopClear(previousPalette, f.radius)});
+            }
+            for (const CrystalParticle &c : w.crystals)
+            {
+                mainDonors.push_back(
+                    {c.pos.x, c.pos.y + crystalTopClear(previousPalette, c.radius)});
+            }
+        }
+
+        std::vector<InheritedProgressSample> bokehDonors;
+        bokehDonors.reserve(w.bokeh.size());
+        for (const BokehParticle &b : w.bokeh)
+        {
+            if (!b.retiring)
+                bokehDonors.push_back({b.pos.x, b.pos.y + bokehTopClear(b.radius)});
+        }
+        if (bokehDonors.empty())
+        {
+            for (const BokehParticle &b : w.bokeh)
+                bokehDonors.push_back({b.pos.x, b.pos.y + bokehTopClear(b.radius)});
+        }
+
+        w.bokeh.clear();
+        w.fluffs.clear();
+        w.crystals.clear();
+        syncAirborneQuotas(w, SpawnPlacement::skyColumnEntry, 0.0f);
+
+        if (mainDonors.empty() && bokehDonors.empty())
+            return;
+
+        const auto &mainPool = !mainDonors.empty() ? mainDonors : bokehDonors;
+        const auto &bokehPool = !bokehDonors.empty() ? bokehDonors : mainDonors;
+        const InheritedPoolStats mainStats  = computeInheritedPoolStats(mainPool);
+        const InheritedPoolStats bokehStats = computeInheritedPoolStats(bokehPool);
+
+        const float width = w.display.logicalSize.width;
+        const float tSec  = currentTimeSeconds();
+
+        const auto pickDeltaY =
+            [&](const InheritedProgressSample &donor,
+                const InheritedPoolStats      &stats) -> float {
+            if (donor.deltaY <= 0.0f)
+            {
+                return std::clamp(donor.deltaY + rng.uniform(-16.0f, 16.0f),
+                                  stats.minSkyDeltaY,
+                                  0.0f);
+            }
+            const float minOnScreen = std::min(2.0f, stats.maxOnScreenDeltaY);
+            return std::clamp(donor.deltaY + rng.uniform(-14.0f, 14.0f),
+                              minOnScreen,
+                              stats.maxOnScreenDeltaY);
+        };
+
+        const auto clampAboveSnowbank = [&](float xDip,
+                                            float radiusDip,
+                                            float yDip) noexcept -> float {
+            if (yDip > 0.0f && xDip >= 0.0f && xDip < width && w.sandCols > 0U)
+            {
+                const auto gx = static_cast<std::uint32_t>(std::clamp(
+                    static_cast<int>(std::floor(xDip / kSandCellDip)),
+                    0,
+                    static_cast<int>(w.sandCols) - 1));
+                const float maxAirY =
+                    w.bottomSurfaceYAtColumn(gx) - radiusDip * 0.35f - 2.0f;
+                if (maxAirY > 2.0f)
+                    return std::min(yDip, maxAirY);
+            }
+            return yDip;
+        };
+
+        if (!w.bokeh.empty())
+        {
+            const std::size_t n      = bokehPool.size();
+            const std::size_t target = w.bokeh.size();
+            const std::size_t offset =
+                static_cast<std::size_t>(rng.uniform(0.0f, static_cast<float>(n))) %
+                n;
+            const float windFactor = isTwilightMode() ? 1.28f : 1.20f;
+            for (std::size_t i = 0U; i < target; ++i)
+            {
+                BokehParticle &b = w.bokeh[i];
+                const std::size_t donorIdx =
+                    (offset +
+                     static_cast<std::size_t>(
+                         (static_cast<std::uint64_t>(i) * n) / target)) %
+                    n;
+                const InheritedProgressSample &donor = bokehPool[donorIdx];
+                const float xMin  = -b.radius * 2.0f;
+                const float xSpan = width + b.radius * 4.0f;
+                b.pos.x =
+                    wrapHorizontal(donor.x + rng.uniform(-42.0f, 42.0f), xMin, xSpan);
+                b.pos.y =
+                    -bokehTopClear(b.radius) + pickDeltaY(donor, bokehStats);
+                b.retireAlpha = rng.uniform(0.08f, 0.18f);
+                const WindSample windSample =
+                    sampleSpatialWind(b.pos.x, b.pos.y, tSec, config.windStrength);
+                b.lastVx = windSample.vx * windFactor * b.aeroFactor + b.driftX;
+            }
+        }
+
+        if (!w.fluffs.empty())
+        {
+            const std::size_t n      = mainPool.size();
+            const std::size_t target = w.fluffs.size();
+            const std::size_t offset =
+                static_cast<std::size_t>(rng.uniform(0.0f, static_cast<float>(n))) %
+                n;
+            const float xMin  = -kSpawnMarginDip;
+            const float xSpan = width + kSpawnMarginDip * 2.0f;
+            for (std::size_t i = 0U; i < target; ++i)
+            {
+                FluffParticle &f = w.fluffs[i];
+                const std::size_t donorIdx =
+                    (offset +
+                     static_cast<std::size_t>(
+                         (static_cast<std::uint64_t>(i) * n) / target)) %
+                    n;
+                const InheritedProgressSample &donor = mainPool[donorIdx];
+                f.pos.x =
+                    wrapHorizontal(donor.x + rng.uniform(-42.0f, 42.0f), xMin, xSpan);
+                const float rawY = -fluffTopClear(config.palette, f.radius) +
+                                   pickDeltaY(donor, mainStats);
+                f.pos.y       = clampAboveSnowbank(f.pos.x, f.radius, rawY);
+                f.prevPos     = f.pos;
+                f.retireAlpha = rng.uniform(0.08f, 0.18f);
+                const float depthMul =
+                    f.isStarDust ? (0.45f + 0.55f * f.depth) : 1.0f;
+                const WindSample windSample =
+                    sampleSpatialWind(f.pos.x, f.pos.y, tSec, config.windStrength);
+                f.lastVx = windSample.vx * depthMul * f.aeroFactor;
+            }
+        }
+
+        if (!w.crystals.empty())
+        {
+            const std::size_t n      = mainPool.size();
+            const std::size_t target = w.crystals.size();
+            const std::size_t offset =
+                static_cast<std::size_t>(rng.uniform(0.0f, static_cast<float>(n))) %
+                n;
+            const float xMin  = -kSpawnMarginDip;
+            const float xSpan = width + kSpawnMarginDip * 2.0f;
+            for (std::size_t i = 0U; i < target; ++i)
+            {
+                CrystalParticle &c = w.crystals[i];
+                const std::size_t donorIdx =
+                    (offset +
+                     static_cast<std::size_t>(
+                         (static_cast<std::uint64_t>(i) * n) / target)) %
+                    n;
+                const InheritedProgressSample &donor = mainPool[donorIdx];
+                c.pos.x =
+                    wrapHorizontal(donor.x + rng.uniform(-42.0f, 42.0f), xMin, xSpan);
+                const float rawY = -crystalTopClear(config.palette, c.radius) +
+                                   pickDeltaY(donor, mainStats);
+                c.pos.y       = clampAboveSnowbank(c.pos.x, c.radius, rawY);
+                c.prevPos     = c.pos;
+                c.retireAlpha = rng.uniform(0.08f, 0.18f);
+                const WindSample windSample =
+                    sampleSpatialWind(c.pos.x, c.pos.y, tSec, config.windStrength);
+                c.lastVx = windSample.vx * 0.92f * c.aeroFactor;
+            }
+        }
     }
 
     void updateOverhangs(DisplayWorld &w, const TrackedScene &scene)
@@ -1864,7 +2240,7 @@ struct DreamySnowEngine::Impl
         updateOverhangs(w, scene);
         reconcileRoofs(w, scene, dt);
         trimToConfiguredCaps(w);
-        syncAirborneQuotas(w, false, dt);
+        syncAirborneQuotas(w, SpawnPlacement::topEdgeRespawn, dt);
 
         const bool pointerValidOnDisplay =
             config.pointerInteractionEnabled && scene.pointer.valid &&
@@ -1889,7 +2265,7 @@ struct DreamySnowEngine::Impl
         const std::uint32_t rCap        = maxRoofRows();
         const float         windInertia = std::min(1.0f, 2.2f * dt);
 
-        // 1. Far Y2K Bokeh Orbs OR Near-Lens Fast Milky Snow Puffs (in Twilight mode)
+        // 1. Near-Camera Fast Out-of-Focus Sweeps (Milky Snow Puffs in Twilight, Soft Petal Sweeps in Sakura)
         std::size_t bokehWrite = 0U;
         for (std::size_t i = 0U; i < w.bokeh.size(); ++i)
         {
@@ -1902,74 +2278,44 @@ struct DreamySnowEngine::Impl
             }
             else if (b.retireAlpha < 1.0f)
             {
-                b.retireAlpha = std::min(1.0f, b.retireAlpha + 1.5f * dt);
+                b.retireAlpha = std::min(1.0f, b.retireAlpha + 2.05f * dt);
             }
 
             const WindSample wind =
                 sampleSpatialWind(b.pos.x, b.pos.y, timeSec, config.windStrength);
-            if (b.isNearLensPuff)
+            if (pointerValidOnDisplay)
             {
-                if (pointerValidOnDisplay)
-                {
-                    applyMouseAirWake(
-                        prevPtr, curPtr, ptrVel, dt, 1.15f, b.pos, b.vel);
-                }
-                b.vel.x *= 0.94f;
-                b.vel.y *= 0.93f;
-                b.phase += 0.75f * dt;
-                const float desiredVx =
-                    wind.vx * 1.28f * b.aeroFactor + b.driftX * 0.35f +
-                    std::sin(b.phase) * 1.8f;
-                b.lastVx += (desiredVx - b.lastVx) * windInertia;
-                b.pos.x += (b.lastVx + b.vel.x) * dt;
-                b.pos.y += std::max(
-                    12.0f,
-                    b.speedY * config.fallSpeedScale + wind.vy * 1.1f + b.vel.y) *
-                           dt;
-                if (b.pos.x < -b.radius * 2.0f)
-                    b.pos.x += width + b.radius * 4.0f;
-                else if (b.pos.x > width + b.radius * 2.0f)
-                    b.pos.x -= width + b.radius * 4.0f;
-
-                if (b.pos.y - b.radius * 2.0f > height)
-                {
-                    if (b.retiring)
-                        continue;
-                    spawnBokeh(b, w, false);
-                }
+                applyMouseAirWake(
+                    prevPtr, curPtr, ptrVel, dt, 1.15f, b.pos, b.vel);
             }
-            else
-            {
-                if (pointerValidOnDisplay)
-                {
-                    applyMouseAirWake(
-                        prevPtr, curPtr, ptrVel, dt, 0.35f, b.pos, b.vel);
-                }
-                b.vel.x *= 0.95f;
-                b.vel.y *= 0.94f;
-                b.pos.y += (b.speedY * config.fallSpeedScale + b.vel.y) * dt;
-                const float desiredVx =
-                    wind.vx * 0.35f * b.aeroFactor +
-                    std::sin(timeSec * 0.25f + b.phase) * 1.5f;
-                b.lastVx += (desiredVx - b.lastVx) * windInertia;
-                b.pos.x += (b.lastVx + b.vel.x) * dt;
-                if (b.pos.x < -b.radius * 1.5f)
-                    b.pos.x += width + b.radius * 3.0f;
-                else if (b.pos.x > width + b.radius * 1.5f)
-                    b.pos.x -= width + b.radius * 3.0f;
+            b.vel.x *= 0.94f;
+            b.vel.y *= 0.93f;
+            b.phase += 0.75f * dt;
+            const float desiredVx =
+                wind.vx * 1.28f * b.aeroFactor + b.driftX * 0.35f +
+                std::sin(b.phase) * 1.8f;
+            b.lastVx += (desiredVx - b.lastVx) * windInertia;
+            b.pos.x += (b.lastVx + b.vel.x) * dt;
+            b.pos.y += std::max(
+                12.0f,
+                b.speedY * config.fallSpeedScale + wind.vy * 1.1f + b.vel.y) *
+                       dt;
+            if (b.pos.x < -b.radius * 2.0f)
+                b.pos.x += width + b.radius * 4.0f;
+            else if (b.pos.x > width + b.radius * 2.0f)
+                b.pos.x -= width + b.radius * 4.0f;
 
-                if (b.pos.y - b.radius > height)
-                {
-                    if (b.retiring)
-                        continue;
-                    spawnBokeh(b, w, false);
-                }
+            if (b.pos.y - b.radius * 2.0f > height)
+            {
+                if (b.retiring)
+                    continue;
+                spawnBokeh(b, w, SpawnPlacement::topEdgeRespawn);
             }
             w.bokeh[bokehWrite++] = b;
         }
         w.bokeh.resize(bokehWrite);
 
-        // 2. Deep 3D Starry Snow Dust + Mid Irregular Snow Flocks (long-breathing wind + aerodynamic inertia!)
+        // 2. Deep + Mid Layer (Twilight Starry Snow Dust & Organic Flocks OR Sakura Far & Mid Gliding Petals)
         std::size_t fluffWrite = 0U;
         for (std::size_t i = 0U; i < w.fluffs.size(); ++i)
         {
@@ -1983,7 +2329,7 @@ struct DreamySnowEngine::Impl
             }
             else if (f.retireAlpha < 1.0f)
             {
-                f.retireAlpha = std::min(1.0f, f.retireAlpha + 1.5f * dt);
+                f.retireAlpha = std::min(1.0f, f.retireAlpha + 2.05f * dt);
             }
 
             if (f.settling)
@@ -1994,7 +2340,7 @@ struct DreamySnowEngine::Impl
                 {
                     if (f.retiring)
                         continue;
-                    spawnFluff(f, w, false);
+                    spawnFluff(f, w, SpawnPlacement::topEdgeRespawn);
                 }
                 w.fluffs[fluffWrite++] = f;
                 continue;
@@ -2015,21 +2361,35 @@ struct DreamySnowEngine::Impl
             f.flutterPhase += f.flutterSpeed * dt;
             if (f.flutterPhase >= kTwoPi * 4.0f)
                 f.flutterPhase -= kTwoPi * 4.0f;
+            f.rollPhase += 1.55f * dt;
 
-            // Long-cycle directional wind + positive individual drag factor + low-pass aerodynamic inertia
-            const WindSample wind        = sampleSpatialWind(f.pos.x,
-                                                             f.pos.y,
-                                                             timeSec,
-                                                             config.windStrength);
-            const float      microTremor = std::sin(f.phase) * (f.isStarDust ? 0.55f : 1.05f);
-            const float      desiredVx   = wind.vx * depthMul * f.aeroFactor + microTremor;
+            const WindSample wind = sampleSpatialWind(
+                f.pos.x, f.pos.y, timeSec, config.windStrength);
+            float desiredVx = 0.0f;
+            float moveVy    = 0.0f;
+            if (isSakuraMode())
+            {
+                const float cosG    = std::cos(f.flutterPhase);
+                const float fallMod = f.isStarDust
+                                          ? (0.65f + 0.45f * std::fabs(cosG))
+                                          : (0.45f + 0.68f * std::fabs(cosG));
+                desiredVx = wind.vx * depthMul * f.aeroFactor + cosG * f.glideAmp;
+                moveVy    = std::max(6.0f,
+                                     f.baseSpeedY * fallMod * config.fallSpeedScale +
+                                         wind.vy * depthMul + f.vel.y);
+            }
+            else
+            {
+                const float microTremor =
+                    std::sin(f.phase) * (f.isStarDust ? 0.55f : 1.05f);
+                desiredVx = wind.vx * depthMul * f.aeroFactor + microTremor;
+                moveVy    = std::max(5.0f,
+                                     f.baseSpeedY * config.fallSpeedScale +
+                                         wind.vy * depthMul + f.vel.y);
+            }
             f.lastVx += (desiredVx - f.lastVx) * windInertia;
-            const float moveVx = f.lastVx + f.vel.x;
-            f.pos.x += moveVx * dt;
-            f.pos.y += std::max(5.0f,
-                                f.baseSpeedY * config.fallSpeedScale +
-                                    wind.vy * depthMul + f.vel.y) *
-                       dt;
+            f.pos.x += (f.lastVx + f.vel.x) * dt;
+            f.pos.y += moveVy * dt;
 
             if (f.pos.x < -kSpawnMarginDip)
                 f.pos.x += width + kSpawnMarginDip * 2.0f;
@@ -2063,12 +2423,15 @@ struct DreamySnowEngine::Impl
                         roof.columnStackHeight(gx) < allowed)
                     {
                         const int grainCount =
-                            f.isStarDust
-                                ? (f.depth > 0.45f ? 1 : 0)
-                                : std::clamp(
-                                      static_cast<int>(std::lround(f.radius * 1.25f)),
-                                      2,
-                                      5);
+                            isSakuraMode()
+                                ? (f.isStarDust ? 2 : 3)
+                                : (f.isStarDust
+                                       ? (f.depth > 0.45f ? 1 : 0)
+                                       : std::clamp(
+                                             static_cast<int>(
+                                                 std::lround(f.radius * 1.25f)),
+                                             2,
+                                             5));
                         for (int g = 0; g < grainCount; ++g)
                         {
                             const float jitterX =
@@ -2086,7 +2449,6 @@ struct DreamySnowEngine::Impl
                     }
                     else
                     {
-                        // Mode A: Full undulating drift ridge — softly fuse into snow crest & skim gentle spindrift mist!
                         f.pos.y        = surfY - f.radius * 0.22f;
                         f.settleLimitY = surfY;
                         f.vel          = {};
@@ -2128,12 +2490,15 @@ struct DreamySnowEngine::Impl
                         !columnShadowedBelow(w.overhangs, f.pos.x, surfY - 6.0f))
                     {
                         const int grainCount =
-                            f.isStarDust
-                                ? (f.depth > 0.35f ? 2 : 1)
-                                : std::clamp(
-                                      static_cast<int>(std::lround(f.radius * 1.45f)),
-                                      3,
-                                      7);
+                            isSakuraMode()
+                                ? (f.isStarDust ? 2 : 4)
+                                : (f.isStarDust
+                                       ? (f.depth > 0.35f ? 2 : 1)
+                                       : std::clamp(
+                                             static_cast<int>(
+                                                 std::lround(f.radius * 1.45f)),
+                                             3,
+                                             7));
                         for (int g = 0; g < grainCount; ++g)
                         {
                             const float jitterX =
@@ -2157,13 +2522,13 @@ struct DreamySnowEngine::Impl
             {
                 if (f.retiring)
                     continue;
-                spawnFluff(f, w, false);
+                spawnFluff(f, w, SpawnPlacement::topEdgeRespawn);
             }
             w.fluffs[fluffWrite++] = f;
         }
         w.fluffs.resize(fluffWrite);
 
-        // 3. Near Pearlescent Blossom Crystals (long-breathing wind + aerodynamic inertia + strong mouse wake!)
+        // 3. Near Hero Layer (Pearlescent Blossom Crystals in Twilight OR Large Foreground Sakura Petals)
         std::size_t crystalWrite = 0U;
         for (std::size_t i = 0U; i < w.crystals.size(); ++i)
         {
@@ -2177,7 +2542,7 @@ struct DreamySnowEngine::Impl
             }
             else if (c.retireAlpha < 1.0f)
             {
-                c.retireAlpha = std::min(1.0f, c.retireAlpha + 1.5f * dt);
+                c.retireAlpha = std::min(1.0f, c.retireAlpha + 2.05f * dt);
             }
 
             if (pointerValidOnDisplay && !c.settling)
@@ -2189,6 +2554,7 @@ struct DreamySnowEngine::Impl
             c.vel.y *= 0.945f;
             c.angle += (c.settling ? c.spinSpeed * 0.15f : c.spinSpeed) * dt;
             c.flutterPhase += c.flutterSpeed * dt;
+            c.rollPhase += 1.55f * dt;
 
             if (c.settling)
             {
@@ -2198,7 +2564,7 @@ struct DreamySnowEngine::Impl
                 {
                     if (c.retiring)
                         continue;
-                    spawnCrystal(c, w, false);
+                    spawnCrystal(c, w, SpawnPlacement::topEdgeRespawn);
                 }
                 w.crystals[crystalWrite++] = c;
                 continue;
@@ -2206,14 +2572,38 @@ struct DreamySnowEngine::Impl
 
             const WindSample wind =
                 sampleSpatialWind(c.pos.x, c.pos.y, timeSec, config.windStrength);
-            const float microFlutter = std::sin(c.flutterPhase * 0.55f) * 1.4f;
-            const float desiredVx    = wind.vx * 0.92f * c.aeroFactor + microFlutter;
+            float desiredVx = 0.0f;
+            float moveVy    = 0.0f;
+            if (isSakuraMode())
+            {
+                const float cosG = std::cos(c.flutterPhase);
+                if (c.autorotate)
+                {
+                    desiredVx = wind.vx * c.aeroFactor + cosG * 14.0f;
+                    moveVy    = std::max(6.0f,
+                                         c.baseSpeedY * 0.90f * config.fallSpeedScale +
+                                             wind.vy * 0.85f + c.vel.y);
+                }
+                else
+                {
+                    desiredVx = wind.vx * 1.05f * c.aeroFactor + cosG * c.glideAmp;
+                    const float fallMod = 0.42f + 0.72f * std::fabs(cosG);
+                    moveVy = std::max(6.0f,
+                                      c.baseSpeedY * fallMod * config.fallSpeedScale +
+                                          wind.vy * 0.85f + c.vel.y);
+                }
+            }
+            else
+            {
+                const float microFlutter = std::sin(c.flutterPhase * 0.55f) * 1.4f;
+                desiredVx = wind.vx * 0.92f * c.aeroFactor + microFlutter;
+                moveVy    = std::max(8.0f,
+                                     c.baseSpeedY * config.fallSpeedScale +
+                                         wind.vy * 0.85f + c.vel.y);
+            }
             c.lastVx += (desiredVx - c.lastVx) * windInertia;
             c.pos.x += (c.lastVx + c.vel.x) * dt;
-            c.pos.y += std::max(8.0f,
-                                c.baseSpeedY * config.fallSpeedScale +
-                                    wind.vy * 0.85f + c.vel.y) *
-                       dt;
+            c.pos.y += moveVy * dt;
 
             if (c.pos.x < -kSpawnMarginDip)
                 c.pos.x += width + kSpawnMarginDip * 2.0f;
@@ -2302,7 +2692,7 @@ struct DreamySnowEngine::Impl
             {
                 if (c.retiring)
                     continue;
-                spawnCrystal(c, w, false);
+                spawnCrystal(c, w, SpawnPlacement::topEdgeRespawn);
             }
             w.crystals[crystalWrite++] = c;
         }
@@ -2443,13 +2833,12 @@ std::uint32_t DreamySnowEngine::seed() const noexcept
 
 void DreamySnowEngine::setConfig(const DreamySnowConfig &config)
 {
-    const DreamySnowConfig normalized = normalizeDreamySnowConfig(config);
-    const bool accumulationTurnedOff =
+    const DreamySnowConfig normalized      = normalizeDreamySnowConfig(config);
+    const DreamyPalette    previousPalette = impl_->config.palette;
+    const bool             accumulationTurnedOff =
         impl_->config.accumulationEnabled && !normalized.accumulationEnabled;
-    const bool modeSwitched =
-        (impl_->config.palette == DreamyPalette::twilightSnowscape) !=
-        (normalized.palette == DreamyPalette::twilightSnowscape);
-    impl_->config = normalized;
+    const bool modeSwitched = (previousPalette != normalized.palette);
+    impl_->config           = normalized;
     if (accumulationTurnedOff)
         clearAccumulatedSnow();
     for (DisplayWorld &w : impl_->worlds)
@@ -2457,16 +2846,13 @@ void DreamySnowEngine::setConfig(const DreamySnowConfig &config)
         impl_->trimToConfiguredCaps(w);
         if (modeSwitched)
         {
-            w.bokeh.clear();
-            w.fluffs.clear();
-            w.crystals.clear();
-            impl_->syncAirborneQuotas(w, true, 0.0f);
+            impl_->transitionPaletteWithInheritedProgress(w, previousPalette);
         }
         else
         {
             // Mark retiring excess immediately if lowered, while density increases
             // trickle smoothly from the top during 60Hz simulation steps (dt > 0).
-            impl_->syncAirborneQuotas(w, false, 0.0f);
+            impl_->syncAirborneQuotas(w, Impl::SpawnPlacement::topEdgeRespawn, 0.0f);
         }
     }
 }
@@ -2533,7 +2919,7 @@ void DreamySnowEngine::reconcileDisplayTopology(const TrackedScene &scene)
         fresh.bottomSand.assign(
             static_cast<std::size_t>(fresh.sandCols) * fresh.sandRows, 0U);
         impl_->updateOverhangs(fresh, scene);
-        impl_->syncAirborneQuotas(fresh, true, 0.0f);
+        impl_->syncAirborneQuotas(fresh, Impl::SpawnPlacement::skyColumnEntry, 0.0f);
         nextWorlds.push_back(std::move(fresh));
     }
 
@@ -2555,6 +2941,8 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
     const bool displayChanged = frame.displayId != displayId;
     frame.displayId      = displayId;
     frame.palette        = impl_->config.palette;
+    frame.useLightBackdropContrast =
+        (impl_->config.backdropMode == DreamyBackdropMode::lightBackdrop);
     frame.simulationTick = impl_->tickCount;
     frame.bokeh.clear();
     frame.fluffs.clear();
@@ -2584,25 +2972,30 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
 
     const bool softenAirborne = impl_->config.snowInFrontOfWindows &&
                                 !w->overhangs.empty();
+    const bool twilight = impl_->isTwilightMode();
+    const bool sakura   = impl_->isSakuraMode();
+    const float nowSec  = static_cast<float>(impl_->tickCount) * kFixedStepSeconds;
+
     frame.bokeh.reserve(w->bokeh.size());
     for (const BokehParticle &b : w->bokeh)
     {
-        const float angle = b.isNearLensPuff
-                                ? std::atan2(b.speedY * impl_->config.fallSpeedScale,
-                                             b.lastVx)
-                                : 0.0f;
+        const float angle =
+            std::atan2(b.speedY * impl_->config.fallSpeedScale, b.lastVx);
         const float fade = softenAirborne
                                ? windowInteriorFade(w->overhangs, b.pos.x, b.pos.y)
                                : 0.0f;
+        const float fadeFactor =
+            sakura ? (1.0f - 0.76f * fade) : (1.0f - 0.74f * fade);
         frame.bokeh.push_back({b.pos,
                                b.radius,
-                               b.opacity * b.retireAlpha * (1.0f - 0.74f * fade),
+                               b.opacity * b.retireAlpha * fadeFactor,
                                angle,
                                b.colorIndex,
-                               b.isNearLensPuff});
+                               b.isNearLensPuff,
+                               b.aspectX,
+                               b.aspectY});
     }
 
-    const bool twilight = impl_->isTwilightMode();
     frame.fluffs.reserve(w->fluffs.size());
     for (const FluffParticle &f : w->fluffs)
     {
@@ -2644,18 +3037,28 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
                 }
             }
         }
-        else if (f.hasGlint && !f.settling)
+        else if (sakura)
         {
-            const float wave = 0.5f + 0.5f * std::sin(f.phase * 2.8f + f.pos.y * 0.04f);
-            glint = (wave > 0.55f ? (wave - 0.55f) / 0.45f : 0.0f) * f.retireAlpha;
+            const float cosG = std::cos(f.flutterPhase);
+            const float sinG = std::sin(f.flutterPhase);
+            const WindSample wNow = sampleSpatialWind(
+                f.pos.x, f.pos.y, nowSec, impl_->config.windStrength);
+            angleRad = std::atan2(cosG * f.glideAmp + wNow.vx * 0.5f, 46.0f) *
+                           0.68f +
+                       std::sin(f.rollPhase * 0.5f) * 0.18f;
+            stretchX = 0.58f + 0.42f * std::fabs(sinG);
+            squashY  = 0.70f + 0.30f * std::fabs(std::cos(f.rollPhase));
         }
 
         const float fade = softenAirborne
                                ? windowInteriorFade(w->overhangs, f.pos.x, f.pos.y)
                                : 0.0f;
+        const float fadeFactor =
+            sakura ? (1.0f - (f.isStarDust ? 0.68f : 0.70f) * fade)
+                   : (1.0f - 0.62f * fade);
         frame.fluffs.push_back({f.pos,
                                 effRadius,
-                                opacity * (1.0f - 0.62f * fade),
+                                opacity * fadeFactor,
                                 glint * (1.0f - 0.88f * fade),
                                 angleRad,
                                 stretchX,
@@ -2667,26 +3070,62 @@ void DreamySnowEngine::buildRenderFrame(DisplayId          displayId,
     frame.crystals.reserve(w->crystals.size());
     for (const CrystalParticle &c : w->crystals)
     {
-        const float tilt = 0.58f + 0.42f * std::fabs(std::cos(c.flutterPhase * 0.5f));
+        float tiltX    = 0.58f + 0.42f * std::fabs(std::cos(c.flutterPhase * 0.5f));
+        float tiltY    = 1.0f;
+        float effAngle = c.angle;
         const float effRadius =
             c.settling ? c.radius * (0.58f + 0.42f * c.settleAlpha) : c.radius;
-        const float shimmer =
-            (twilight && !c.settling)
-                ? std::pow(std::max(0.0f, std::cos(c.flutterPhase * 1.35f)), 10.0f) *
-                      c.retireAlpha
-                : 0.0f;
+        float shimmer = 0.0f;
+        float opacity = c.settleAlpha * c.retireAlpha;
+
+        if (twilight)
+        {
+            opacity *= 0.90f;
+            if (!c.settling)
+            {
+                shimmer = std::pow(
+                              std::max(0.0f, std::cos(c.flutterPhase * 1.35f)),
+                              10.0f) *
+                          c.retireAlpha;
+            }
+        }
+        else
+        {
+            // Sakura foreground close-up petal poses (vivid & readable glide-stall-tumble)
+            if (c.autorotate)
+            {
+                tiltX = 0.56f + 0.44f * std::fabs(std::cos(c.rollPhase));
+                tiltY = 0.78f + 0.22f * std::sin(c.flutterPhase);
+            }
+            else
+            {
+                const float cosG = std::cos(c.flutterPhase);
+                const float sinG = std::sin(c.flutterPhase);
+                const WindSample wNow = sampleSpatialWind(
+                    c.pos.x, c.pos.y, nowSec, impl_->config.windStrength);
+                effAngle = std::atan2(cosG * c.glideAmp + wNow.vx * 0.5f, 48.0f) *
+                               0.72f +
+                           std::sin(c.rollPhase * 0.5f) * 0.16f;
+                tiltX = 0.56f + 0.44f * std::fabs(sinG);
+                tiltY = 0.68f + 0.32f * std::fabs(std::cos(c.rollPhase));
+            }
+            opacity *= 0.96f;
+        }
+
         const float fade = softenAirborne
                                ? windowInteriorFade(w->overhangs, c.pos.x, c.pos.y)
                                : 0.0f;
+        const float fadeFactor =
+            sakura ? (1.0f - 0.78f * fade) : (1.0f - 0.74f * fade);
         frame.crystals.push_back(
             {c.pos,
              effRadius,
-             c.angle,
-             tilt,
-             c.settleAlpha * c.retireAlpha * (twilight ? 0.90f : 1.0f) *
-                 (1.0f - 0.74f * fade),
+             effAngle,
+             tiltX,
+             opacity * fadeFactor,
              shimmer * (1.0f - 0.90f * fade),
-             c.variant});
+             c.variant,
+             tiltY});
     }
 
     frame.avalanche.reserve(w->avalanche.size());

@@ -31,6 +31,7 @@ struct ThemeConsoleCallbacks
     std::function<void(bool)>     onModalDragState;
     std::function<void()>         onRequestUpdateCheck;
     std::function<yuki::DreamyEngineStats()> queryEngineStats;
+    std::function<bool()>                    queryDetectedLightBackdrop;
     std::function<void(HWND, NativeWindowEventKind)> onSceneWindowEvent;
 };
 
@@ -68,8 +69,9 @@ class ThemeConsoleWindow
         closeBtn,
         card0,
         card1,
-        card2,
-        card3,
+        backdropAuto,
+        backdropDark,
+        backdropLight,
         slider0,
         slider1,
         slider2,
@@ -104,6 +106,8 @@ class ThemeConsoleWindow
     [[nodiscard]] static D2D1_RECT_F MinBtnRect() noexcept;
     [[nodiscard]] static D2D1_RECT_F CloseBtnRect() noexcept;
     [[nodiscard]] static D2D1_RECT_F SwatchCardRect(int index) noexcept;
+    [[nodiscard]] static D2D1_RECT_F BackdropPillRect() noexcept;
+    [[nodiscard]] static D2D1_RECT_F BackdropSegmentRect(int index) noexcept;
     [[nodiscard]] static float       SliderRowCenterY(int index) noexcept;
     [[nodiscard]] static D2D1_RECT_F SliderPillRect(int index) noexcept;
     [[nodiscard]] static D2D1_RECT_F SliderHitRect(int index) noexcept;
@@ -140,7 +144,8 @@ class ThemeConsoleWindow
     static D2D1_COLOR_F Hex(std::uint32_t rgb, float alpha = 1.0f) noexcept;
     void DrawSwatchGradient(D2D1_RECT_F   stripRc,
                             std::uint32_t cLeft,
-                            std::uint32_t cRight);
+                            std::uint32_t cRight,
+                            DreamyPalette palette);
     void DrawCheckmark(D2D1_POINT_2F center,
                        float         scale,
                        D2D1_COLOR_F  color,

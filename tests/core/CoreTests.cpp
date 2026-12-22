@@ -830,7 +830,7 @@ void testForegroundAndBackgroundSnow(TestContext &test)
     engine.setConfig(config);
     const auto simulate = [&]() {
         engine.reset(scene);
-        for (int i = 0; i < 300; ++i)
+        for (int i = 0; i < 360; ++i)
             engine.step(scene);
     };
 
@@ -874,6 +874,11 @@ void testForegroundSnowSoftening(TestContext &test)
     windowEngine.setConfig(config);
     clearEngine.reset(wallpaper);
     windowEngine.reset(withWindow);
+    for (int step = 0; step < 1800; ++step)
+    {
+        clearEngine.step(wallpaper);
+        windowEngine.step(withWindow);
+    }
 
     yuki::DreamyRenderFrame baseline;
     yuki::DreamyRenderFrame softened;
@@ -928,12 +933,69 @@ void testForegroundSnowSoftening(TestContext &test)
     test.check(compare(baseline.crystals, softened.crystals, 0.26f,
                        [](const auto &c) { return c.shimmerStrength; }, 0.10f),
                "the foreground fixture exercises crystal shimmer attenuation");
+
+    // Sakura Blossom window-interior softening keeps petals subtle over active content
+    // while retaining full brightness over bare wallpaper and titlebars.
+    config.palette = yuki::DreamyPalette::sakuraBlossom;
+    yuki::DreamySnowEngine clearSakura(888U);
+    yuki::DreamySnowEngine windowSakura(888U);
+    clearSakura.setConfig(config);
+    windowSakura.setConfig(config);
+    clearSakura.reset(wallpaper);
+    windowSakura.reset(withWindow);
+    for (int step = 0; step < 1800; ++step)
+    {
+        clearSakura.step(wallpaper);
+        windowSakura.step(withWindow);
+    }
+
+    yuki::DreamyRenderFrame sakuraBase;
+    yuki::DreamyRenderFrame sakuraSoft;
+    clearSakura.buildRenderFrame({1}, sakuraBase);
+    windowSakura.buildRenderFrame({1}, sakuraSoft);
+
+    const auto checkSakuraLayer = [&test](const auto &clearSprites,
+                                          const auto &windowSprites,
+                                          auto        mulFn) {
+        test.check(clearSprites.size() == windowSprites.size(),
+                   "sakura foreground softening preserves particle count");
+        bool sawInterior  = false;
+        bool sawClearArea = false;
+        bool matches      = true;
+        for (std::size_t i = 0; i < std::min(clearSprites.size(), windowSprites.size()); ++i)
+        {
+            const auto &clear  = clearSprites[i];
+            const auto &window = windowSprites[i];
+            const auto [x, y]  = clear.center;
+            const float mul    = mulFn(clear);
+            matches &= window.center == clear.center;
+            if (x >= 24.0f && x <= 1256.0f && y > 60.0f && y <= 676.0f)
+            {
+                sawInterior = true;
+                matches &= near(window.opacity, clear.opacity * mul);
+            }
+            else if (x <= 0.0f || x >= 1280.0f || y <= 18.0f || y >= 700.0f)
+            {
+                sawClearArea = true;
+                matches &= window.opacity == clear.opacity;
+            }
+        }
+        test.check(matches && sawInterior && sawClearArea,
+                   "sakura petals attenuate inside windows and stay vivid on wallpaper");
+    };
+
+    checkSakuraLayer(sakuraBase.bokeh, sakuraSoft.bokeh,
+                     [](const auto &) { return 0.24f; });
+    checkSakuraLayer(sakuraBase.fluffs, sakuraSoft.fluffs,
+                     [](const auto &f) { return f.isStarDust ? 0.32f : 0.30f; });
+    checkSakuraLayer(sakuraBase.crystals, sakuraSoft.crystals,
+                     [](const auto &) { return 0.22f; });
 }
 
 void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
 {
     yuki::AppSettings original{};
-    original.snow.palette                   = yuki::DreamyPalette::warmGlow;
+    original.snow.palette                   = yuki::DreamyPalette::sakuraBlossom;
     original.snow.densityScale              = 1.65f;
     original.snow.fallSpeedScale            = 0.85f;
     original.snow.windStrength              = -0.40f;
@@ -953,6 +1015,21 @@ void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
                "AppSettings JSON codec round-trips every snow and UI preference");
     test.check(yuki::parseAppSettingsJson("{}").snow.snowInFrontOfWindows,
                "settings without a foreground snow preference default to foreground");
+    test.check(
+        yuki::parseAppSettingsJson(
+            R"({"version": 2, "palette": "y2k_dreamy", "windStrength": 0.15})")
+                .snow.windStrength == 0.0f,
+        "legacy v2 schema default 0.15 wind migrates cleanly to 0.0f");
+    test.check(
+        yuki::parseAppSettingsJson(
+            R"({"version": 2, "palette": "warm_glow"})")
+                .snow.palette == yuki::DreamyPalette::twilightSnowscape,
+        "retired middle theme ids normalize cleanly to twilightSnowscape");
+    test.check(
+        yuki::parseAppSettingsJson(
+            R"({"version": 3, "palette": "sakura_blossom", "windStrength": 0.15})")
+                .snow.windStrength == 0.15f,
+        "v3 schema preserves an explicit 0.15f user wind preference");
 
     struct MockHttpState
     {
@@ -1112,7 +1189,7 @@ void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
                "AppRuntime starts clean with matching live and baseline settings");
 
     runtime.beginEditSession();
-    runtime.mutableLiveSettings().snow.palette = yuki::DreamyPalette::y2kDreamy;
+    runtime.mutableLiveSettings().snow.palette = yuki::DreamyPalette::sakuraBlossom;
     runtime.mutableLiveSettings().snow.windStrength = 1.6f;
     runtime.applyLiveSettings();
     test.check(runtime.hasUnsavedChanges(),
@@ -1233,6 +1310,72 @@ void testCrossPlatformSettingsUpdaterAndRasterizer(TestContext &test)
     test.check(poke1.hasMessage && poke2.hasMessage &&
                    poke1.textUtf8 != poke2.textUtf8,
                "ConsolePresenter cycles character dialogue and expressions on peek taps");
+
+    // Backdrop mode defaults, normalization, truth table, JSON codec, runtime propagation, and reaction.
+    test.check(yuki::DreamySnowConfig{}.backdropMode ==
+                   yuki::DreamyBackdropMode::autoDetect,
+               "DreamySnowConfig defaults to autoDetect backdrop mode");
+    yuki::DreamySnowConfig invalidBackdropCfg{};
+    invalidBackdropCfg.backdropMode = static_cast<yuki::DreamyBackdropMode>(99);
+    test.check(yuki::normalizeDreamySnowConfig(invalidBackdropCfg).backdropMode ==
+                   yuki::DreamyBackdropMode::autoDetect,
+               "normalizeDreamySnowConfig resets invalid backdropMode to autoDetect");
+
+    test.check(!yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::autoDetect, false) &&
+                   yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::autoDetect, true) &&
+                   !yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::darkBackdrop, false) &&
+                   !yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::darkBackdrop, true) &&
+                   yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::lightBackdrop, false) &&
+                   yuki::resolveLightBackdrop(yuki::DreamyBackdropMode::lightBackdrop, true),
+               "resolveLightBackdrop matches all 6 mode/detection combinations");
+
+    for (const yuki::DreamyBackdropMode mode :
+         {yuki::DreamyBackdropMode::autoDetect,
+          yuki::DreamyBackdropMode::darkBackdrop,
+          yuki::DreamyBackdropMode::lightBackdrop})
+    {
+        yuki::AppSettings bs{};
+        bs.snow.backdropMode = mode;
+        const std::string json = yuki::serializeAppSettingsJson(bs);
+        const yuki::AppSettings parsed = yuki::parseAppSettingsJson(json);
+        test.check(parsed.snow.backdropMode == mode,
+                   "AppSettings JSON round-trips backdropMode");
+    }
+    const yuki::AppSettings legacyV3 =
+        yuki::parseAppSettingsJson("{\"version\": 3, \"palette\": \"twilight_snowscape\"}");
+    test.check(legacyV3.snow.backdropMode == yuki::DreamyBackdropMode::autoDetect,
+               "omitted backdropMode in legacy v3 JSON defaults to autoDetect");
+
+    yuki::DreamyRenderFrame rtFrame{};
+    runtime.setDetectedLightBackdrop(true);
+    runtime.mutableLiveSettings().snow.backdropMode = yuki::DreamyBackdropMode::autoDetect;
+    runtime.buildRenderFrame({1}, rtFrame);
+    test.check(rtFrame.useLightBackdropContrast,
+               "AppRuntime propagates detected light backdrop in autoDetect mode");
+    runtime.mutableLiveSettings().snow.backdropMode = yuki::DreamyBackdropMode::darkBackdrop;
+    runtime.buildRenderFrame({1}, rtFrame);
+    test.check(!rtFrame.useLightBackdropContrast,
+               "AppRuntime darkBackdrop overrides detected light wallpaper");
+    runtime.setDetectedLightBackdrop(false);
+    runtime.mutableLiveSettings().snow.backdropMode = yuki::DreamyBackdropMode::lightBackdrop;
+    runtime.buildRenderFrame({1}, rtFrame);
+    test.check(rtFrame.useLightBackdropContrast,
+               "AppRuntime lightBackdrop overrides detected dark wallpaper");
+
+    yuki::AppSettings bmSettings = baseSettings;
+    bmSettings.snow.backdropMode = yuki::DreamyBackdropMode::lightBackdrop;
+    const auto bmLight = presenter.reactToEvent(
+        yuki::CharacterTriggerEvent::backdropModeChanged, bmSettings);
+    bmSettings.snow.backdropMode = yuki::DreamyBackdropMode::darkBackdrop;
+    const auto bmDark = presenter.reactToEvent(
+        yuki::CharacterTriggerEvent::backdropModeChanged, bmSettings);
+    bmSettings.snow.backdropMode = yuki::DreamyBackdropMode::autoDetect;
+    const auto bmAuto = presenter.reactToEvent(
+        yuki::CharacterTriggerEvent::backdropModeChanged, bmSettings);
+    test.check(bmLight.hasMessage && bmDark.hasMessage && bmAuto.hasMessage &&
+                   bmLight.textUtf8 != bmDark.textUtf8 &&
+                   bmDark.textUtf8 != bmAuto.textUtf8,
+               "ConsolePresenter reacts distinctly to all 3 backdropModeChanged states");
 }
 }  // namespace
 

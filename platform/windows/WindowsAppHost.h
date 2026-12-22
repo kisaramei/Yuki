@@ -131,6 +131,7 @@ class WindowsAppHost
     void          logTopologySettledIfReady(HRESULT renderResult);
 
     void reconcileCurrentDesktop();
+    void refreshDetectedWallpaperBackdrop(const wchar_t *reason);
     DesktopSnapshot buildDesktopSnapshot(std::int64_t timestampNanoseconds,
                                          bool suppressPointer);
     void recordFrame(double workMilliseconds, ULONGLONG tick);

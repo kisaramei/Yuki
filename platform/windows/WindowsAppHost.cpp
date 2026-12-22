@@ -1,5 +1,6 @@
 #include "WindowsAppHost.h"
 
+#include "WallpaperBackdropDetector.h"
 #include "WindowsPlatformContracts.h"
 
 #include "resource.h"
@@ -49,6 +50,20 @@ using SteadyClock = std::chrono::steady_clock;
     return _wcsicmp(name, L"Display") == 0 ||
            _wcsicmp(name, L"WindowMetrics") == 0 ||
            _wcsicmp(name, L"Desktop") == 0;
+}
+
+[[nodiscard]] bool IsWallpaperRelatedSettingChange(WPARAM action,
+                                                   LPARAM section) noexcept
+{
+    if (action == SPI_SETDESKWALLPAPER)
+        return true;
+    if (section == 0)
+        return false;
+    const wchar_t *name = reinterpret_cast<const wchar_t *>(section);
+    return _wcsicmp(name, L"Desktop") == 0 ||
+           _wcsicmp(name, L"Control Panel\\Desktop") == 0 ||
+           _wcsicmp(name, L"Control Panel\\Colors") == 0 ||
+           _wcsicmp(name, L"ImmersiveColorSet") == 0;
 }
 
 [[nodiscard]] const wchar_t *WindowSceneHealthName(
@@ -196,6 +211,7 @@ int WindowsAppHost::run(HINSTANCE                   hInstance,
             ? options_.randomSeed
             : static_cast<std::uint32_t>(std::random_device{}());
     runtime_.initialize(seed, loadedSettings, initialSnapshot);
+    refreshDetectedWallpaperBackdrop(L"startup");
     sceneEpochVerified_ = true;
 
     const std::uint64_t initialCommittedSequence =
@@ -552,6 +568,12 @@ LRESULT WindowsAppHost::handleControllerMessage(HWND   hWnd,
             queueDisplayRefresh(
                 DisplayRefreshReason::settingChange, L"WM_SETTINGCHANGE");
         }
+        if (IsWallpaperRelatedSettingChange(wParam, lParam))
+            refreshDetectedWallpaperBackdrop(L"WM_SETTINGCHANGE");
+        return 0;
+
+    case WM_SYSCOLORCHANGE:
+        refreshDetectedWallpaperBackdrop(L"WM_SYSCOLORCHANGE");
         return 0;
 
     case WM_WTSSESSION_CHANGE:
@@ -678,16 +700,20 @@ void WindowsAppHost::handleCommand(HWND hWnd, int commandId)
         cfg.snow.palette = yuki::DreamyPalette::twilightSnowscape;
         persistCurrentSettings();
         break;
-    case IDM_TRAY_PALETTE_Y2K:
-        cfg.snow.palette = yuki::DreamyPalette::y2kDreamy;
+    case IDM_TRAY_PALETTE_SAKURA:
+        cfg.snow.palette = yuki::DreamyPalette::sakuraBlossom;
         persistCurrentSettings();
         break;
-    case IDM_TRAY_PALETTE_ICE:
-        cfg.snow.palette = yuki::DreamyPalette::pureIce;
+    case IDM_TRAY_BACKDROP_AUTO:
+        cfg.snow.backdropMode = yuki::DreamyBackdropMode::autoDetect;
         persistCurrentSettings();
         break;
-    case IDM_TRAY_PALETTE_WARM:
-        cfg.snow.palette = yuki::DreamyPalette::warmGlow;
+    case IDM_TRAY_BACKDROP_DARK:
+        cfg.snow.backdropMode = yuki::DreamyBackdropMode::darkBackdrop;
+        persistCurrentSettings();
+        break;
+    case IDM_TRAY_BACKDROP_LIGHT:
+        cfg.snow.backdropMode = yuki::DreamyBackdropMode::lightBackdrop;
         persistCurrentSettings();
         break;
     case IDM_TRAY_TOGGLE_FRONTSNOW:
@@ -733,6 +759,20 @@ void WindowsAppHost::handleCommand(HWND hWnd, int commandId)
     }
 }
 
+void WindowsAppHost::refreshDetectedWallpaperBackdrop(const wchar_t *reason)
+{
+    const WallpaperBackdropSample sample = DetectDesktopWallpaperBackdrop();
+    runtime_.setDetectedLightBackdrop(sample.isLight);
+    logger_.write(
+        L"wallpaper_backdrop reason=%ls luminance=%.3f is_light=%u from_image=%u",
+        reason ? reason : L"unknown",
+        static_cast<double>(sample.luminance),
+        sample.isLight ? 1u : 0u,
+        sample.fromImageFile ? 1u : 0u);
+    if (themeConsole_.isOpen())
+        InvalidateRect(themeConsole_.hwnd(), nullptr, FALSE);
+}
+
 void WindowsAppHost::persistCurrentSettings()
 {
     runtime_.commitEditSession();
@@ -766,6 +806,9 @@ bool WindowsAppHost::openOrFocusConsole()
     };
     callbacks.onClearSnow = [this]() { runtime_.clearAccumulatedSnow(); };
     callbacks.queryEngineStats = [this]() { return runtime_.stats(); };
+    callbacks.queryDetectedLightBackdrop = [this]() {
+        return runtime_.detectedLightBackdrop();
+    };
     callbacks.onModalDragState = [this](bool active) {
         setModalSnowTimer(dlgSizeMoveTimer_, active);
     };
